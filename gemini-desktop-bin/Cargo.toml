@@ -21,6 +21,8 @@ x11rb = { version = "0.13", features = ["xtest"] }
 napi-build = "2"
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 panic = "abort"
+strip = "symbols"

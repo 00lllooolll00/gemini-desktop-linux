@@ -16,55 +16,89 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const I18N = {
   zh_CN: {
-    current: '当前额度',
+    current: '当前用量',
     weekly: '每周限额',
-    used: '已用 $1%',
-    loading: '正在读取用量…',
-    unavailable: '暂未获取用量，点击查看',
-    refresh_tip: '手动刷新用量（30 秒冷却）',
+    used_full: '已用 $1%',
+    reset_short: '$1 重置',
+    loading: '同步中…',
+    loading_bar: '正在获取账户用量…',
+    unavailable: '暂未获取用量，点击查看官方详情',
+    refresh_tip: '刷新账户用量（30 秒冷却）',
     open_tip: '点击打开官方用量限额页面',
     just_now: '刚刚',
     mins_ago: '$1 分钟前',
     hours_ago: '$1 小时前',
-    throttled: '刷新过于频繁，请 $1 秒后再试',
+    throttled: '冷却中 · $1s',
   },
   zh_TW: {
-    current: '目前額度',
+    current: '目前用量',
     weekly: '每週限額',
-    used: '已用 $1%',
-    loading: '正在讀取用量…',
-    unavailable: '尚未取得用量，點擊查看',
-    refresh_tip: '手動重新整理用量（30 秒冷卻）',
+    used_full: '已用 $1%',
+    reset_short: '$1 重設',
+    loading: '同步中…',
+    loading_bar: '正在取得帳戶用量…',
+    unavailable: '尚未取得用量，點擊查看官方詳情',
+    refresh_tip: '重新整理帳戶用量（30 秒冷卻）',
     open_tip: '點擊開啟官方用量限額頁面',
     just_now: '剛剛',
     mins_ago: '$1 分鐘前',
     hours_ago: '$1 小時前',
-    throttled: '重新整理過於頻繁，請 $1 秒後再試',
+    throttled: '冷卻中 · $1s',
   },
   en: {
     current: 'Current',
     weekly: 'Weekly',
-    used: '$1% used',
-    loading: 'Loading usage…',
+    used_full: '$1% used',
+    reset_short: 'Resets $1',
+    loading: 'Syncing…',
+    loading_bar: 'Loading account usage…',
     unavailable: 'Usage unavailable — click to view',
     refresh_tip: 'Refresh usage (30s cooldown)',
     open_tip: 'Open official Usage Limits page',
     just_now: 'just now',
     mins_ago: '$1m ago',
     hours_ago: '$1h ago',
-    throttled: 'Please wait $1s before refreshing again',
+    throttled: 'Wait $1s',
   },
 };
 
-function resolveLocaleKey() {
-  const raw = (typeof geminiUserscript !== 'undefined' && geminiUserscript.locale)
-    || document.documentElement?.lang
-    || navigator.language
-    || 'en';
+function normalizeLocaleTag(raw) {
+  if (!raw) return '';
   const norm = String(raw).toLowerCase().replace(/-/g, '_');
   if (norm === 'zh' || norm === 'zh_cn' || norm === 'zh_sg' || norm.startsWith('zh_hans')) return 'zh_CN';
   if (norm === 'zh_tw' || norm === 'zh_hk' || norm === 'zh_mo' || norm.startsWith('zh_hant')) return 'zh_TW';
-  return 'en';
+  if (norm.startsWith('en')) return 'en';
+  return '';
+}
+
+function detectLocaleFromSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return '';
+  const sample = [
+    snapshot.current?.label,
+    snapshot.current?.resetText,
+    snapshot.weekly?.label,
+    snapshot.weekly?.resetText,
+  ].filter(Boolean).join(' ');
+  if (!sample) return '';
+  if (/[額週時設讀]/.test(sample)) return 'zh_TW';
+  if (/[\u4e00-\u9fff]/.test(sample)) return 'zh_CN';
+  return '';
+}
+
+function resolveLocaleKey(snapshot = currentSnapshot) {
+  // Prefer actual page language and parsed card language over Electron OS locale to avoid mixed zh/en UI.
+  const pageLocale = normalizeLocaleTag(document.documentElement?.lang);
+  if (pageLocale && pageLocale !== 'en') return pageLocale;
+
+  const snapLocale = detectLocaleFromSnapshot(snapshot);
+  if (snapLocale) return snapLocale;
+
+  if (pageLocale) return pageLocale;
+
+  const scriptLocale = normalizeLocaleTag(typeof geminiUserscript !== 'undefined' ? geminiUserscript.locale : '');
+  if (scriptLocale) return scriptLocale;
+
+  return normalizeLocaleTag(navigator.language) || 'en';
 }
 
 function tr(key, ...args) {
@@ -74,6 +108,27 @@ function tr(key, ...args) {
     text = text.replace(`$${idx + 1}`, String(arg));
   });
   return text;
+}
+
+function formatCompactReset(resetText) {
+  if (!resetText) return '';
+  const raw = String(resetText).trim();
+  if (!raw) return '';
+
+  const zhMatch = /^(?:重置时间|重設時間)\s*[:：]\s*(.+)$/.exec(raw);
+  if (zhMatch) {
+    const timePart = zhMatch[1]
+      .trim()
+      .replace(/(\d+月\d+日)(\d{1,2}:\d{2})/, '$1 $2');
+    return tr('reset_short', timePart);
+  }
+
+  const enMatch = /^resets?\s+(?:at\s+)?(.+)$/i.exec(raw);
+  if (enMatch) {
+    return tr('reset_short', enMatch[1].trim());
+  }
+
+  return raw;
 }
 
 function getAccountPrefix() {
@@ -92,126 +147,216 @@ function isOnUsagePage() {
 const CSS = `
 #${BAR_ID} {
   box-sizing: border-box;
+  container-type: inline-size;
   width: 100%;
   max-width: var(--gdu-usage-max-width, 830px);
-  margin: 6px auto 2px;
-  padding: 4px 12px;
+  min-height: 32px;
+  margin: 8px auto 2px;
+  padding: 4px 6px 4px 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  border-radius: 12px;
-  font-family: inherit;
+  gap: 10px;
+  flex-wrap: nowrap;
+  border-radius: 16px;
+  font-family: "Google Sans Flex", "Google Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Helvetica Neue", system-ui, -apple-system, sans-serif;
   font-size: 12px;
-  line-height: 1.35;
-  color: var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.72));
-  background: color-mix(in srgb, var(--gem-sys-color--surface-container, rgba(255, 255, 255, 0.05)) 65%, transparent);
-  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  font-weight: 400;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+  -webkit-font-smoothing: antialiased;
+  color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.72)));
+  background: var(--lumi-sys-color--surface-container-low, color-mix(in srgb, var(--gem-sys-color--surface-container, #1e1f20) 58%, transparent));
+  border: 1px solid var(--lumi-sys-color--on-surface-low, color-mix(in srgb, currentColor 11%, transparent));
+  transition: background-color 160ms ease, border-color 160ms ease;
   user-select: none;
   pointer-events: auto;
+}
+#${BAR_ID}:hover {
+  background: var(--lumi-sys-color--surface-container, color-mix(in srgb, var(--gem-sys-color--surface-container, #1e1f20) 78%, transparent));
+  border-color: color-mix(in srgb, currentColor 18%, transparent);
 }
 #${BAR_ID}.gdu-usage-full {
   max-width: none;
 }
-#${BAR_ID} .gdu-usage-main {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px 14px;
-  min-width: 0;
-  cursor: pointer;
+#${BAR_ID} * {
+  box-sizing: border-box;
 }
-#${BAR_ID} .gdu-usage-main:hover {
-  color: var(--gem-sys-color--on-surface, rgba(255, 255, 255, 0.92));
+#${BAR_ID} .gdu-usage-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  cursor: pointer;
+  padding: 2px 4px 2px 0;
+  border-radius: 10px;
 }
 #${BAR_ID} .gdu-usage-badge {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
+  justify-content: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
   font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  background: color-mix(in srgb, #8ab4f8 20%, transparent);
-  color: #8ab4f8;
-  border: 1px solid color-mix(in srgb, #8ab4f8 35%, transparent);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: color-mix(in srgb, var(--gem-sys-color--primary, #8ab4f8) 16%, transparent);
+  color: var(--lumi-sys-color-acc-color--accent, var(--gem-sys-color--primary, #a8c7fa));
+  border: 1px solid color-mix(in srgb, var(--gem-sys-color--primary, #8ab4f8) 28%, transparent);
+}
+#${BAR_ID} .gdu-usage-badge.plan-ultra {
+  background: color-mix(in srgb, #c58af9 16%, transparent);
+  color: #d7aefb;
+  border-color: color-mix(in srgb, #c58af9 30%, transparent);
+}
+#${BAR_ID} .gdu-usage-badge.plan-plus {
+  background: color-mix(in srgb, #81c995 16%, transparent);
+  color: #a8dab5;
+  border-color: color-mix(in srgb, #81c995 30%, transparent);
+}
+#${BAR_ID} .gdu-usage-sep {
+  width: 1px;
+  height: 12px;
+  flex-shrink: 0;
+  background: color-mix(in srgb, currentColor 16%, transparent);
 }
 #${BAR_ID} .gdu-usage-metric {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+  min-width: 0;
   white-space: nowrap;
 }
 #${BAR_ID} .gdu-usage-label {
-  opacity: 0.85;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.72)));
 }
 #${BAR_ID} .gdu-usage-track {
   position: relative;
   width: 52px;
-  height: 5px;
-  border-radius: 999px;
+  height: 4px;
+  flex-shrink: 0;
+  border-radius: 9999px;
   overflow: hidden;
-  background: color-mix(in srgb, currentColor 18%, transparent);
+  background: color-mix(in srgb, currentColor 16%, transparent);
 }
 #${BAR_ID} .gdu-usage-fill {
   position: absolute;
   inset: 0 auto 0 0;
-  border-radius: 999px;
-  background: #8ab4f8;
-  transition: width 220ms ease;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, #669df6, #a8c7fa);
+  transition: width 240ms cubic-bezier(0.2, 0, 0, 1);
 }
 #${BAR_ID} .gdu-usage-fill.warn {
-  background: #fdd663;
+  background: linear-gradient(90deg, #f9ab00, #fdd663);
 }
 #${BAR_ID} .gdu-usage-fill.danger {
-  background: #f28b82;
+  background: linear-gradient(90deg, #ea4335, #f28b82);
 }
 #${BAR_ID} .gdu-usage-val {
+  font-size: 12px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  color: var(--lumi-sys-color--on-surface, var(--gem-sys-color--on-surface, #e3e3e3));
+}
+#${BAR_ID} .gdu-usage-val.warn {
+  color: #fdd663;
+}
+#${BAR_ID} .gdu-usage-val.danger {
+  color: #f28b82;
 }
 #${BAR_ID} .gdu-usage-reset {
-  opacity: 0.68;
   font-size: 11px;
+  color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.56)));
+  opacity: 0.78;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#${BAR_ID} .gdu-usage-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background: var(--gem-sys-color--primary, #8ab4f8);
+  opacity: 0.75;
+}
+#${BAR_ID} .gdu-usage-status-dot.pulsing {
+  animation: gdu-usage-pulse 1.2s ease-in-out infinite;
 }
 #${BAR_ID} .gdu-usage-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   margin-left: auto;
   flex-shrink: 0;
 }
 #${BAR_ID} .gdu-usage-time {
-  opacity: 0.62;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.52)));
+  opacity: 0.72;
   white-space: nowrap;
+  padding-right: 2px;
+}
+#${BAR_ID} .gdu-usage-time.notice {
+  color: var(--lumi-sys-color-acc-color--accent, var(--gem-sys-color--primary, #a8c7fa));
+  opacity: 0.95;
 }
 #${BAR_ID} .gdu-usage-refresh {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: none;
-  border-radius: 50%;
+  border-radius: 9999px;
   background: transparent;
-  color: inherit;
+  color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.72)));
   cursor: pointer;
-  opacity: 0.72;
-  transition: opacity 150ms ease, background-color 150ms ease;
+  outline: none;
+  transition: color 150ms ease, background-color 150ms ease, transform 150ms ease;
 }
 #${BAR_ID} .gdu-usage-refresh:hover {
-  opacity: 1;
-  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: var(--lumi-sys-color--on-surface, var(--gem-sys-color--on-surface, #ffffff));
+  background: var(--lumi-sys-color-states--hover-on-surface, color-mix(in srgb, currentColor 11%, transparent));
+}
+#${BAR_ID} .gdu-usage-refresh:active {
+  transform: scale(0.92);
+}
+#${BAR_ID} .gdu-usage-refresh:focus-visible {
+  outline: 2px solid var(--gem-sys-color--primary, #8ab4f8);
+  outline-offset: -2px;
 }
 #${BAR_ID} .gdu-usage-refresh.spinning svg {
-  animation: gdu-usage-spin 0.9s linear infinite;
+  animation: gdu-usage-spin 0.85s linear infinite;
+}
+@container (max-width: 660px) {
+  #${BAR_ID} .gdu-usage-reset {
+    display: none;
+  }
+}
+@container (max-width: 460px) {
+  #${BAR_ID} .gdu-usage-track {
+    width: 36px;
+  }
+  #${BAR_ID} .gdu-usage-time {
+    display: none;
+  }
 }
 @keyframes gdu-usage-spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+@keyframes gdu-usage-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.1); }
 }
 `;
 
@@ -228,7 +373,11 @@ let wasGenerating = false;
 let barEl = null;
 
 function ensureStyle() {
-  if (document.getElementById(STYLE_ID)) return;
+  const existing = document.getElementById(STYLE_ID);
+  if (existing) {
+    existing.textContent = CSS;
+    return;
+  }
   const style = document.createElement('style');
   style.id = STYLE_ID;
   style.textContent = CSS;
@@ -280,6 +429,37 @@ function createRefreshIcon() {
   return svg;
 }
 
+function getLevelClass(percent) {
+  if (typeof percent !== 'number' || !Number.isFinite(percent)) return '';
+  if (percent >= 90) return ' danger';
+  if (percent >= 70) return ' warn';
+  return '';
+}
+
+function buildDetailTooltip(snapshot) {
+  const lines = [];
+  if (snapshot?.plan) lines.push(snapshot.plan);
+  const appendMetric = (fallback, metric) => {
+    if (!metric) return;
+    const label = metric.label || fallback;
+    const val = typeof metric.percent === 'number' && Number.isFinite(metric.percent)
+      ? tr('used_full', metric.percent)
+      : (metric.usedText || '');
+    const reset = metric.resetText ? ` · ${metric.resetText}` : '';
+    lines.push(`${label}：${val}${reset}`);
+  };
+  appendMetric(tr('current'), snapshot?.current);
+  appendMetric(tr('weekly'), snapshot?.weekly);
+  if (Array.isArray(snapshot?.extras)) {
+    for (const extra of snapshot.extras) {
+      if (!extra || (!extra.label && !extra.text)) continue;
+      lines.push(extra.label && extra.text ? `${extra.label}：${extra.text}` : (extra.label || extra.text));
+    }
+  }
+  lines.push(tr('open_tip'));
+  return lines.join('\n');
+}
+
 function makeMetricEl(fallbackLabel, metric) {
   if (!metric) return null;
   const wrap = document.createElement('span');
@@ -290,27 +470,31 @@ function makeMetricEl(fallbackLabel, metric) {
   label.textContent = metric.label || fallbackLabel;
   wrap.appendChild(label);
 
-  if (typeof metric.percent === 'number' && Number.isFinite(metric.percent)) {
+  const hasPct = typeof metric.percent === 'number' && Number.isFinite(metric.percent);
+  const levelClass = getLevelClass(metric.percent);
+
+  if (hasPct) {
+    const clamped = Math.max(0, Math.min(100, metric.percent));
+    const visualWidth = clamped > 0 && clamped < 6 ? 6 : clamped;
     const track = document.createElement('span');
     track.className = 'gdu-usage-track';
     const fill = document.createElement('span');
-    fill.className = 'gdu-usage-fill' + (metric.percent >= 90 ? ' danger' : metric.percent >= 70 ? ' warn' : '');
-    fill.style.width = `${Math.max(0, Math.min(100, metric.percent))}%`;
+    fill.className = 'gdu-usage-fill' + levelClass;
+    fill.style.width = `${visualWidth}%`;
     track.appendChild(fill);
     wrap.appendChild(track);
   }
 
   const val = document.createElement('span');
-  val.className = 'gdu-usage-val';
-  val.textContent = typeof metric.percent === 'number' && Number.isFinite(metric.percent)
-    ? tr('used', metric.percent)
-    : (metric.usedText || '');
+  val.className = 'gdu-usage-val' + levelClass;
+  val.textContent = hasPct ? `${metric.percent}%` : (metric.usedText || '');
   wrap.appendChild(val);
 
-  if (metric.resetText) {
+  const compactReset = formatCompactReset(metric.resetText);
+  if (compactReset) {
     const reset = document.createElement('span');
     reset.className = 'gdu-usage-reset';
-    reset.textContent = `(${metric.resetText})`;
+    reset.textContent = `· ${compactReset}`;
     wrap.appendChild(reset);
   }
   return wrap;
@@ -338,47 +522,78 @@ function renderBar() {
 
   const main = document.createElement('div');
   main.className = 'gdu-usage-main';
-  main.title = tr('open_tip');
+  main.title = currentSnapshot ? buildDetailTooltip(currentSnapshot) : tr('open_tip');
   main.addEventListener('click', ev => {
     ev.preventDefault();
     ev.stopPropagation();
     navigateToUsage();
   });
 
-  if (currentSnapshot && (currentSnapshot.current || currentSnapshot.weekly || (currentSnapshot.extras && currentSnapshot.extras.length))) {
+  const hasMetrics = Boolean(
+    currentSnapshot &&
+    (currentSnapshot.current || currentSnapshot.weekly || (currentSnapshot.extras && currentSnapshot.extras.length)),
+  );
+
+  if (hasMetrics) {
     if (currentSnapshot.plan) {
       const badge = document.createElement('span');
-      badge.className = 'gdu-usage-badge';
+      const planLower = String(currentSnapshot.plan).toLowerCase();
+      const planVariant = planLower.includes('ultra')
+        ? ' plan-ultra'
+        : planLower.includes('plus')
+          ? ' plan-plus'
+          : '';
+      badge.className = 'gdu-usage-badge' + planVariant;
       badge.textContent = currentSnapshot.plan;
       main.appendChild(badge);
     }
+
+    const items = [];
     const curNode = makeMetricEl(tr('current'), currentSnapshot.current);
-    if (curNode) main.appendChild(curNode);
+    if (curNode) items.push(curNode);
     const weekNode = makeMetricEl(tr('weekly'), currentSnapshot.weekly);
-    if (weekNode) main.appendChild(weekNode);
+    if (weekNode) items.push(weekNode);
     if (Array.isArray(currentSnapshot.extras)) {
       for (const extra of currentSnapshot.extras) {
         if (!extra || (!extra.label && !extra.text)) continue;
         const item = document.createElement('span');
         item.className = 'gdu-usage-metric';
-        item.textContent = extra.label && extra.text ? `${extra.label}: ${extra.text}` : (extra.label || extra.text);
-        main.appendChild(item);
+        item.textContent = extra.label && extra.text ? `${extra.label} ${extra.text}` : (extra.label || extra.text);
+        items.push(item);
       }
     }
+
+    items.forEach((node, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'gdu-usage-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        main.appendChild(sep);
+      }
+      main.appendChild(node);
+    });
   } else {
+    const dot = document.createElement('span');
+    dot.className = 'gdu-usage-status-dot' + (loading ? ' pulsing' : '');
+    dot.setAttribute('aria-hidden', 'true');
+    main.appendChild(dot);
+
     const status = document.createElement('span');
     status.className = 'gdu-usage-label';
-    status.textContent = loading ? tr('loading') : tr('unavailable');
+    status.textContent = loading ? tr('loading_bar') : tr('unavailable');
     main.appendChild(status);
   }
 
   const right = document.createElement('div');
   right.className = 'gdu-usage-right';
 
-  const timeEl = document.createElement('span');
-  timeEl.className = 'gdu-usage-time';
-  timeEl.textContent = noticeText || (loading ? tr('loading') : (currentSnapshot ? formatRelativeTime(currentSnapshot.updatedAt) : ''));
-  right.appendChild(timeEl);
+  const statusText = noticeText || (loading ? tr('loading') : (currentSnapshot ? formatRelativeTime(currentSnapshot.updatedAt) : ''));
+  if (statusText) {
+    const timeEl = document.createElement('span');
+    timeEl.className = 'gdu-usage-time' + (noticeText ? ' notice' : '');
+    timeEl.textContent = statusText;
+    right.appendChild(timeEl);
+  }
 
   const btn = document.createElement('button');
   btn.type = 'button';

@@ -98,7 +98,9 @@ publish-aur:
 	@MSG="$(MSG)" bash scripts/release.sh publish-aur
 
 clean:
+	@chmod -R u+w .tmp/build 2>/dev/null || true
 	@rm -rf dist .tmp/dev .tmp/build
 
 clean-all: clean
+	@chmod -R u+w .tmp/cache 2>/dev/null || true
 	@rm -rf .tmp/cache

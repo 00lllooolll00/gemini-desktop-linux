@@ -1996,6 +1996,11 @@ const usageLastErrorAt = new Map();
 const usageInFlight = new Map();
 const activeUsageWindows = new Set();
 const activeUsageWebContents = new WeakSet();
+let isCreatingUsageWindow = false;
+
+function isInternalUsageWindow(win) {
+  return Boolean(isCreatingUsageWindow || (win && activeUsageWindows.has(win)));
+}
 
 function destroyActiveUsageWindows() {
   for (const win of Array.from(activeUsageWindows)) {
@@ -2268,20 +2273,25 @@ async function fetchUsageFromHiddenWindow(accountPrefix) {
     };
 
     try {
-      win = new BrowserWindow({
-        show: false,
-        width: 1100,
-        height: 820,
-        skipTaskbar: true,
-        focusable: false,
-        webPreferences: {
-          nodeIntegration: false,
-          contextIsolation: true,
-          sandbox: true,
-          backgroundThrottling: false,
-        },
-      });
-      activeUsageWindows.add(win);
+      isCreatingUsageWindow = true;
+      try {
+        win = new BrowserWindow({
+          show: false,
+          width: 1100,
+          height: 820,
+          skipTaskbar: true,
+          focusable: false,
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+            backgroundThrottling: false,
+          },
+        });
+        activeUsageWindows.add(win);
+      } finally {
+        isCreatingUsageWindow = false;
+      }
     } catch (err) {
       finishErr(err);
       return;
@@ -2598,6 +2608,7 @@ module.exports = {
   captureWindowSource,
   getUsageSnapshot,
   reportUsageSnapshot,
+  isInternalUsageWindow,
   getUiZoomState,
   setUiZoomFactor,
   normalizeUiZoomFactor,

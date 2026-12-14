@@ -126,7 +126,7 @@ ensure_go_deps() {
   echo "Downloading Go connector module dependencies..."
   (
     cd "${SRC_DIR}/connector"
-    GOMODCACHE="$go_mod_cache" go mod download
+    GOMODCACHE="$go_mod_cache" go mod download -modcacherw
   )
   printf '%s\n' "$desired" > "$stamp"
 }
@@ -624,7 +624,10 @@ cmd_arch() {
 
   local arch_dir="${REPO_ROOT}/.tmp/build/arch"
   local build_dir="${arch_dir}/build"
-  rm -rf "$arch_dir"
+  if [[ -e "$arch_dir" ]]; then
+    chmod -R u+w "$arch_dir" 2>/dev/null || true
+    rm -rf "$arch_dir"
+  fi
   mkdir -p "$build_dir"
 
   if [[ "${FROM_TAG:-0}" == "1" ]]; then

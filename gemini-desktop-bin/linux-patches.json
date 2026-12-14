@@ -1353,5 +1353,20 @@
       "pattern": "$N.contextBridge.exposeInMainWorld(\"geminiNative\", $API)"
     },
     "fix": "$N.contextBridge.exposeInMainWorld(\"geminiNative\", $API); $N.contextBridge.exposeInMainWorld(\"geminiLinuxUsage\", { getUsage: opts => $N.ipcRenderer.invoke(\"linux:get-usage\", opts && typeof opts === \"object\" ? { force: opts.force === !0, cacheOnly: opts.cacheOnly === !0 } : {}), reportUsage: snap => { snap && typeof snap === \"object\" && $N.ipcRenderer.send(\"linux:report-usage\", snap); } })"
+  },
+  {
+    "id": "linux-ignore-usage-child-window",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "pattern": "if ($CC || $FP() || $E1() || !$T || $T === $A || $T === $YR() || $T === $RN()) return",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {"pattern": "\"window_manager:child\"", "stopBy": "end"},
+        "stopBy": "end"
+      }
+    },
+    "fix": "if ($CC || $FP() || $E1() || require(\"./linux.cjs\").isInternalUsageWindow($T) || !$T || $T === $A || $T === $YR() || $T === $RN()) return;"
   }
 ]
