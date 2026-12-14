@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"gemini-connector/internal/proto"
@@ -48,10 +49,12 @@ type McpServerConfig struct {
 	Command        string            `json:"command,omitempty"`
 	Args           []string          `json:"args,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
+	EnvFile        string            `json:"envFile,omitempty"`
 	Cwd            string            `json:"cwd,omitempty"`
 	ServerURL      string            `json:"serverUrl,omitempty"`
 	URL            string            `json:"url,omitempty"`
 	Headers        map[string]string `json:"headers,omitempty"`
+	OAuth          *McpOAuthConfig   `json:"oauth,omitempty"`
 	DisplayName    string            `json:"displayName,omitempty"`
 	Description    string            `json:"description,omitempty"`
 	Disabled       bool              `json:"disabled,omitempty"`
@@ -59,10 +62,14 @@ type McpServerConfig struct {
 }
 
 func (c McpServerConfig) remoteURL() string {
-	if u := os.ExpandEnv(strings.TrimSpace(c.ServerURL)); u != "" {
+	return c.remoteURLWith(os.LookupEnv)
+}
+
+func (c McpServerConfig) remoteURLWith(lookup func(string) (string, bool)) string {
+	if u := expandMcpValue(strings.TrimSpace(c.ServerURL), lookup); u != "" {
 		return u
 	}
-	return os.ExpandEnv(strings.TrimSpace(c.URL))
+	return expandMcpValue(strings.TrimSpace(c.URL), lookup)
 }
 
 // AntigravityMcpConfigPath returns ~/.gemini/config/mcp_config.json.
@@ -107,8 +114,10 @@ type mcpClientEntry struct {
 
 // McpManager manages MCP server connections cached per chat via the official MCP Go SDK.
 type McpManager struct {
-	configPath string
-	log        *log.Logger
+	configPath  string
+	envFilePath string
+	oauthStore  *mcpOAuthStore
+	log         *log.Logger
 
 	mu          sync.Mutex
 	attachments *AttachmentManager
@@ -132,14 +141,69 @@ func NewMcpManager(configPath string, logger *log.Logger) *McpManager {
 	if logger == nil {
 		logger = log.Default()
 	}
+	envPath, _ := DefaultMcpEnvFilePath()
 	return &McpManager{
-		configPath: strings.TrimSpace(configPath),
-		log:        logger,
-		servers:    make(map[string]McpServerConfig),
-		clients:    make(map[mcpClientKey]*mcpClientEntry),
-		idleTTL:    defaultMcpIdleTTL,
-		idleTimers: make(map[string]*time.Timer),
+		configPath:  strings.TrimSpace(configPath),
+		envFilePath: strings.TrimSpace(envPath),
+		oauthStore:  newMcpOAuthStore("", logger),
+		log:         logger,
+		servers:     make(map[string]McpServerConfig),
+		clients:     make(map[mcpClientKey]*mcpClientEntry),
+		idleTTL:     defaultMcpIdleTTL,
+		idleTimers:  make(map[string]*time.Timer),
 	}
+}
+
+// SetStateDir configures where MCP OAuth tokens are persisted (mcp-oauth.json).
+func (m *McpManager) SetStateDir(stateDir string) {
+	if m == nil {
+		return
+	}
+	stateDir = strings.TrimSpace(stateDir)
+	if stateDir == "" {
+		return
+	}
+	m.mu.Lock()
+	store := m.oauthStore
+	m.mu.Unlock()
+	if store != nil {
+		store.SetPath(filepath.Join(stateDir, "mcp-oauth.json"))
+	}
+}
+
+// SetEnvFilePath overrides the default ~/.config/gemini-desktop/mcp.env path.
+func (m *McpManager) SetEnvFilePath(envPath string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.envFilePath = strings.TrimSpace(envPath)
+	m.mu.Unlock()
+}
+
+// SetOAuthBrowserOpener overrides the browser launcher used for interactive MCP OAuth flows.
+func (m *McpManager) SetOAuthBrowserOpener(fn func(string) error) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	store := m.oauthStore
+	m.mu.Unlock()
+	if store != nil {
+		store.SetBrowserOpener(fn)
+	}
+}
+
+// ClearOAuthCache removes all persisted MCP OAuth tokens and closes cached clients.
+func (m *McpManager) ClearOAuthCache() error {
+	if m == nil {
+		return nil
+	}
+	m.CloseAll()
+	if m.oauthStore != nil {
+		return m.oauthStore.ClearAll()
+	}
+	return nil
 }
 
 // SetIdleTTL configures how long cached MCP clients stay warm after ScheduleStopChat.
@@ -372,7 +436,13 @@ func (m *McpManager) getOrStartClient(ctx context.Context, chatID, serverName st
 		_ = stale.Close()
 	}
 
-	client, err := startMcpClient(ctx, serverName, srv)
+	m.mu.Lock()
+	envPath := m.envFilePath
+	cfgDir := filepath.Dir(m.configPath)
+	oauthStore := m.oauthStore
+	m.mu.Unlock()
+
+	client, err := startMcpClientWithDeps(ctx, serverName, srv, envPath, cfgDir, oauthStore, m.log)
 	if err != nil {
 		m.log.Printf("[McpTools] Failed to start MCP server '%s': %v", serverName, err)
 		return nil, err
@@ -523,7 +593,7 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 		}
 		desc := strings.TrimSpace(srv.Description)
 
-		listCtx, cancel := context.WithTimeout(ctx, mcpListTimeout(srv))
+		listCtx, cancel := context.WithTimeout(ctx, m.effectiveListTimeout(srv))
 		client, err := m.getOrStartClient(listCtx, chatID, name, srv)
 		var listed []mcpToolDef
 		if err == nil {
@@ -651,7 +721,7 @@ func (m *McpManager) ExecuteTool(ctx context.Context, chatID, serverName, toolNa
 
 	m.log.Printf("[McpTools] Calling '%s' on server '%s' (destructiveHint: %v)", toolName, serverName, destructiveHint)
 
-	callCtx, cancel := context.WithTimeout(ctx, mcpCallTimeout(srv))
+	callCtx, cancel := context.WithTimeout(ctx, m.effectiveCallTimeout(srv))
 	defer cancel()
 
 	client, err := m.getOrStartClient(callCtx, chatID, serverName, srv)
@@ -680,6 +750,53 @@ func (m *McpManager) ExecuteTool(ctx context.Context, chatID, serverName, toolNa
 		},
 		Attachments: atts,
 	}
+}
+
+func (m *McpManager) needsInteractiveOAuthTimeout(srv McpServerConfig) bool {
+	if srv.OAuth == nil {
+		return false
+	}
+	if expandMcpPath(srv.Command) != "" {
+		return false
+	}
+	for k := range srv.Headers {
+		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
+			return false
+		}
+	}
+	m.mu.Lock()
+	envPath := m.envFilePath
+	cfgDir := filepath.Dir(m.configPath)
+	store := m.oauthStore
+	m.mu.Unlock()
+	lookup, _ := resolveMcpEnvLayers(envPath, cfgDir, srv)
+	endpoint := srv.remoteURLWith(lookup)
+	if endpoint == "" || store == nil {
+		return false
+	}
+	return !store.HasUsableToken(endpoint)
+}
+
+func (m *McpManager) effectiveListTimeout(srv McpServerConfig) time.Duration {
+	base := mcpListTimeout(srv)
+	if m != nil && m.needsInteractiveOAuthTimeout(srv) {
+		want := defaultMcpOAuthFlowTimeout + 15*time.Second
+		if want > base {
+			return want
+		}
+	}
+	return base
+}
+
+func (m *McpManager) effectiveCallTimeout(srv McpServerConfig) time.Duration {
+	base := mcpCallTimeout(srv)
+	if m != nil && m.needsInteractiveOAuthTimeout(srv) {
+		want := defaultMcpOAuthFlowTimeout + 15*time.Second
+		if want > base {
+			return want
+		}
+	}
+	return base
 }
 
 func mcpListTimeout(srv McpServerConfig) time.Duration {
@@ -1053,36 +1170,38 @@ func expandMcpPath(raw string) string {
 }
 
 func startMcpClient(ctx context.Context, name string, cfg McpServerConfig) (*mcpClient, error) {
-	if expandMcpPath(cfg.Command) != "" {
-		return startStdioMcpClient(ctx, name, cfg)
+	envPath, _ := DefaultMcpEnvFilePath()
+	return startMcpClientWithDeps(ctx, name, cfg, envPath, "", nil, nil)
+}
+
+func startMcpClientWithDeps(ctx context.Context, name string, cfg McpServerConfig, envFilePath, configDir string, oauthStore *mcpOAuthStore, logger *log.Logger) (*mcpClient, error) {
+	lookup, mergedEnv := resolveMcpEnvLayers(envFilePath, configDir, cfg)
+	if expandMcpPathWith(cfg.Command, lookup) != "" {
+		return startStdioMcpClient(ctx, name, cfg, lookup, mergedEnv)
 	}
-	if cfg.remoteURL() != "" {
-		return startHTTPMcpClient(ctx, name, cfg)
+	if cfg.remoteURLWith(lookup) != "" {
+		return startHTTPMcpClient(ctx, name, cfg, lookup, oauthStore, logger)
 	}
 	return nil, errors.New("MCP server config must specify command or serverUrl/url")
 }
 
-func startStdioMcpClient(ctx context.Context, name string, cfg McpServerConfig) (*mcpClient, error) {
-	cmdPath := expandMcpPath(cfg.Command)
+func startStdioMcpClient(ctx context.Context, name string, cfg McpServerConfig, lookup func(string) (string, bool), mergedEnv []string) (*mcpClient, error) {
+	cmdPath := expandMcpPathWith(cfg.Command, lookup)
 	if cmdPath == "" {
 		return nil, errors.New("empty command in MCP server config")
 	}
 	args := make([]string, len(cfg.Args))
 	for i, a := range cfg.Args {
-		args[i] = os.ExpandEnv(a)
+		args[i] = expandMcpValue(a, lookup)
 	}
 
 	cmd := exec.Command(cmdPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if cwd := expandMcpPath(cfg.Cwd); cwd != "" {
+	if cwd := expandMcpPathWith(cfg.Cwd, lookup); cwd != "" {
 		cmd.Dir = cwd
 	}
-	if len(cfg.Env) > 0 {
-		env := os.Environ()
-		for k, v := range cfg.Env {
-			env = append(env, k+"="+os.ExpandEnv(v))
-		}
-		cmd.Env = env
+	if len(mergedEnv) > 0 {
+		cmd.Env = mergedEnv
 	}
 
 	stderrBuf := &ringStderr{max: maxMcpStderrBytes}
@@ -1130,8 +1249,39 @@ func (rt *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	return rt.base.RoundTrip(cloned)
 }
 
-func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig) (*mcpClient, error) {
-	endpoint := cfg.remoteURL()
+func expandMcpOAuthConfig(cfg *McpOAuthConfig, lookup func(string) (string, bool)) *McpOAuthConfig {
+	if cfg == nil {
+		return nil
+	}
+	out := &McpOAuthConfig{
+		ClientID:     expandMcpValue(strings.TrimSpace(cfg.ClientID), lookup),
+		ClientSecret: expandMcpValue(strings.TrimSpace(cfg.ClientSecret), lookup),
+		CallbackPort: cfg.CallbackPort,
+		RedirectURI:  expandMcpValue(strings.TrimSpace(cfg.RedirectURI), lookup),
+	}
+	if len(cfg.Scopes) > 0 {
+		out.Scopes = make([]string, 0, len(cfg.Scopes))
+		for _, sc := range cfg.Scopes {
+			sc = strings.TrimSpace(expandMcpValue(sc, lookup))
+			if sc != "" {
+				out.Scopes = append(out.Scopes, sc)
+			}
+		}
+	}
+	return out
+}
+
+func hasAuthorizationHeader(headers map[string]string) bool {
+	for k, v := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), "authorization") && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig, lookup func(string) (string, bool), oauthStore *mcpOAuthStore, logger *log.Logger) (*mcpClient, error) {
+	endpoint := cfg.remoteURLWith(lookup)
 	if endpoint == "" {
 		return nil, errors.New("empty serverUrl in MCP server config")
 	}
@@ -1141,7 +1291,7 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig) (
 		if k == "" {
 			continue
 		}
-		headers[k] = os.ExpandEnv(v)
+		headers[k] = expandMcpValue(v, lookup)
 	}
 
 	var baseTransport *http.Transport
@@ -1152,18 +1302,34 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig) (
 	}
 	baseTransport.Proxy = http.ProxyFromEnvironment
 
+	headerRT := &headerRoundTripper{
+		base:    baseTransport,
+		headers: headers,
+	}
 	httpClient := &http.Client{
-		Transport: &headerRoundTripper{
-			base:    baseTransport,
-			headers: headers,
-		},
+		Transport: headerRT,
+	}
+
+	var oauthHandler auth.OAuthHandler
+	if !hasAuthorizationHeader(headers) {
+		oauthHTTPClient := &http.Client{Transport: baseTransport}
+		oauthHandler = newMcpOAuthHandler(name, endpoint, expandMcpOAuthConfig(cfg.OAuth, lookup), oauthHTTPClient, oauthStore, logger)
+	}
+	sseHTTPClient := httpClient
+	if oauthHandler != nil {
+		sseHTTPClient = &http.Client{
+			Transport: &oauthHTTPRoundTripper{
+				base:    headerRT,
+				handler: oauthHandler,
+			},
+		}
 	}
 
 	sdkClient := newSDKClient()
 	if strings.EqualFold(strings.TrimSpace(cfg.Type), "sse") {
 		tr := &mcp.SSEClientTransport{
 			Endpoint:     endpoint,
-			HTTPClient:   httpClient,
+			HTTPClient:   sseHTTPClient,
 			MaxEventSize: maxMcpMessageBytes,
 		}
 		session, err := sdkClient.Connect(ctx, tr, nil)
@@ -1176,6 +1342,7 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig) (
 	streamTr := &mcp.StreamableClientTransport{
 		Endpoint:     endpoint,
 		HTTPClient:   httpClient,
+		OAuthHandler: oauthHandler,
 		MaxEventSize: maxMcpMessageBytes,
 	}
 	session, err := sdkClient.Connect(ctx, streamTr, nil)
@@ -1184,11 +1351,11 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig) (
 	}
 
 	// Fallback to legacy HTTP+SSE transport when explicitly pointed at an SSE endpoint
-	// or when Streamable HTTP is rejected.
+	// or when Streamable HTTP is rejected (never retry on OAuth/401 failures).
 	if ctx.Err() == nil && shouldFallbackToSSE(endpoint, err) {
 		sseTr := &mcp.SSEClientTransport{
 			Endpoint:     endpoint,
-			HTTPClient:   httpClient,
+			HTTPClient:   sseHTTPClient,
 			MaxEventSize: maxMcpMessageBytes,
 		}
 		if sseSess, sseErr := sdkClient.Connect(ctx, sseTr, nil); sseErr == nil {
@@ -1199,12 +1366,15 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig) (
 }
 
 func shouldFallbackToSSE(endpoint string, err error) bool {
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "oauth") || strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized") {
+		return false
+	}
 	if u, perr := url.Parse(endpoint); perr == nil {
 		if strings.HasSuffix(strings.ToLower(strings.TrimRight(u.Path, "/")), "/sse") {
 			return true
 		}
 	}
-	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "404") ||
 		strings.Contains(msg, "405") ||
 		strings.Contains(msg, "method not allowed") ||

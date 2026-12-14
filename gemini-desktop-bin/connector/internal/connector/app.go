@@ -167,6 +167,7 @@ func NewApp(opts Options) (*App, error) {
 	app.attachments = tools.NewAttachmentManager(app.tokens, logger)
 
 	app.mcp = tools.NewMcpManager(resolveMcpConfigPath(opts, stateDir, policyStore.UseAntigravityMcp()), logger)
+	app.mcp.SetStateDir(stateDir)
 	app.mcp.SetAttachments(app.attachments)
 
 	browserCfgPath := ""

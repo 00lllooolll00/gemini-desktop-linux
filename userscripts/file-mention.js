@@ -1,0 +1,813 @@
+// @name @File Path Mentions
+// @name:zh-CN @文件 路径引用
+// @name:zh-TW @檔案 路徑引用
+// @description Type @ in the chat input to fuzzy-search files in connected folders and insert file path references (like AI coding agents).
+// @description:zh-CN 在输入框输入 @ 模糊搜索已连接目录中的文件并插入路径引用（类似 AI Agent 的 @file）。
+// @description:zh-TW 在輸入框輸入 @ 模糊搜尋已連線目錄中的檔案並插入路徑引用（類似 AI Agent 的 @file）。
+// @target main
+
+const STYLE_ID = 'gdu-file-mention-style';
+const POPUP_ID = 'gdu-file-mention-popup';
+const SUPPRESS_CLASS = 'gdu-fm-suppress-native';
+const MODE_KEY = 'gemini-userscript:file-mention:path-mode';
+const DEBOUNCE_MS = 60;
+const SEARCH_LIMIT = 30;
+const TRIGGER_RE = /(?:^|[\s(\[{"'‘“，。！？：；、])@([^\s@]*)$/;
+
+const I18N = {
+  title: {
+    zh_CN: '引用已连接目录文件',
+    zh_TW: '引用已連線目錄檔案',
+    en: 'Reference connected files',
+  },
+  scope_chat: {
+    zh_CN: '当前对话 · $1 个目录',
+    zh_TW: '目前對話 · $1 個目錄',
+    en: 'Chat · $1 folder(s)',
+  },
+  scope_mounted: {
+    zh_CN: '已挂载 · $1 个目录',
+    zh_TW: '已掛載 · $1 個目錄',
+    en: 'Mounted · $1 folder(s)',
+  },
+  refresh_title: {
+    zh_CN: '刷新文件列表缓存',
+    zh_TW: '重新整理檔案列表快取',
+    en: 'Refresh file list cache',
+  },
+  empty_no_folders: {
+    zh_CN: '暂无已连接目录。请先在输入框工具栏或「设置 → Tasks」中连接文件夹。',
+    zh_TW: '尚無已連線目錄。請先在輸入框工具列或「設定 → Tasks」中連線資料夾。',
+    en: 'No connected folders yet. Connect a folder from the chat toolbar or Settings → Tasks.',
+  },
+  empty_no_matches: {
+    zh_CN: '未找到匹配的文件',
+    zh_TW: '找不到符合的檔案',
+    en: 'No matching files found',
+  },
+  bridge_unavailable: {
+    zh_CN: '当前应用构建未启用文件检索桥接（请重新构建并重启 Gemini Desktop）。',
+    zh_TW: '目前應用建置未啟用檔案檢索橋接（請重新建置並重啟 Gemini Desktop）。',
+    en: 'File search bridge unavailable (rebuild and restart Gemini Desktop).',
+  },
+  loading: {
+    zh_CN: '搜索中…',
+    zh_TW: '搜尋中…',
+    en: 'Searching…',
+  },
+  mode_auto: {
+    zh_CN: '路径：自动',
+    zh_TW: '路徑：自動',
+    en: 'Path: Auto',
+  },
+  mode_relative: {
+    zh_CN: '路径：相对',
+    zh_TW: '路徑：相對',
+    en: 'Path: Relative',
+  },
+  mode_absolute: {
+    zh_CN: '路径：绝对',
+    zh_TW: '路徑：絕對',
+    en: 'Path: Absolute',
+  },
+  hint_keys: {
+    zh_CN: '↑↓ 选择 · Enter/Tab 插入 · Esc 原生@',
+    zh_TW: '↑↓ 選擇 · Enter/Tab 插入 · Esc 原生@',
+    en: '↑↓ Select · Enter/Tab Insert · Esc Native @',
+  },
+  switch_native: {
+    zh_CN: '原生 @',
+    zh_TW: '原生 @',
+    en: 'Native @',
+  },
+  switch_native_title: {
+    zh_CN: '切换到 Gemini 原生 @ 扩展菜单 (Esc)',
+    zh_TW: '切換到 Gemini 原生 @ 擴充功能選單 (Esc)',
+    en: 'Switch to Gemini native @ extensions menu (Esc)',
+  },
+};
+
+function t(key, ...args) {
+  let text = geminiUserscript.t(I18N[key], key);
+  for (let i = 0; i < args.length; i++) {
+    text = text.replace(`$${i + 1}`, String(args[i]));
+  }
+  return text;
+}
+
+function loadPathMode() {
+  try {
+    const val = localStorage.getItem(MODE_KEY);
+    if (val === 'auto' || val === 'relative' || val === 'absolute') return val;
+  } catch {}
+  return 'auto';
+}
+
+function savePathMode(mode) {
+  try {
+    localStorage.setItem(MODE_KEY, mode);
+  } catch {}
+}
+
+function cyclePathMode(current) {
+  if (current === 'auto') return 'relative';
+  if (current === 'relative') return 'absolute';
+  return 'auto';
+}
+
+function isDarkTheme() {
+  const b = document.body;
+  const h = document.documentElement;
+  if (b?.classList.contains('dark-theme') || h?.classList.contains('dark-theme')) return true;
+  if (b?.classList.contains('light-theme') || h?.classList.contains('light-theme')) return false;
+  return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)')?.matches);
+}
+
+const CSS = `
+#${POPUP_ID} {
+  position: fixed;
+  z-index: 2147483000;
+  width: min(460px, calc(100vw - 24px));
+  max-height: 320px;
+  display: none;
+  flex-direction: column;
+  border-radius: 14px;
+  overflow: hidden;
+  font-family: "Google Sans", "Segoe UI", Roboto, system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24), 0 1px 3px rgba(0, 0, 0, 0.14);
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  background: #ffffff;
+  color: #1f1f1f;
+  user-select: none;
+}
+#${POPUP_ID}.gdu-dark {
+  background: #1e1f20;
+  color: #e3e3e3;
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52), 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+#${POPUP_ID} .gdu-fm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+  font-size: 12px;
+}
+#${POPUP_ID} .gdu-fm-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#${POPUP_ID} .gdu-fm-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+#${POPUP_ID} .gdu-fm-btn {
+  appearance: none;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  background: transparent;
+  color: inherit;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+#${POPUP_ID} .gdu-fm-btn:hover {
+  background: rgba(128, 128, 128, 0.16);
+}
+#${POPUP_ID} .gdu-fm-list {
+  overflow-y: auto;
+  max-height: 230px;
+  padding: 4px;
+}
+#${POPUP_ID} .gdu-fm-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+#${POPUP_ID} .gdu-fm-item:hover,
+#${POPUP_ID} .gdu-fm-item.gdu-active {
+  background: rgba(26, 115, 232, 0.12);
+}
+#${POPUP_ID}.gdu-dark .gdu-fm-item:hover,
+#${POPUP_ID}.gdu-dark .gdu-fm-item.gdu-active {
+  background: rgba(138, 180, 248, 0.18);
+}
+#${POPUP_ID} .gdu-fm-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+#${POPUP_ID} .gdu-fm-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#${POPUP_ID} .gdu-fm-path {
+  font-size: 11.5px;
+  opacity: 0.7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+#${POPUP_ID} .gdu-fm-root {
+  font-size: 11px;
+  opacity: 0.65;
+  flex-shrink: 0;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.14);
+}
+#${POPUP_ID} .gdu-fm-empty {
+  padding: 14px 12px;
+  font-size: 12.5px;
+  opacity: 0.78;
+}
+#${POPUP_ID} .gdu-fm-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-top: 1px solid rgba(128, 128, 128, 0.16);
+  font-size: 11px;
+  opacity: 0.75;
+}
+#${POPUP_ID} .gdu-fm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+html.${SUPPRESS_CLASS} .cdk-overlay-container .mat-mdc-autocomplete-panel,
+html.${SUPPRESS_CLASS} .cdk-overlay-container .cdk-overlay-pane:has(.mat-mdc-autocomplete-panel),
+html.${SUPPRESS_CLASS} .cdk-overlay-container .cdk-overlay-pane:has([role="listbox"]),
+html.${SUPPRESS_CLASS} .cdk-overlay-container .cdk-overlay-pane:has([role="menu"]) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  visibility: hidden !important;
+}
+`;
+
+let styleEl = document.getElementById(STYLE_ID);
+if (!styleEl) {
+  styleEl = document.createElement('style');
+  styleEl.id = STYLE_ID;
+  styleEl.textContent = CSS;
+  document.head.appendChild(styleEl);
+}
+
+let popupEl = document.getElementById(POPUP_ID);
+if (!popupEl) {
+  popupEl = document.createElement('div');
+  popupEl.id = POPUP_ID;
+  popupEl.setAttribute('role', 'listbox');
+  document.body.appendChild(popupEl);
+}
+
+const state = {
+  open: false,
+  editor: null,
+  trigger: null, // { node, startOffset, endOffset, query }
+  bypassedTrigger: null, // { node, startOffset }
+  items: [],
+  folders: [],
+  scope: 'none',
+  activeIndex: 0,
+  loading: false,
+  error: '',
+  pathMode: loadPathMode(),
+  searchSeq: 0,
+  debounceTimer: null,
+  unsuppressTimer: null,
+};
+
+function setNativeSuppressed(on, delayMs = 0) {
+  if (state.unsuppressTimer) {
+    clearTimeout(state.unsuppressTimer);
+    state.unsuppressTimer = null;
+  }
+  if (on) {
+    document.documentElement.classList.add(SUPPRESS_CLASS);
+  } else if (delayMs > 0) {
+    state.unsuppressTimer = setTimeout(() => {
+      state.unsuppressTimer = null;
+      if (!state.open) {
+        document.documentElement.classList.remove(SUPPRESS_CLASS);
+      }
+    }, delayMs);
+  } else {
+    document.documentElement.classList.remove(SUPPRESS_CLASS);
+  }
+}
+
+function isSameTrigger(a, b) {
+  return Boolean(a && b && a.node === b.node && a.startOffset === b.startOffset);
+}
+
+function bypassCurrentTrigger() {
+  const trig = state.trigger;
+  const editor = state.editor;
+  if (trig) {
+    state.bypassedTrigger = { node: trig.node, startOffset: trig.startOffset };
+  }
+  closePopup(0);
+  if (editor) {
+    try {
+      editor.focus();
+    } catch {}
+  }
+}
+
+function findChatEditor(el) {
+  if (!el || !(el instanceof Node)) return null;
+  const elem = el.nodeType === Node.ELEMENT_NODE ? el : el.parentElement;
+  if (!elem) return null;
+  const editable = elem.closest('[contenteditable="true"]');
+  if (!editable) return null;
+  if (
+    editable.classList.contains('ql-editor') ||
+    editable.getAttribute('role') === 'textbox' ||
+    editable.closest('rich-textarea, input-container, .input-area-container')
+  ) {
+    return editable;
+  }
+  return null;
+}
+
+function getTriggerAtCaret(editor) {
+  const sel = window.getSelection();
+  if (!sel || !sel.isCollapsed || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  const node = range.startContainer;
+  if (!editor.contains(node)) return null;
+  if (node.nodeType !== Node.TEXT_NODE) return null;
+  const textBefore = node.textContent.slice(0, range.startOffset);
+  const match = textBefore.match(TRIGGER_RE);
+  if (!match) return null;
+  const query = match[1] ?? '';
+  const atOffset = range.startOffset - query.length - 1;
+  if (atOffset < 0 || node.textContent[atOffset] !== '@') return null;
+  return {
+    node,
+    startOffset: atOffset,
+    endOffset: range.startOffset,
+    query,
+  };
+}
+
+function formatInsertion(item) {
+  let chosen;
+  if (state.pathMode === 'absolute') {
+    chosen = item.absPath;
+  } else if (state.pathMode === 'relative') {
+    chosen = item.relPath;
+  } else {
+    chosen = state.folders.length > 1 ? item.absPath : item.relPath;
+  }
+  return `@${chosen} `;
+}
+
+function insertSelectedItem(item) {
+  const editor = state.editor;
+  const trig = state.trigger;
+  if (!editor || !trig || !item) {
+    closePopup();
+    return;
+  }
+  const insertion = formatInsertion(item);
+  try {
+    editor.focus();
+    const sel = window.getSelection();
+    if (sel && trig.node.isConnected) {
+      const len = trig.node.textContent.length;
+      const start = Math.min(trig.startOffset, len);
+      const end = Math.min(trig.endOffset, len);
+      const range = document.createRange();
+      range.setStart(trig.node, start);
+      range.setEnd(trig.node, end);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const inserted = document.execCommand && document.execCommand('insertText', false, insertion);
+      if (!inserted) {
+        range.deleteContents();
+        const textNode = document.createTextNode(insertion);
+        range.insertNode(textNode);
+        const after = document.createRange();
+        after.setStart(textNode, insertion.length);
+        after.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(after);
+        editor.dispatchEvent(new InputEvent('input', {bubbles: true, data: insertion, inputType: 'insertText'}));
+      }
+    }
+  } catch (err) {
+    geminiUserscript.warn('Failed to insert file mention:', err);
+  }
+  closePopup(100);
+}
+
+function positionPopup() {
+  if (!state.open || !state.editor) return;
+  let anchorRect = null;
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const rects = sel.getRangeAt(0).getClientRects();
+      if (rects && rects.length > 0) anchorRect = rects[0];
+    }
+  } catch {}
+  if (!anchorRect || (anchorRect.width === 0 && anchorRect.height === 0)) {
+    anchorRect = state.editor.getBoundingClientRect();
+  }
+  const popupRect = popupEl.getBoundingClientRect();
+  const popupW = popupRect.width || 440;
+  const popupH = popupRect.height || 240;
+  const margin = 10;
+
+  let left = anchorRect.left;
+  if (left + popupW > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - popupW - margin);
+  }
+  left = Math.max(margin, left);
+
+  let top = anchorRect.top - popupH - 8;
+  if (top < margin) {
+    top = Math.min(window.innerHeight - popupH - margin, anchorRect.bottom + 8);
+  }
+  top = Math.max(margin, top);
+
+  popupEl.style.left = `${Math.round(left)}px`;
+  popupEl.style.top = `${Math.round(top)}px`;
+}
+
+function renderPopup() {
+  if (!state.open) {
+    popupEl.style.display = 'none';
+    return;
+  }
+  popupEl.classList.toggle('gdu-dark', isDarkTheme());
+  popupEl.style.display = 'flex';
+  popupEl.textContent = '';
+
+  const header = document.createElement('div');
+  header.className = 'gdu-fm-header';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'gdu-fm-title';
+  titleEl.textContent = t('title');
+  header.appendChild(titleEl);
+
+  const metaEl = document.createElement('span');
+  metaEl.className = 'gdu-fm-meta';
+  if (state.folders.length > 0) {
+    const scopeSpan = document.createElement('span');
+    scopeSpan.textContent = state.scope === 'chat'
+      ? t('scope_chat', state.folders.length)
+      : t('scope_mounted', state.folders.length);
+    metaEl.appendChild(scopeSpan);
+  }
+  const refreshBtn = document.createElement('button');
+  refreshBtn.type = 'button';
+  refreshBtn.className = 'gdu-fm-btn';
+  refreshBtn.textContent = '↻';
+  refreshBtn.title = t('refresh_title');
+  refreshBtn.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    triggerSearch(true);
+  });
+  metaEl.appendChild(refreshBtn);
+  header.appendChild(metaEl);
+  popupEl.appendChild(header);
+
+  const listEl = document.createElement('div');
+  listEl.className = 'gdu-fm-list';
+
+  if (state.error) {
+    const empty = document.createElement('div');
+    empty.className = 'gdu-fm-empty';
+    empty.textContent = state.error;
+    listEl.appendChild(empty);
+  } else if (state.loading && state.items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'gdu-fm-empty';
+    empty.textContent = t('loading');
+    listEl.appendChild(empty);
+  } else if (state.folders.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'gdu-fm-empty';
+    empty.textContent = t('empty_no_folders');
+    listEl.appendChild(empty);
+  } else if (state.items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'gdu-fm-empty';
+    empty.textContent = t('empty_no_matches');
+    listEl.appendChild(empty);
+  } else {
+    state.items.forEach((item, idx) => {
+      const row = document.createElement('div');
+      row.className = 'gdu-fm-item' + (idx === state.activeIndex ? ' gdu-active' : '');
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', idx === state.activeIndex ? 'true' : 'false');
+      row.dataset.index = String(idx);
+
+      const main = document.createElement('div');
+      main.className = 'gdu-fm-main';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'gdu-fm-name';
+      nameEl.textContent = item.name;
+      main.appendChild(nameEl);
+
+      const pathEl = document.createElement('div');
+      pathEl.className = 'gdu-fm-path';
+      pathEl.textContent = state.pathMode === 'absolute' ? item.absPath : item.relPath;
+      main.appendChild(pathEl);
+
+      row.appendChild(main);
+
+      if (state.folders.length > 1 && item.rootName) {
+        const rootTag = document.createElement('span');
+        rootTag.className = 'gdu-fm-root';
+        rootTag.textContent = item.rootName;
+        row.appendChild(rootTag);
+      }
+
+      row.addEventListener('mouseenter', () => {
+        if (state.activeIndex !== idx) {
+          state.activeIndex = idx;
+          updateActiveRow(listEl);
+        }
+      });
+      row.addEventListener('mousedown', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        insertSelectedItem(item);
+      });
+      listEl.appendChild(row);
+    });
+  }
+  popupEl.appendChild(listEl);
+
+  const footer = document.createElement('div');
+  footer.className = 'gdu-fm-footer';
+
+  const hintEl = document.createElement('span');
+  hintEl.textContent = t('hint_keys');
+  footer.appendChild(hintEl);
+
+  const actionsEl = document.createElement('div');
+  actionsEl.className = 'gdu-fm-actions';
+
+  const nativeBtn = document.createElement('button');
+  nativeBtn.type = 'button';
+  nativeBtn.className = 'gdu-fm-btn';
+  nativeBtn.textContent = t('switch_native');
+  nativeBtn.title = t('switch_native_title');
+  nativeBtn.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    bypassCurrentTrigger();
+  });
+  actionsEl.appendChild(nativeBtn);
+
+  const modeBtn = document.createElement('button');
+  modeBtn.type = 'button';
+  modeBtn.className = 'gdu-fm-btn';
+  modeBtn.textContent = t(`mode_${state.pathMode}`);
+  modeBtn.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    state.pathMode = cyclePathMode(state.pathMode);
+    savePathMode(state.pathMode);
+    renderPopup();
+  });
+  actionsEl.appendChild(modeBtn);
+
+  footer.appendChild(actionsEl);
+  popupEl.appendChild(footer);
+
+  positionPopup();
+  scrollActiveRowIntoView(listEl);
+}
+
+function updateActiveRow(listEl) {
+  const rows = listEl.querySelectorAll('.gdu-fm-item');
+  rows.forEach((row, i) => {
+    const active = i === state.activeIndex;
+    row.classList.toggle('gdu-active', active);
+    row.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+}
+
+function scrollActiveRowIntoView(listEl) {
+  const active = listEl?.querySelector('.gdu-fm-item.gdu-active');
+  if (active && typeof active.scrollIntoView === 'function') {
+    active.scrollIntoView({block: 'nearest'});
+  }
+}
+
+function closePopup(unsuppressDelayMs = 0) {
+  if (state.debounceTimer) {
+    clearTimeout(state.debounceTimer);
+    state.debounceTimer = null;
+  }
+  state.searchSeq++;
+  state.open = false;
+  state.trigger = null;
+  state.items = [];
+  state.activeIndex = 0;
+  state.loading = false;
+  state.error = '';
+  popupEl.style.display = 'none';
+  setNativeSuppressed(false, unsuppressDelayMs);
+}
+
+async function triggerSearch(forceRefresh = false) {
+  if (!state.trigger) return;
+  const bridge = window.geminiLinuxFiles;
+  if (!bridge || typeof bridge.search !== 'function') {
+    if (state.open) closePopup(0);
+    return;
+  }
+  const seq = ++state.searchSeq;
+  state.loading = true;
+  state.error = '';
+  if (state.open) renderPopup();
+
+  try {
+    const res = await bridge.search({
+      query: state.trigger.query,
+      limit: SEARCH_LIMIT,
+      refresh: forceRefresh,
+    });
+    if (seq !== state.searchSeq || !state.trigger) return;
+    state.loading = false;
+    if (!res || res.ok === false) {
+      closePopup(0);
+      return;
+    }
+    state.folders = Array.isArray(res.folders) ? res.folders : [];
+    state.scope = res.scope || 'none';
+    if (state.folders.length === 0) {
+      closePopup(0);
+      return;
+    }
+    state.items = Array.isArray(res.files) ? res.files : [];
+    state.activeIndex = 0;
+    state.open = true;
+    setNativeSuppressed(true);
+    renderPopup();
+  } catch (err) {
+    if (seq !== state.searchSeq || !state.open) return;
+    state.loading = false;
+    state.error = err?.message || String(err);
+    state.items = [];
+    renderPopup();
+  }
+}
+
+function evaluateCaret(immediate = false) {
+  const editor = findChatEditor(document.activeElement);
+  if (!editor) {
+    state.bypassedTrigger = null;
+    if (state.open || state.trigger) closePopup(0);
+    return;
+  }
+  const trig = getTriggerAtCaret(editor);
+  if (!trig) {
+    state.bypassedTrigger = null;
+    if (state.open || state.trigger) closePopup(0);
+    return;
+  }
+  if (isSameTrigger(trig, state.bypassedTrigger)) {
+    if (state.open) closePopup(0);
+    return;
+  }
+  state.bypassedTrigger = null;
+  const wasTracking = Boolean(state.trigger);
+  const queryChanged = !state.trigger || state.trigger.query !== trig.query;
+  state.editor = editor;
+  state.trigger = trig;
+
+  if (!wasTracking || queryChanged) {
+    if (state.debounceTimer) {
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = null;
+    }
+    if (immediate || !wasTracking) {
+      triggerSearch(false);
+    } else {
+      state.debounceTimer = setTimeout(() => {
+        state.debounceTimer = null;
+        triggerSearch(false);
+      }, DEBOUNCE_MS);
+    }
+  } else if (state.open) {
+    positionPopup();
+  }
+}
+
+function onInput() {
+  evaluateCaret(false);
+}
+
+function onKeyUp(ev) {
+  if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'Enter' || ev.key === 'Tab' || ev.key === 'Escape') {
+    return;
+  }
+  evaluateCaret(false);
+}
+
+function onKeyDown(ev) {
+  if (!state.open) return;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    bypassCurrentTrigger();
+    return;
+  }
+  if (state.items.length === 0) return;
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    state.activeIndex = (state.activeIndex + 1) % state.items.length;
+    const listEl = popupEl.querySelector('.gdu-fm-list');
+    if (listEl) {
+      updateActiveRow(listEl);
+      scrollActiveRowIntoView(listEl);
+    }
+    return;
+  }
+  if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    state.activeIndex = (state.activeIndex - 1 + state.items.length) % state.items.length;
+    const listEl = popupEl.querySelector('.gdu-fm-list');
+    if (listEl) {
+      updateActiveRow(listEl);
+      scrollActiveRowIntoView(listEl);
+    }
+    return;
+  }
+  if ((ev.key === 'Enter' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) || ev.key === 'Tab') {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    const chosen = state.items[state.activeIndex];
+    if (chosen) insertSelectedItem(chosen);
+  }
+}
+
+function onMouseDown(ev) {
+  if (!state.open) return;
+  if (popupEl.contains(ev.target)) return;
+  if (state.editor && state.editor.contains(ev.target)) {
+    setTimeout(() => evaluateCaret(false), 0);
+    return;
+  }
+  closePopup();
+}
+
+function onResizeOrScroll() {
+  if (state.open) positionPopup();
+}
+
+document.addEventListener('input', onInput, true);
+document.addEventListener('keyup', onKeyUp, true);
+document.addEventListener('keydown', onKeyDown, true);
+document.addEventListener('mousedown', onMouseDown, true);
+window.addEventListener('resize', onResizeOrScroll, true);
+window.addEventListener('scroll', onResizeOrScroll, true);
+
+geminiUserscript.onCleanup(() => {
+  closePopup();
+  document.removeEventListener('input', onInput, true);
+  document.removeEventListener('keyup', onKeyUp, true);
+  document.removeEventListener('keydown', onKeyDown, true);
+  document.removeEventListener('mousedown', onMouseDown, true);
+  window.removeEventListener('resize', onResizeOrScroll, true);
+  window.removeEventListener('scroll', onResizeOrScroll, true);
+  if (popupEl && popupEl.parentNode) popupEl.parentNode.removeChild(popupEl);
+  if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
+});

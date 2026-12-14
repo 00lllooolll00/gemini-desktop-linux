@@ -2555,6 +2555,290 @@ function initUiZoom() {
   });
 }
 
+// --- Connected Folders File Search (for @file mentions) ---
+
+const FILE_SEARCH_CACHE_TTL_MS = 15_000;
+const FILE_SEARCH_MAX_DEPTH = 8;
+const FILE_SEARCH_MAX_INDEX_PER_ROOT = 4000;
+const FILE_SEARCH_DEFAULT_LIMIT = 30;
+const FILE_SEARCH_MAX_LIMIT = 50;
+const FILE_SEARCH_IGNORED_DIRS = new Set([
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  '.tmp',
+  '.cache',
+  'dist',
+  'build',
+  'target',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.next',
+  '.nuxt',
+  '.idea',
+  '.vscode',
+  'vendor',
+  '.gradle',
+  '.parcel-cache',
+]);
+const fileIndexCache = new Map(); // root -> { ts, files, truncated }
+
+function extractChatIdFromUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    // Strip optional /u/<n> prefix
+    let idx = 0;
+    if (parts[0] === 'u' && /^\d+$/.test(parts[1] || '')) idx = 2;
+    const seg = parts[idx] || '';
+    if (seg === 'app' && parts[idx + 1]) {
+      return parts[idx + 1].trim();
+    }
+    if (seg === 'gem' && parts[idx + 2]) {
+      return parts[idx + 2].trim();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function readConnectedFoldersForChat(chatId = '') {
+  const storePath = path.join(dataDir(), 'connected_folders.json');
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+  } catch {
+    return {folders: [], scope: 'none'};
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      !parsed.accounts || typeof parsed.accounts !== 'object' || Array.isArray(parsed.accounts)) {
+    return {folders: [], scope: 'none'};
+  }
+
+  const chatCandidates = [];
+  const cleanChat = typeof chatId === 'string' ? chatId.trim() : '';
+  if (cleanChat) {
+    chatCandidates.push(cleanChat);
+    if (cleanChat.startsWith('c_')) {
+      chatCandidates.push(cleanChat.slice(2));
+    } else {
+      chatCandidates.push(`c_${cleanChat}`);
+    }
+  }
+
+  const chatDirs = [];
+  const mountedDirs = [];
+  const preferredAcct = cachedAuth?.accountKey || '';
+  const entries = Object.entries(parsed.accounts);
+  // Put preferred account first if known
+  if (preferredAcct) {
+    entries.sort((a, b) => (a[0] === preferredAcct ? -1 : b[0] === preferredAcct ? 1 : 0));
+  }
+
+  let matchedAcctKey = '';
+  for (const [acctKey, entry] of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || entry.pendingPurge === true) {
+      continue;
+    }
+    if (chatCandidates.length > 0 && entry.byChat && typeof entry.byChat === 'object') {
+      for (const cid of chatCandidates) {
+        const list = entry.byChat[cid];
+        if (Array.isArray(list) && list.length > 0) {
+          matchedAcctKey = acctKey;
+          for (const dir of list) {
+            if (typeof dir === 'string' && dir.trim()) chatDirs.push(dir.trim());
+          }
+        }
+      }
+    }
+  }
+
+  for (const [acctKey, entry] of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || entry.pendingPurge === true) {
+      continue;
+    }
+    if (matchedAcctKey && acctKey !== matchedAcctKey) continue;
+    if (Array.isArray(entry.mounted)) {
+      for (const dir of entry.mounted) {
+        if (typeof dir === 'string' && dir.trim()) mountedDirs.push(dir.trim());
+      }
+    }
+  }
+
+  const rawList = chatDirs.length > 0 ? chatDirs : mountedDirs;
+  const scope = chatDirs.length > 0 ? 'chat' : (mountedDirs.length > 0 ? 'mounted' : 'none');
+  const seen = new Set();
+  const folders = [];
+  for (const dir of rawList) {
+    try {
+      const resolved = fs.realpathSync(dir);
+      if (seen.has(resolved)) continue;
+      if (fs.statSync(resolved).isDirectory()) {
+        seen.add(resolved);
+        folders.push(resolved);
+      }
+    } catch {}
+  }
+  return {folders, scope};
+}
+
+function indexRootFolder(rootDir, forceRefresh = false) {
+  const now = Date.now();
+  const cached = fileIndexCache.get(rootDir);
+  if (!forceRefresh && cached && now - cached.ts < FILE_SEARCH_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  const rootName = path.basename(rootDir) || rootDir;
+  const files = [];
+  let truncated = false;
+  const queue = [{abs: rootDir, rel: '', depth: 0}];
+
+  while (queue.length > 0) {
+    if (files.length >= FILE_SEARCH_MAX_INDEX_PER_ROOT) {
+      truncated = true;
+      break;
+    }
+    const cur = queue.shift();
+    let entries;
+    try {
+      entries = fs.readdirSync(cur.abs, {withFileTypes: true});
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const dirent of entries) {
+      if (files.length >= FILE_SEARCH_MAX_INDEX_PER_ROOT) {
+        truncated = true;
+        break;
+      }
+      const name = dirent.name;
+      if (!name || name === '.' || name === '..') continue;
+      if (dirent.isSymbolicLink()) continue;
+      const absPath = path.join(cur.abs, name);
+      const relPath = cur.rel ? `${cur.rel}/${name}` : name;
+      if (dirent.isDirectory()) {
+        if (FILE_SEARCH_IGNORED_DIRS.has(name)) continue;
+        if (cur.depth + 1 <= FILE_SEARCH_MAX_DEPTH) {
+          queue.push({abs: absPath, rel: relPath, depth: cur.depth + 1});
+        }
+      } else if (dirent.isFile()) {
+        files.push({
+          name,
+          relPath,
+          absPath,
+          root: rootDir,
+          rootName,
+          depth: cur.depth,
+          nameLower: name.toLowerCase(),
+          relLower: relPath.toLowerCase(),
+        });
+      }
+    }
+  }
+
+  const record = {ts: now, files, truncated};
+  fileIndexCache.set(rootDir, record);
+  return record;
+}
+
+function matchFileQuery(item, queryLower) {
+  if (!queryLower) {
+    return Math.max(1, 100 - item.depth * 8);
+  }
+  const {nameLower, relLower} = item;
+  if (nameLower === queryLower) return 1000;
+  if (relLower === queryLower) return 980;
+  if (nameLower.startsWith(queryLower)) return 850 - Math.min(80, nameLower.length - queryLower.length);
+  const nameIdx = nameLower.indexOf(queryLower);
+  if (nameIdx !== -1) {
+    const boundary = nameIdx === 0 || /[-_.\s]/.test(nameLower[nameIdx - 1]);
+    return (boundary ? 720 : 640) - Math.min(60, nameIdx);
+  }
+  const relIdx = relLower.indexOf(queryLower);
+  if (relIdx !== -1) {
+    const boundary = relIdx === 0 || /[\/\-_.\s]/.test(relLower[relIdx - 1]);
+    return (boundary ? 560 : 480) - Math.min(80, relIdx);
+  }
+  // Subsequence fuzzy match against relLower
+  let qi = 0;
+  let score = 200;
+  let consecutive = 0;
+  for (let i = 0; i < relLower.length && qi < queryLower.length; i++) {
+    if (relLower[i] === queryLower[qi]) {
+      const boundary = i === 0 || /[\/\-_.\s]/.test(relLower[i - 1]);
+      if (boundary) score += 18;
+      if (consecutive > 0) score += 12;
+      consecutive += 1;
+      qi += 1;
+    } else {
+      consecutive = 0;
+    }
+  }
+  if (qi < queryLower.length) return 0;
+  return Math.max(1, score - Math.min(120, relLower.length - queryLower.length));
+}
+
+function searchConnectedFiles(opts = {}, senderUrl = '') {
+  const queryRaw = typeof opts?.query === 'string' ? opts.query.trim() : '';
+  const queryLower = queryRaw.replace(/\\/g, '/').toLowerCase();
+  const limitRaw = Number(opts?.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0
+    ? Math.min(FILE_SEARCH_MAX_LIMIT, Math.max(1, Math.trunc(limitRaw)))
+    : FILE_SEARCH_DEFAULT_LIMIT;
+  const forceRefresh = opts?.refresh === true;
+  const chatId = (typeof opts?.chatId === 'string' && opts.chatId.trim())
+    ? opts.chatId.trim()
+    : extractChatIdFromUrl(senderUrl);
+
+  const {folders, scope} = readConnectedFoldersForChat(chatId);
+  if (folders.length === 0) {
+    return {ok: true, scope, folders: [], files: [], truncated: false};
+  }
+
+  const scored = [];
+  let truncated = false;
+  for (const rootDir of folders) {
+    const idx = indexRootFolder(rootDir, forceRefresh);
+    if (idx.truncated) truncated = true;
+    for (const item of idx.files) {
+      const score = matchFileQuery(item, queryLower);
+      if (score > 0) {
+        scored.push({score, item});
+      }
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.item.depth !== b.item.depth) return a.item.depth - b.item.depth;
+    if (a.item.relPath.length !== b.item.relPath.length) {
+      return a.item.relPath.length - b.item.relPath.length;
+    }
+    return a.item.relPath.localeCompare(b.item.relPath);
+  });
+
+  const files = scored.slice(0, limit).map(({item}) => ({
+    name: item.name,
+    relPath: item.relPath,
+    absPath: item.absPath,
+    root: item.root,
+    rootName: item.rootName,
+  }));
+
+  return {
+    ok: true,
+    scope,
+    folders,
+    files,
+    truncated,
+  };
+}
+
 module.exports = {
   start,
   send,
@@ -2612,6 +2896,9 @@ module.exports = {
   getUiZoomState,
   setUiZoomFactor,
   normalizeUiZoomFactor,
+  searchConnectedFiles,
+  _extractChatIdFromUrl: extractChatIdFromUrl,
+  _matchFileQuery: matchFileQuery,
   _parseUsageCardText: parseUsageCardText,
   _normalizeUsageSnapshot: normalizeUsageSnapshot,
   _resolveUsageAccountPrefix: resolveUsageAccountPrefix,
