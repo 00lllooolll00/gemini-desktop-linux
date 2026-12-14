@@ -27,8 +27,9 @@ const (
 	maxNoActiveSessionRetries = 2
 	maxToolBatchConcurrency   = 8
 
-	maxToolLogFieldBytes = 160
-	maxToolLogTotalBytes = 512
+	maxToolLogFieldBytes    = 160
+	maxToolLogTotalBytes    = 512
+	defaultHandshakeTimeout = 20 * time.Second
 )
 
 // StreamOpener opens an ExecuteRemoteTools bidirectional stream.
@@ -55,7 +56,9 @@ type SessionManager struct {
 	opener             StreamOpener
 	deviceID           func() string
 	authState          func() (acctKey string, acctSeq uint64, valid bool)
+	authGen            func() uint64
 	onAuthError        func()
+	onAuthErrorSeq     func(uint64)
 	onNeedToken        func()
 	onSessionEnd       func(chatID string)
 	dispatcher         *tools.Dispatcher
@@ -64,6 +67,7 @@ type SessionManager struct {
 	removeGrace        time.Duration
 	noActiveRetries    int
 	noActiveRetryDelay time.Duration
+	handshakeTimeout   time.Duration
 	now                func() time.Time
 	log                *log.Logger
 
@@ -72,6 +76,7 @@ type SessionManager struct {
 	desired       []string
 	active        map[string]*managedSession
 	failed        map[string]uint64
+	completed     map[string]uint64
 	keyGen        map[string]uint64
 	generation    uint64
 	graceTimer    *time.Timer
@@ -84,7 +89,9 @@ type SessionManagerConfig struct {
 	Opener             StreamOpener
 	DeviceID           func() string
 	AuthState          func() (string, uint64, bool)
+	AuthGen            func() uint64
 	OnAuthError        func()
+	OnAuthErrorSeq     func(uint64)
 	OnNeedToken        func()
 	OnSessionEnd       func(chatID string)
 	Dispatcher         *tools.Dispatcher
@@ -93,6 +100,7 @@ type SessionManagerConfig struct {
 	RemoveGrace        time.Duration
 	NoActiveRetries    int
 	NoActiveRetryDelay time.Duration
+	HandshakeTimeout   time.Duration
 	Now                func() time.Time
 	Logger             *log.Logger
 }
@@ -119,6 +127,10 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 	if noActiveRetryDelay <= 0 {
 		noActiveRetryDelay = noActiveSessionRetryDelay
 	}
+	handshakeTimeout := cfg.HandshakeTimeout
+	if handshakeTimeout == 0 {
+		handshakeTimeout = defaultHandshakeTimeout
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -127,7 +139,9 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		opener:             cfg.Opener,
 		deviceID:           cfg.DeviceID,
 		authState:          cfg.AuthState,
+		authGen:            cfg.AuthGen,
 		onAuthError:        cfg.OnAuthError,
+		onAuthErrorSeq:     cfg.OnAuthErrorSeq,
 		onNeedToken:        cfg.OnNeedToken,
 		onSessionEnd:       cfg.OnSessionEnd,
 		dispatcher:         cfg.Dispatcher,
@@ -136,10 +150,12 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		removeGrace:        removeGrace,
 		noActiveRetries:    noActiveRetries,
 		noActiveRetryDelay: noActiveRetryDelay,
+		handshakeTimeout:   handshakeTimeout,
 		now:                nowFn,
 		log:                logger,
 		active:             make(map[string]*managedSession),
 		failed:             make(map[string]uint64),
+		completed:          make(map[string]uint64),
 		keyGen:             make(map[string]uint64),
 	}
 }
@@ -189,6 +205,7 @@ func (sm *SessionManager) SetDesired(ctx context.Context, keys []string) {
 		for _, k := range clean {
 			sm.keyGen[k] = sm.generation
 			delete(sm.failed, k)
+			delete(sm.completed, k)
 			if sess, ok := sm.active[k]; ok {
 				sess.handoffPending = true
 			}
@@ -198,11 +215,13 @@ func (sm *SessionManager) SetDesired(ctx context.Context, keys []string) {
 			if !prevSet[k] {
 				sm.keyGen[k] = sm.generation
 				delete(sm.failed, k)
+				delete(sm.completed, k)
 			}
 		}
 		for k := range prevSet {
 			if !seen[k] {
 				delete(sm.failed, k)
+				delete(sm.completed, k)
 				delete(sm.keyGen, k)
 			}
 		}
@@ -334,6 +353,9 @@ func (sm *SessionManager) Reconcile(ctx context.Context) {
 			if failedGen, hasFailed := sm.failed[key]; hasFailed && failedGen == curGen {
 				continue
 			}
+			if doneGen, hasDone := sm.completed[key]; hasDone && doneGen == curGen {
+				continue
+			}
 			sessCtx, cancel := context.WithCancel(ctx)
 			sess := &managedSession{
 				key:      key,
@@ -400,6 +422,13 @@ func (sm *SessionManager) scheduleGraceLocked(now, deadline time.Time) {
 
 func (sm *SessionManager) isDesiredLocked(key string) bool {
 	return slices.Contains(sm.desired, key)
+}
+
+// A stream can finish during removal grace, or after a replacement has
+// started with the same key. Neither may recreate or overwrite a terminal latch.
+func (sm *SessionManager) canLatchLocked(sess *managedSession) bool {
+	gen, desired := sm.keyGen[sess.key]
+	return desired && gen == sess.startGen && sm.active[sess.key] == sess
 }
 
 func (sm *SessionManager) markEndedLocked(sess *managedSession) []string {
@@ -493,6 +522,7 @@ func (sm *SessionManager) Wait() {
 func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, devID string) {
 	defer sm.wg.Done()
 	defer close(sess.done)
+	defer sess.cancel()
 	handoff := false
 	defer func() {
 		sm.mu.Lock()
@@ -515,6 +545,10 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 		if ctx.Err() != nil {
 			return
 		}
+		var startGen uint64
+		if sm.authGen != nil {
+			startGen = sm.authGen()
+		}
 		completed, connected, noActive, err := sm.runSingleStream(ctx, sess, devID)
 		if completed {
 			sm.mu.Lock()
@@ -522,8 +556,8 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 				sess.skipEnd = true
 				handoff = true
 				sm.log.Printf("[connector] Session %s completed while follow-up turn is desired; handing off to new stream.", sess.key)
-			} else {
-				sm.failed[sess.key] = sess.startGen
+			} else if sm.canLatchLocked(sess) {
+				sm.completed[sess.key] = sess.startGen
 			}
 			sm.mu.Unlock()
 			return
@@ -541,7 +575,9 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 			}
 			sm.log.Printf("[connector] Session %s server reports no active session; closing.", sess.key)
 			sm.mu.Lock()
-			sm.failed[sess.key] = sess.startGen
+			if sm.canLatchLocked(sess) {
+				sm.failed[sess.key] = sess.startGen
+			}
 			sm.mu.Unlock()
 			return
 		}
@@ -554,8 +590,12 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 		}
 		if err != nil {
 			sm.log.Printf("[connector] Session %s stream error: %v", sess.key, err)
-			if rpc.IsAuthError(err) && sm.onAuthError != nil {
-				sm.onAuthError()
+			if rpc.IsAuthError(err) {
+				if sm.onAuthErrorSeq != nil {
+					sm.onAuthErrorSeq(startGen)
+				} else if sm.onAuthError != nil && (sm.authGen == nil || sm.authGen() == startGen) {
+					sm.onAuthError()
+				}
 			}
 		}
 		select {
@@ -577,18 +617,41 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 	}
 	defer stream.Close()
 
+	var handshakeTimer *time.Timer
+	if sm.handshakeTimeout > 0 {
+		handshakeTimer = time.AfterFunc(sm.handshakeTimeout, func() {
+			_ = stream.Close()
+		})
+		defer handshakeTimer.Stop()
+	}
+
 	if err := stream.Send(&proto.ExecuteRemoteToolsRequest{
 		Connect: &proto.RemoteToolConnectRequest{
 			SessionRoutingKey: sess.key,
 			DeviceID:          devID,
 		},
 	}); err != nil {
+		if handshakeTimer != nil && !handshakeTimer.Stop() {
+			return false, false, false, fmt.Errorf("handshake timeout sending connect: %w", err)
+		}
 		return false, false, false, fmt.Errorf("send connect: %w", err)
 	}
-	sm.log.Printf("[connector] Session %s connected. Waiting for tool calls...", sess.key)
+	sm.log.Printf("[connector] Session %s sent connect. Waiting for server...", sess.key)
 
 	for {
 		resp, err := stream.Recv()
+		hasCalls := err == nil && resp.ToolCall != nil && len(resp.ToolCall.FunctionCalls) > 0
+		// Empty or metadata-only frames do not establish readiness. A server
+		// may also send a tool call or completion without a separate ACK.
+		if err == nil && resp.ConnectAck == nil && !hasCalls && resp.SessionComplete == nil {
+			continue
+		}
+		if handshakeTimer != nil {
+			if !handshakeTimer.Stop() {
+				return false, connected, false, fmt.Errorf("handshake timeout waiting for server readiness")
+			}
+			handshakeTimer = nil
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				sm.log.Printf("[connector] Session %s server closed the stream.", sess.key)
@@ -605,7 +668,7 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 			connected = true
 		}
 
-		if resp.ToolCall != nil && len(resp.ToolCall.FunctionCalls) > 0 {
+		if hasCalls {
 			sm.log.Printf("[connector] ToolCall received: %d call(s)", len(resp.ToolCall.FunctionCalls))
 			chatID := resp.ConversationID
 			if chatID == "" {
@@ -648,7 +711,19 @@ func (sm *SessionManager) executeFunctionCalls(ctx context.Context, execCtx tool
 		return nil
 	}
 
+	canceledResp := func(fc *proto.FunctionCall) *proto.FunctionResponse {
+		rs, _ := proto.RobinStructFromMap(map[string]any{"error": "session canceled"})
+		return &proto.FunctionResponse{
+			Name:     fc.Name,
+			ID:       fc.ID,
+			Response: rs,
+		}
+	}
+
 	runOne := func(fc *proto.FunctionCall) *proto.FunctionResponse {
+		if ctx.Err() != nil {
+			return canceledResp(fc)
+		}
 		var args map[string]any
 		if fc.Args != nil {
 			args = fc.Args.AsMap()
@@ -674,6 +749,12 @@ func (sm *SessionManager) executeFunctionCalls(ctx context.Context, execCtx tool
 
 	responses := make([]*proto.FunctionResponse, len(valid))
 	for i := 0; i < len(valid); {
+		if ctx.Err() != nil {
+			for k := i; k < len(valid); k++ {
+				responses[k] = canceledResp(valid[k])
+			}
+			break
+		}
 		if !tools.IsParallelSafeTool(valid[i].Name) {
 			responses[i] = runOne(valid[i])
 			i++
@@ -697,7 +778,12 @@ func (sm *SessionManager) executeFunctionCalls(ctx context.Context, execCtx tool
 				wg.Add(1)
 				go func(pos int, fc *proto.FunctionCall) {
 					defer wg.Done()
-					sem <- struct{}{}
+					select {
+					case <-ctx.Done():
+						responses[pos] = canceledResp(fc)
+						return
+					case sem <- struct{}{}:
+					}
 					defer func() { <-sem }()
 					responses[pos] = runOne(fc)
 				}(idx, valid[idx])

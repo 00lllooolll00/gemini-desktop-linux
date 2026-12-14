@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"gemini-connector/internal/proto"
@@ -118,9 +119,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, execCtx ExecContext, toolName
 	case "WriteToFile":
 		return d.handleWriteToFile(ctx, execCtx, args)
 	case "ReplaceFileContent":
-		return d.handleReplaceFileContent(execCtx, args)
+		return d.handleReplaceFileContent(ctx, execCtx, args)
 	case "MultiReplaceFileContent":
-		return d.handleMultiReplaceFileContent(execCtx, args)
+		return d.handleMultiReplaceFileContent(ctx, execCtx, args)
 	case "FindByName":
 		return d.handleFindByName(execCtx, args)
 	case "GrepSearch":
@@ -540,29 +541,57 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 	if !hasEnd || endLine > len(rawLines) || endLine <= 0 {
 		endLine = len(rawLines)
 	}
-	if startLine > len(rawLines) && len(rawLines) > 0 {
-		return ToolResult{Data: map[string]any{"content": ""}}
+	return viewTextPage(rawLines, startLine, endLine)
+}
+
+// ViewFile's existing wire arguments are line numbers. For a line that cannot
+// fit on one page, return an opaque positive StartLine cursor instead of silently
+// skipping its tail. Bit 30 is beyond every real line in a <=4 MiB text file;
+// 22 bits for the zero-based line and 8 for the page fit in signed int32 and
+// round-trip exactly through JSON/proto numbers. EndLine stays a physical line.
+const (
+	viewCursorBase = 1 << 30
+	viewPageStride = 1 << 8
+	viewPageBytes  = maxViewBytes - 160 // reserve the label and continuation hint
+)
+
+func viewTextPage(lines []string, start, end int) ToolResult {
+	empty := ToolResult{Data: map[string]any{"content": ""}}
+	page := 0
+	if start >= viewCursorBase {
+		token := start - viewCursorBase
+		start, page = token/viewPageStride+1, token%viewPageStride
+		if page == 0 || start > len(lines) || page*viewPageBytes >= len(lines[start-1]) {
+			return empty
+		}
 	}
-	if endLine < startLine && len(rawLines) > 0 {
-		return SoftError("EndLine (%d) must be >= StartLine (%d)", endLine, startLine)
+	if start > len(lines) {
+		return empty
+	}
+	if end < start {
+		return SoftError("EndLine (%d) must be >= StartLine (%d)", end, start)
 	}
 
 	var out strings.Builder
-	linesEmitted := 0
-	truncated := false
-	nextStart := startLine
-	for ln := startLine; ln <= endLine && ln <= len(rawLines); ln++ {
-		formatted := fmt.Sprintf("%4d: %s\n", ln, rawLines[ln-1])
-		if linesEmitted >= maxViewLines || (out.Len()+len(formatted) > maxViewBytes && linesEmitted > 0) {
-			truncated = true
-			nextStart = ln
-			break
+	for ln := start; ln <= end; ln++ {
+		line := lines[ln-1]
+		if ln == start && len(line) > viewPageBytes {
+			// Both sides compute the same UTF-8 boundary, even after a split
+			// inside a multibyte rune. Offsets refer to decoded text, not disk bytes.
+			from := len(truncateUTF8Bytes(line, page*viewPageBytes))
+			to := len(truncateUTF8Bytes(line, (page+1)*viewPageBytes))
+			if to < len(line) {
+				next := viewCursorBase + (ln-1)*viewPageStride + page + 1
+				fmt.Fprintf(&out, "%4d: %s\n[...line %d continues; use StartLine=%d with the same EndLine]", ln, line[from:to], ln, next)
+				return ToolResult{Data: map[string]any{"content": out.String(), "next_start_line": next}}
+			}
+			line = line[from:]
 		}
-		out.WriteString(formatted)
-		linesEmitted++
-	}
-	if truncated {
-		fmt.Fprintf(&out, "[...truncated: at most %d lines or %d bytes per call; continue from StartLine=%d]", maxViewLines, maxViewBytes, nextStart)
+		if ln-start >= maxViewLines || (ln > start && out.Len()+len(line)+10 > viewPageBytes) {
+			fmt.Fprintf(&out, "[...truncated: at most %d lines or %d bytes per call; continue from StartLine=%d]", maxViewLines, maxViewBytes, ln)
+			return ToolResult{Data: map[string]any{"content": out.String(), "next_start_line": ln}}
+		}
+		fmt.Fprintf(&out, "%4d: %s\n", ln, line)
 	}
 	return ToolResult{Data: map[string]any{"content": out.String()}}
 }
@@ -606,6 +635,9 @@ func (d *Dispatcher) handleWriteToFile(ctx context.Context, execCtx ExecContext,
 	overwrite, _ := ArgBool(args, "Overwrite", "overwrite")
 	ignoreBackup, _ := ArgBool(args, "IgnoreBackupFailure", "ignore_backup_failure")
 
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
+	}
 	if _, statErr := os.Stat(target); statErr == nil {
 		if !overwrite {
 			return SoftError("%s already exists. Set Overwrite to true to overwrite, or use a different path.", target)
@@ -615,6 +647,9 @@ func (d *Dispatcher) handleWriteToFile(ctx context.Context, execCtx ExecContext,
 				return SoftError("Failed to create backup: %v", berr)
 			}
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
 	}
 
 	parent := filepath.Dir(target)
@@ -637,7 +672,7 @@ type editChunk struct {
 	allowMultiple bool
 }
 
-func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[string]any) ToolResult {
+func (d *Dispatcher) handleReplaceFileContent(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
 	rawPath, ok := ArgString(args, "TargetFile", "target_file")
 	if !ok || strings.TrimSpace(rawPath) == "" {
 		return SoftError("Missing required parameter: TargetFile")
@@ -667,7 +702,11 @@ func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[stri
 		return SoftError("Failed to edit file: %v", err)
 	}
 
-	updated, count, err := applyEditChunks(string(raw), []editChunk{{
+	text, meta, err := decodeEditableText(raw)
+	if err != nil {
+		return SoftError("Failed to edit file: %v", err)
+	}
+	updated, count, err := applyEditChunks(text, []editChunk{{
 		startLine:     startLine,
 		endLine:       endLine,
 		target:        targetContent,
@@ -677,12 +716,18 @@ func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[stri
 	if err != nil {
 		return SoftError("Failed to edit file: %v", err)
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
+	}
 	if d.Backup != nil {
 		if berr := d.Backup.SaveOriginal("replace_file_content", execCtx.AccountKey, execCtx.ChatID, target, ignoreBackup); berr != nil {
 			return SoftError("Failed to create backup: %v", berr)
 		}
 	}
-	if err := os.WriteFile(target, []byte(updated), 0o644); err != nil {
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
+	}
+	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to edit file: %v", err)
 	}
 	return ToolResult{Data: map[string]any{
@@ -692,7 +737,7 @@ func (d *Dispatcher) handleReplaceFileContent(execCtx ExecContext, args map[stri
 	}}
 }
 
-func (d *Dispatcher) handleMultiReplaceFileContent(execCtx ExecContext, args map[string]any) ToolResult {
+func (d *Dispatcher) handleMultiReplaceFileContent(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
 	rawPath, ok := ArgString(args, "TargetFile", "target_file")
 	if !ok || strings.TrimSpace(rawPath) == "" {
 		return SoftError("Missing required parameter: TargetFile")
@@ -711,16 +756,26 @@ func (d *Dispatcher) handleMultiReplaceFileContent(execCtx ExecContext, args map
 	if err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
-	updated, total, err := applyEditChunks(string(raw), chunks)
+	text, meta, err := decodeEditableText(raw)
 	if err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
+	}
+	updated, total, err := applyEditChunks(text, chunks)
+	if err != nil {
+		return SoftError("Failed to apply multi-replace: %v", err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
 	}
 	if d.Backup != nil {
 		if berr := d.Backup.SaveOriginal("multi_replace_file_content", execCtx.AccountKey, execCtx.ChatID, target, ignoreBackup); berr != nil {
 			return SoftError("Failed to create backup: %v", berr)
 		}
 	}
-	if err := os.WriteFile(target, []byte(updated), 0o644); err != nil {
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("Operation canceled: %v", ctx.Err())
+	}
+	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
 	return ToolResult{Data: map[string]any{
@@ -798,16 +853,285 @@ type byteSpan struct {
 	repl  string
 }
 
+type textFileEncoding int
+
+const (
+	textEncodingUTF8 textFileEncoding = iota
+	textEncodingUTF16LE
+	textEncodingUTF16BE
+)
+
+type textFileMeta struct {
+	encoding textFileEncoding
+	hasBOM   bool
+}
+
+func decodeUTF16Strict(raw []byte, le bool, hasBOM bool) (string, error) {
+	body := raw
+	if hasBOM {
+		if len(raw) < 2 {
+			return "", fmt.Errorf("truncated UTF-16 BOM")
+		}
+		body = raw[2:]
+	}
+	if len(body)%2 != 0 {
+		return "", fmt.Errorf("invalid UTF-16 file: odd byte length")
+	}
+	units := make([]uint16, len(body)/2)
+	for i := range units {
+		if le {
+			units[i] = uint16(body[2*i]) | uint16(body[2*i+1])<<8
+		} else {
+			units[i] = uint16(body[2*i])<<8 | uint16(body[2*i+1])
+		}
+	}
+	for i := 0; i < len(units); i++ {
+		u := units[i]
+		if u >= 0xD800 && u <= 0xDBFF {
+			if i+1 >= len(units) || units[i+1] < 0xDC00 || units[i+1] > 0xDFFF {
+				return "", fmt.Errorf("invalid UTF-16 file: unpaired high surrogate")
+			}
+			i++
+		} else if u >= 0xDC00 && u <= 0xDFFF {
+			return "", fmt.Errorf("invalid UTF-16 file: unpaired low surrogate")
+		}
+	}
+	return string(utf16.Decode(units)), nil
+}
+
+func decodeEditableText(raw []byte) (string, textFileMeta, error) {
+	var meta textFileMeta
+	var text string
+
+	switch {
+	case len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE:
+		meta.encoding = textEncodingUTF16LE
+		meta.hasBOM = true
+		s, err := decodeUTF16Strict(raw, true, true)
+		if err != nil {
+			return "", meta, err
+		}
+		text = s
+	case len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF:
+		meta.encoding = textEncodingUTF16BE
+		meta.hasBOM = true
+		s, err := decodeUTF16Strict(raw, false, true)
+		if err != nil {
+			return "", meta, err
+		}
+		text = s
+	case len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF:
+		meta.encoding = textEncodingUTF8
+		meta.hasBOM = true
+		text = string(raw[3:])
+	default:
+		if _, ok := decodeUTF16(raw); ok {
+			// Detect endianness of BOM-less UTF-16 by counting NULs in even vs odd positions.
+			evenNulls, oddNulls := 0, 0
+			for i := 0; i+1 < len(raw) && i < 256; i += 2 {
+				if raw[i] == 0 {
+					evenNulls++
+				}
+				if raw[i+1] == 0 {
+					oddNulls++
+				}
+			}
+			le := evenNulls <= oddNulls
+			if le {
+				meta.encoding = textEncodingUTF16LE
+			} else {
+				meta.encoding = textEncodingUTF16BE
+			}
+			s, err := decodeUTF16Strict(raw, le, false)
+			if err != nil {
+				return "", meta, err
+			}
+			text = s
+		} else {
+			meta.encoding = textEncodingUTF8
+			text = string(raw)
+		}
+	}
+
+	if isBinaryData([]byte(text)) {
+		return "", meta, fmt.Errorf("cannot edit binary or non-text file")
+	}
+	if meta.encoding == textEncodingUTF16LE || meta.encoding == textEncodingUTF16BE {
+		if !bytes.Equal(encodeEditableText(text, meta), raw) {
+			return "", meta, fmt.Errorf("cannot losslessly edit UTF-16 file")
+		}
+	}
+	return text, meta, nil
+}
+
+func encodeEditableText(text string, meta textFileMeta) []byte {
+	switch meta.encoding {
+	case textEncodingUTF16LE:
+		units := utf16.Encode([]rune(text))
+		out := make([]byte, 0, len(units)*2+2)
+		if meta.hasBOM {
+			out = append(out, 0xFF, 0xFE)
+		}
+		for _, u := range units {
+			out = append(out, byte(u), byte(u>>8))
+		}
+		return out
+	case textEncodingUTF16BE:
+		units := utf16.Encode([]rune(text))
+		out := make([]byte, 0, len(units)*2+2)
+		if meta.hasBOM {
+			out = append(out, 0xFE, 0xFF)
+		}
+		for _, u := range units {
+			out = append(out, byte(u>>8), byte(u))
+		}
+		return out
+	default:
+		if meta.hasBOM {
+			out := make([]byte, 0, len(text)+3)
+			out = append(out, 0xEF, 0xBB, 0xBF)
+			out = append(out, text...)
+			return out
+		}
+		return []byte(text)
+	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// The match view uses LF offsets. Only CRLFs introduce a difference from
+// the original bytes. Index them once per file, not once per chunk or byte.
+type editSource struct {
+	raw, text  string
+	lineStarts []int
+	crlf       []int // positions of normalized newlines which had a CR
+}
+
+func newEditSource(raw string) editSource {
+	s := editSource{raw: raw, text: strings.ReplaceAll(raw, "\r\n", "\n")}
+	s.lineStarts = computeLineStarts(s.text)
+	if removed := len(raw) - len(s.text); removed > 0 {
+		s.crlf = make([]int, 0, removed)
+		for off := 0; len(s.crlf) < removed; {
+			pos := off + strings.Index(raw[off:], "\r\n")
+			s.crlf = append(s.crlf, pos-len(s.crlf))
+			off = pos + 2
+		}
+	}
+	return s
+}
+
+func (s editSource) rawOffset(pos int) int {
+	return pos + sort.SearchInts(s.crlf, pos)
+}
+
+// In mixed-ending files, match complete unchanged lines before assigning the
+// breaks in each changed gap. Repeated lines consume the earliest occurrence
+// still in source order. No whole-file diff or per-byte lookup table.
+func (s editSource) replacement(start, end int, repl string) string {
+	if len(s.crlf) == 0 || !strings.Contains(repl, "\n") {
+		return repl
+	}
+	if len(s.crlf) == len(s.lineStarts) || (len(s.crlf) == len(s.lineStarts)-1 && !strings.HasSuffix(s.text, "\n")) {
+		return strings.ReplaceAll(repl, "\n", "\r\n")
+	}
+
+	positions := make(map[string][]int)
+	pos := start
+	for line := range strings.SplitAfterSeq(s.text[start:end], "\n") {
+		if strings.HasSuffix(line, "\n") {
+			positions[line] = append(positions[line], pos)
+		}
+		pos += len(line)
+	}
+
+	var b strings.Builder
+	pending := 0
+	for line := range strings.SplitAfterSeq(repl, "\n") {
+		offsets := positions[line]
+		for len(offsets) > 0 && offsets[0] < start {
+			offsets = offsets[1:]
+		}
+		if len(offsets) == 0 {
+			delete(positions, line)
+			pending += len(line)
+			continue
+		}
+		anchor := offsets[0]
+		positions[line] = offsets[1:]
+		s.writeChanged(&b, start, anchor, repl[:pending])
+		start = anchor + len(line)
+		b.WriteString(s.raw[s.rawOffset(anchor):s.rawOffset(start)])
+		repl = repl[pending+len(line):]
+		pending = 0
+	}
+	s.writeChanged(&b, start, end, repl)
+	return b.String()
+}
+
+// Pair changed breaks in order, repeating the last one for extra lines rather
+// than borrowing from an unchanged anchor. For a pure insertion use the local
+// line, falling back to the previous ending at an unterminated EOF.
+func (s editSource) writeChanged(b *strings.Builder, start, end int, repl string) {
+	first := start
+	crlf := false
+	for {
+		line, rest, found := strings.Cut(repl, "\n")
+		if !found {
+			b.WriteString(repl)
+			return
+		}
+		nl := strings.IndexByte(s.text[start:end], '\n')
+		if nl < 0 {
+			if start == first {
+				next := sort.SearchInts(s.lineStarts, start+1)
+				nl = len(s.text) - 1
+				if next < len(s.lineStarts) {
+					nl = s.lineStarts[next] - 1
+				} else if !strings.HasSuffix(s.text, "\n") {
+					nl = s.lineStarts[next-1] - 1
+				}
+				crlf = nl >= 0 && s.raw[s.rawOffset(nl)] == '\r'
+			}
+			if crlf {
+				repl = strings.ReplaceAll(repl, "\n", "\r\n")
+			}
+			b.WriteString(repl)
+			return
+		}
+		nl += start
+		crlf = s.raw[s.rawOffset(nl)] == '\r'
+		b.WriteString(line)
+		if crlf {
+			b.WriteByte('\r')
+		}
+		b.WriteByte('\n')
+		start, repl = nl+1, rest
+	}
+}
+
 func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
-	lineStarts := computeLineStarts(content)
+	source := newEditSource(content)
+	lineStarts := source.lineStarts
 	totalLines := len(lineStarts)
 
 	var spans []byteSpan
-	totalReplacements := 0
 
 	for i, ch := range chunks {
 		winStart := 0
-		winEnd := len(content)
+		winEnd := len(source.text)
 		if ch.startLine > 0 {
 			if ch.startLine > totalLines {
 				return "", 0, fmt.Errorf("chunk %d StartLine %d exceeds file line count %d", i, ch.startLine, totalLines)
@@ -823,27 +1147,30 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 			}
 		}
 
-		sub := content[winStart:winEnd]
-		var foundStarts []int
-		offset := 0
-		for {
-			idx := strings.Index(sub[offset:], ch.target)
-			if idx == -1 {
+		target := strings.ReplaceAll(ch.target, "\r\n", "\n")
+		repl := strings.ReplaceAll(ch.replacement, "\r\n", "\n")
+		if target == "" {
+			return "", 0, fmt.Errorf("TargetContent is empty for chunk %d", i)
+		}
+		before := len(spans)
+		for off := winStart; off < winEnd; {
+			idx := strings.Index(source.text[off:winEnd], target)
+			if idx < 0 {
 				break
 			}
-			absIdx := winStart + offset + idx
-			foundStarts = append(foundStarts, absIdx)
-			offset += idx + len(ch.target)
-			if !ch.allowMultiple && len(foundStarts) > 1 {
+			if !ch.allowMultiple && len(spans) != before {
 				return "", 0, fmt.Errorf("TargetContent matched multiple times in chunk %d; set AllowMultiple=true or narrow StartLine/EndLine", i)
 			}
+			from := off + idx
+			off = from + len(target)
+			spans = append(spans, byteSpan{
+				start: source.rawOffset(from),
+				end:   source.rawOffset(off),
+				repl:  source.replacement(from, off, repl),
+			})
 		}
-		if len(foundStarts) == 0 {
+		if len(spans) == before {
 			return "", 0, fmt.Errorf("TargetContent not found for chunk %d", i)
-		}
-		for _, st := range foundStarts {
-			spans = append(spans, byteSpan{start: st, end: st + len(ch.target), repl: ch.replacement})
-			totalReplacements++
 		}
 	}
 
@@ -860,6 +1187,7 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 	}
 
 	var b strings.Builder
+	b.Grow(len(content))
 	cur := 0
 	for _, sp := range spans {
 		b.WriteString(content[cur:sp.start])
@@ -867,7 +1195,7 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 		cur = sp.end
 	}
 	b.WriteString(content[cur:])
-	return b.String(), totalReplacements, nil
+	return b.String(), len(spans), nil
 }
 
 func computeLineStarts(s string) []int {

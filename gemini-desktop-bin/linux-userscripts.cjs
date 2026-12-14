@@ -357,7 +357,7 @@ function parseScriptMetadata(source, filename, locale = 'en') {
   };
 }
 
-function buildScriptCode(script, surface, locale = 'en') {
+function buildScriptCode(script, surface, locale = 'en', pageLoad = false) {
   const scriptId = script.id || script.filename;
   const idLit = JSON.stringify(scriptId);
   const filenameLit = JSON.stringify(script.filename);
@@ -403,6 +403,7 @@ function buildScriptCode(script, surface, locale = 'en') {
     name: __name,
     surface: __surface,
     locale: __locale,
+    pageLoad: ${pageLoad === true},
     t: __t,
     onCleanup(fn) {
       if (typeof fn === 'function') {
@@ -425,6 +426,15 @@ ${script.source}
     }).call(window, __ctx);
     if (typeof __ret === 'function') {
       __cleanups.push(__ret);
+    }
+    if (__reg && __reg.loaded && __reg.loaded[__id] !== __entry) {
+      while (__cleanups.length > 0) {
+        const fn = __cleanups.pop();
+        if (typeof fn === 'function') {
+          try { fn(); } catch {}
+        }
+      }
+      return {ok: true, error: null};
     }
     __entry.status = 'active';
     __entry.error = null;
@@ -1060,11 +1070,14 @@ function createUserscriptsManager(deps = {}) {
     } catch {}
     if (isStale()) return {ok: true, skipped: true, injected: 0};
 
+    if (activeScripts.length > 0) {
+      wcInjectedScripts.set(wc, {ids: activeScripts.map(s => s.id || s.filename), at: Date.now()});
+    }
     let injected = 0;
     for (const script of activeScripts) {
       if (isStale()) break;
       const errKey = script.id || script.filename;
-      const code = buildScriptCode(script, surface, locale);
+      const code = buildScriptCode(script, surface, locale, options.pageLoad);
       try {
         const res = await wc.executeJavaScript(code);
         if (res && res.ok === false) {
@@ -1116,7 +1129,7 @@ function createUserscriptsManager(deps = {}) {
     }
     if (typeof wc.on === 'function') {
       wc.on('dom-ready', () => {
-        injectIntoWebContents(wc, {forceReload: false, cleanupWhenDisabled: false}).catch(err => {
+        injectIntoWebContents(wc, {forceReload: false, cleanupWhenDisabled: false, pageLoad: true}).catch(err => {
           logger.warn('[userscripts] dom-ready injection error:', err?.message || err);
         });
       });
@@ -1133,6 +1146,7 @@ function createUserscriptsManager(deps = {}) {
           };
           syncWatcher();
           notifyStateChanged();
+          void reloadAll({forceReload: true, cleanupWhenDisabled: true}).catch(() => {});
           logger.warn(
             `[userscripts] Renderer exited (${crashGuard.reason}) while scripts were active; paused all userscripts for this session.`
           );
