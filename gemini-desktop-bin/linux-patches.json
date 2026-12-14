@@ -1258,5 +1258,90 @@
       }
     },
     "fix": "$R = !1"
+  },
+  {
+    "id": "linux-disable-visible-on-all-workspaces",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "pattern": "$WIN.setVisibleOnAllWorkspaces(!0, {visibleOnFullScreen: !0})"
+    },
+    "fix": "void 0"
+  },
+  {
+    "id": "linux-main-window-apply-bounds-wayland",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN($T, $E, $N) { for (let $R = 0; $R < $PX && !$DR($T.getBounds(), $E); $R++) $T.setBounds($E); let $I = $T.getBounds(); if ($N && !$MR($I)) { let $R2 = $OI($I, $N); $DR($R2, $I) || ($T.setBounds($R2), $I = $T.getBounds()) } return $LAYOUT(), $I }"
+    },
+    "fix": "function $FN($T, $E, $N) { if (require(\"./linux.cjs\").isWaylandSession()) return require(\"./linux.cjs\").applyWaylandMainBounds($T, $E, $N, $LAYOUT); for (let $R = 0; $R < $PX && !$DR($T.getBounds(), $E); $R++) $T.setBounds($E); let $I = $T.getBounds(); if ($N && !$MR($I)) { let $R2 = $OI($I, $N); $DR($R2, $I) || ($T.setBounds($R2), $I = $T.getBounds()) } return $LAYOUT(), $I }"
+  },
+  {
+    "id": "linux-show-window-skip-relocate-wayland",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "try_statement",
+      "pattern": "try { $$$TRY } catch ($ERR) { $$$CATCH }",
+      "has": {"pattern": "\"Failed to resolve displays in showWindow\"", "stopBy": "end"}
+    },
+    "fix": "if (!require(\"./linux.cjs\").isWaylandSession()) { try { $$$TRY } catch ($ERR) { $$$CATCH } }"
+  },
+  {
+    "id": "linux-display-metrics-skip-pos-clamp-wayland",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "pattern": "($I.x !== $T.x || $I.y !== $T.y || $I.width !== $T.width || $I.height !== $T.height) && $APPLY($WIN, $I, $E)",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {"pattern": "\"Failed to handle display metrics change\"", "stopBy": "end"},
+        "stopBy": "end"
+      }
+    },
+    "fix": "((!require(\"./linux.cjs\").isWaylandSession() && ($I.x !== $T.x || $I.y !== $T.y)) || $I.width !== $T.width || $I.height !== $T.height) && $APPLY($WIN, $I, $E)"
+  },
+  {
+    "id": "linux-minichat-disable-shaped-wayland",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN($T, $E, $N) { $$$BODY }",
+      "all": [
+        {"has": {"pattern": "let $I = 500 - $T.height", "stopBy": "end"}},
+        {"has": {"pattern": "if ($T.width !== 540 || $I < 0) return null", "stopBy": "end"}}
+      ]
+    },
+    "fix": "function $FN($T, $E, $N) { if (require(\"./linux.cjs\").isWaylandSession()) return null; $$$BODY }"
+  },
+  {
+    "id": "linux-main-focus-only-when-focused",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { !$WIN || $WIN.isDestroyed() || !$WIN.isVisible() || !$VIEW || $VIEW.webContents.isDestroyed() || $A() || $B() || $C() || $D() || $VIEW.webContents.focus() }"
+    },
+    "fix": "function $FN() { !$WIN || $WIN.isDestroyed() || !$WIN.isVisible() || (typeof $WIN.isMinimized == \"function\" && $WIN.isMinimized()) || (typeof $WIN.isFocused == \"function\" && !$WIN.isFocused()) || !$VIEW || $VIEW.webContents.isDestroyed() || $A() || $B() || $C() || $D() || $VIEW.webContents.focus(); }"
+  },
+  {
+    "id": "linux-overlay-focus-only-when-focused",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "2"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { $CLEAR(), $OPEN && (!$VIEW || $VIEW.webContents.isDestroyed() || ($VIEW.setVisible(!0), $VIEW.webContents.focus())) }"
+    },
+    "fix": "function $FN() { $CLEAR(), $OPEN && (!$VIEW || $VIEW.webContents.isDestroyed() || ($VIEW.setVisible(!0), require(\"./linux.cjs\").isMainWindowFocused() && $VIEW.webContents.focus())); }"
   }
 ]

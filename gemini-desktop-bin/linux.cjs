@@ -122,6 +122,14 @@ function mainWindow() {
   return BaseWindow.getAllWindows().find(win => !win.isDestroyed() && win.getTitle() === 'Gemini');
 }
 
+function isMainWindowFocused() {
+  const win = mainWindow();
+  if (!win || win.isDestroyed()) return false;
+  if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
+  if (typeof win.isMinimized === 'function' && win.isMinimized()) return false;
+  return typeof win.isFocused === 'function' ? Boolean(win.isFocused()) : true;
+}
+
 function isGeminiMainPageUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.startsWith('https://gemini.google.com/')) return false;
   try {
@@ -625,6 +633,42 @@ function hideMainWindow(win) {
   win.hide();
 }
 
+function applyWaylandMainBounds(win, target, workArea, layoutFn) {
+  if (!win || win.isDestroyed()) return {x: 0, y: 0, width: 0, height: 0};
+  const state = getBoundsState(win);
+  let current;
+  try {
+    current = win.getBounds();
+  } catch {
+    current = {x: 0, y: 0, width: 0, height: 0};
+  }
+  if (isNormalWindow(win) && target && Number.isFinite(target.width) && Number.isFinite(target.height)) {
+    let width = Math.max(1, Math.round(target.width));
+    let height = Math.max(1, Math.round(target.height));
+    if (workArea && Number.isFinite(workArea.width) && workArea.width > 0) {
+      width = Math.min(width, Math.round(workArea.width));
+    }
+    if (workArea && Number.isFinite(workArea.height) && workArea.height > 0) {
+      height = Math.min(height, Math.round(workArea.height));
+    }
+    const curW = Number.isFinite(current?.width) ? current.width : 0;
+    const curH = Number.isFinite(current?.height) ? current.height : 0;
+    if (Math.abs(curW - width) > 1 || Math.abs(curH - height) > 1) {
+      state.suppressUntil = Math.max(state.suppressUntil, Date.now() + 250);
+      try {
+        if (typeof win.setSize === 'function') {
+          win.setSize(width, height);
+        } else if (typeof win.setBounds === 'function') {
+          win.setBounds({x: current.x || 0, y: current.y || 0, width, height});
+        }
+        current = win.getBounds();
+      } catch {}
+    }
+  }
+  try { layoutFn?.(); } catch {}
+  return current;
+}
+
 function showMainWindow(win) {
   if (!win || win.isDestroyed()) return;
   const state = getBoundsState(win);
@@ -715,21 +759,23 @@ function trackMinichatBounds(win, onMove, onResize) {
     }
   };
 
-  const refreshMinichatSurface = () => {
+  const refreshMinichatSurface = (invalidate = false) => {
     if (!win || win.isDestroyed()) return;
     try { win.setIgnoreMouseEvents(false); } catch {}
-    try { win.webContents?.invalidate?.(); } catch {}
+    if (invalidate) {
+      try { win.webContents?.invalidate?.(); } catch {}
+    }
   };
 
   win.on('show', () => {
     state.suppressUntil = Math.max(state.suppressUntil, Date.now() + 200);
     if (!isWaylandSession()) return;
     clearShowRefreshTimer();
-    refreshMinichatSurface();
+    refreshMinichatSurface(false);
     showRefreshTimer = setTimeout(() => {
       showRefreshTimer = null;
       if (!win.isDestroyed() && win.isVisible()) {
-        refreshMinichatSurface();
+        refreshMinichatSurface(true);
       }
     }, 60);
     showRefreshTimer.unref?.();
@@ -776,7 +822,9 @@ function registerMainShortcut() {
     if (mainShortcut) registered = globalShortcut.register(mainShortcut, () => {
       if (suppressShortcut()) return;
       const win = mainWindow();
-      emit({cmd: win?.isVisible() && win.isFocused() ? 'HIDE' : 'SHOW'});
+      const visible = Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized?.());
+      const shouldHide = visible && (isWaylandSession() || Boolean(win.isFocused?.()));
+      emit({cmd: shouldHide ? 'HIDE' : 'SHOW'});
     });
   } catch (error) {
     console.error('[linux] Cannot register shortcut:', error.message);
@@ -1970,6 +2018,8 @@ module.exports = {
   _buildRenderThrottleBootstrap: buildRenderThrottleBootstrap,
   hideMainWindow,
   showMainWindow,
+  isMainWindowFocused,
+  applyWaylandMainBounds,
   toggleMainWindow,
   trackMinichatBounds,
   syncMinichatMouseEvents,

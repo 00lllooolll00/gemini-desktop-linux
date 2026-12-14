@@ -18,8 +18,6 @@ chat-window-content.enable-luminous-content-width-update {
 .enable-extended-and-xl-grid .conversation-container user-query,
 model-response-disclaimers,
 .enable-extended-and-xl-grid .conversation-container model-response-disclaimers,
-.zero-state-container,
-.zero-state-block-container,
 .chat-gems-deprecation-banner,
 .turn-navigation-skeleton-inner {
   max-width: none !important;
@@ -63,8 +61,6 @@ generated-image.luminous-layout {
 
 input-container .input-area-container,
 .lm-input-redesign .input-area-container,
-.initial-input-area-container,
-.initial-input-area.is-embedded,
 input-container resque-banner,
 input-container prompt-flow-bar,
 input-container .in-conv-flow-bar,
@@ -73,6 +69,14 @@ input-container condensed-tos-disclaimer,
 .chat-container gxu-usage-warning-disclaimer.above-input-area,
 .overlay-container[data-filedrop-id="chat-window-input-container"] {
   max-width: none !important;
+}
+
+:is(.zero-state-container, .zero-state-block-container, .initial-input-area-container, .initial-input-area) input-container .input-area-container,
+:is(.zero-state-container, .zero-state-block-container, .initial-input-area-container, .initial-input-area) .lm-input-redesign .input-area-container,
+.initial-input-area-container,
+.initial-input-area.is-embedded {
+  max-width: min(100%, 830px) !important;
+  margin-inline: auto !important;
 }
 `;
 

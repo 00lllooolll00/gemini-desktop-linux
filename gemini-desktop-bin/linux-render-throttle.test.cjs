@@ -275,3 +275,45 @@ test('attachWindowRenderThrottle debounces blur (400ms), cancels on focus, syncs
     assert.equal(linux.attachWindowRenderThrottle(win), false);
   }
 });
+
+test('applyWaylandMainBounds only resizes when dimensions change and never loops on x/y', t => {
+  const linux = loadLinuxWithMockElectron(t, {XDG_SESSION_TYPE: 'wayland', WAYLAND_DISPLAY: 'wayland-1'});
+  let current = {x: 0, y: 0, width: 1200, height: 900};
+  const setSizeCalls = [];
+  const setBoundsCalls = [];
+  let layoutCalls = 0;
+
+  const win = {
+    isDestroyed: () => false,
+    isMinimized: () => false,
+    isMaximized: () => false,
+    isFullScreen: () => false,
+    getBounds: () => ({...current}),
+    setSize: (w, h) => {
+      setSizeCalls.push([w, h]);
+      current = {...current, width: w, height: h};
+    },
+    setBounds: b => {
+      setBoundsCalls.push(b);
+      current = {...b};
+    },
+  };
+
+  // Different x/y only -> must NOT call setSize or setBounds on Wayland
+  linux.applyWaylandMainBounds(win, {x: 240, y: 120, width: 1200, height: 900}, {x: 0, y: 40, width: 1920, height: 1040}, () => {
+    layoutCalls += 1;
+  });
+  assert.equal(setSizeCalls.length, 0);
+  assert.equal(setBoundsCalls.length, 0);
+  assert.equal(layoutCalls, 1);
+
+  // Oversized target -> clamped once to workArea via setSize
+  const res = linux.applyWaylandMainBounds(win, {x: 100, y: 100, width: 2400, height: 1500}, {x: 0, y: 40, width: 1920, height: 1040}, () => {
+    layoutCalls += 1;
+  });
+  assert.deepEqual(setSizeCalls, [[1920, 1040]]);
+  assert.equal(setBoundsCalls.length, 0);
+  assert.equal(res.width, 1920);
+  assert.equal(res.height, 1040);
+  assert.equal(layoutCalls, 2);
+});
