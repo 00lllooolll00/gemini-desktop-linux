@@ -1,0 +1,171 @@
+package tools
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestAtomicWritePreservesFilePermissions(t *testing.T) {
+	disp, _, workDir, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	scriptPath := filepath.Join(workDir, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res := disp.Dispatch(ctx, ec, "ReplaceFileContent", map[string]any{
+		"TargetFile":         scriptPath,
+		"TargetContent":      "echo old",
+		"ReplacementContent": "echo new",
+	})
+	if res.Data["error"] != nil {
+		t.Fatalf("ReplaceFileContent failed: %#v", res.Data)
+	}
+	st, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("expected 0755 preserved after ReplaceFileContent, got %o", st.Mode().Perm())
+	}
+
+	res2 := disp.Dispatch(ctx, ec, "WriteToFile", map[string]any{
+		"TargetFile": scriptPath,
+		"Content":    "#!/bin/sh\necho overwritten\n",
+		"Overwrite":  true,
+	})
+	if res2.Data["error"] != nil {
+		t.Fatalf("WriteToFile failed: %#v", res2.Data)
+	}
+	st2, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Mode().Perm() != 0o755 {
+		t.Fatalf("expected 0755 preserved after WriteToFile overwrite, got %o", st2.Mode().Perm())
+	}
+}
+
+func TestViewFileStreamsOversizedTextSlice(t *testing.T) {
+	disp, _, workDir, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	bigLog := filepath.Join(workDir, "big.log")
+	f, err := os.Create(bigLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Write > 4 MiB (~5 MiB) of lines.
+	padding := strings.Repeat("x", 90)
+	for i := 1; i <= 55000; i++ {
+		if _, err := fmt.Fprintf(f, "line-%05d %s\n", i, padding); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	f.Close()
+
+	// Without StartLine/EndLine, still rejects oversized whole-file view.
+	whole := disp.Dispatch(ctx, ec, "ViewFile", map[string]any{"AbsolutePath": bigLog})
+	if msg, _ := whole.Data["error"].(string); !strings.Contains(msg, "run_command") {
+		t.Fatalf("expected oversized whole-file error, got %#v", whole.Data)
+	}
+
+	// With StartLine/EndLine, streams directly and returns exact slice.
+	sliced := disp.Dispatch(ctx, ec, "ViewFile", map[string]any{
+		"AbsolutePath": bigLog,
+		"StartLine":    50000,
+		"EndLine":      50002,
+	})
+	if sliced.Data["error"] != nil {
+		t.Fatalf("expected streaming slice to succeed, got %#v", sliced.Data)
+	}
+	content, _ := sliced.Data["content"].(string)
+	if !strings.Contains(content, "50000: line-50000") || !strings.Contains(content, "50002: line-50002") || strings.Contains(content, "50003:") {
+		t.Fatalf("unexpected streamed slice content: %q", content)
+	}
+}
+
+func TestFindByNameBFSOrderAndSkipsBuildDirs(t *testing.T) {
+	disp, _, workDir, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	paths := []string{
+		"a/b/c/deep.go",
+		"root.go",
+		"pkg/mid.go",
+		"node_modules/pkg/noise.go",
+		"target/debug/noise.go",
+		".venv/lib/noise.go",
+	}
+	for _, rel := range paths {
+		full := filepath.Join(workDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("package x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res := disp.Dispatch(ctx, ec, "FindByName", map[string]any{
+		"SearchDirectory": workDir,
+		"Pattern":         "*.go",
+	})
+	if res.Data["error"] != nil {
+		t.Fatalf("FindByName failed: %#v", res.Data)
+	}
+	matches, _ := res.Data["matches"].([]string)
+	want := []string{
+		filepath.Join(workDir, "root.go"),
+		filepath.Join(workDir, "pkg/mid.go"),
+		filepath.Join(workDir, "a/b/c/deep.go"),
+	}
+	if !slices.Equal(matches, want) {
+		t.Fatalf("BFS matches = %v, want %v", matches, want)
+	}
+}
+
+func TestGrepSearchRipgrepAndGoFallbackConsistency(t *testing.T) {
+	disp, _, workDir, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	srcFile := filepath.Join(workDir, "main.go")
+	if err := os.WriteFile(srcFile, []byte("const flag = \"--dash-query\"\nconst other = \"HELLO_WORLD\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noiseFile := filepath.Join(workDir, "target", "artifact.txt")
+	if err := os.MkdirAll(filepath.Dir(noiseFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noiseFile, []byte("--dash-query\nHELLO_WORLD\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leading-dash query must not be interpreted as an rg flag, and target/ must be skipped.
+	resDash := disp.Dispatch(ctx, ec, "GrepSearch", map[string]any{
+		"SearchPath": workDir,
+		"Query":      "--dash-query",
+	})
+	if resDash.Data["error"] != nil || resDash.Data["match_count"] != 1 {
+		t.Fatalf("expected 1 match for leading-dash query, got %#v", resDash.Data)
+	}
+
+	// Verify pure-Go fallback matches the same count and skips target/.
+	re := regexp.MustCompile("(?i)hello_world")
+	goRes, _, _, trunc := disp.grepSearchGoFallback(ec, workDir, true, "hello_world", true, re)
+	if trunc || len(goRes) != 1 || goRes[0]["path"] != srcFile || goRes[0]["line_number"] != 2 {
+		t.Fatalf("unexpected Go fallback result: trunc=%v res=%#v", trunc, goRes)
+	}
+}

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -471,11 +470,26 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 			return d.verifyReadOnlyPath(execCtx, realPath)
 		}
 	}
+
+	startLine, hasStart := ArgInt(args, "StartLine", "start_line")
+	endLine, hasEnd := ArgInt(args, "EndLine", "end_line")
+	if hasStart || hasEnd {
+		reqStart := startLine
+		if !hasStart || reqStart < 1 {
+			reqStart = 1
+		}
+		if res, handled, serr := safeStreamViewTextSlice(target, verifyFn, reqStart, endLine, hasEnd); serr != nil {
+			return SoftError("Failed to open file %s: %v", target, serr)
+		} else if handled {
+			return res
+		}
+	}
+
 	data, err := safeReadFile(target, verifyFn, maxAttachmentFileBytes)
 	if err != nil {
 		var tooLarge *fileTooLargeError
 		if errors.As(err, &tooLarge) {
-			return SoftError("File %s is too large to view (%d bytes; maximum is %d bytes). Use run_command (e.g. head, tail, or sed) to inspect specific sections.", target, tooLarge.size, tooLarge.limit)
+			return SoftError("File %s is too large to view (%d bytes; maximum is %d bytes). Pass StartLine/EndLine to stream a slice, or use run_command (e.g. head, tail, or sed).", target, tooLarge.size, tooLarge.limit)
 		}
 		return SoftError("Failed to open file %s: %v", target, err)
 	}
@@ -515,7 +529,7 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 	}
 
 	if len(data) > maxViewFileBytes {
-		return SoftError("File %s is too large to view (%d bytes; maximum is %d bytes). Use run_command (e.g. head, tail, or sed) to inspect specific sections.", target, len(data), maxViewFileBytes)
+		return SoftError("File %s is too large to view (%d bytes; maximum is %d bytes). Pass StartLine/EndLine to stream a slice, or use run_command (e.g. head, tail, or sed).", target, len(data), maxViewFileBytes)
 	}
 	if decoded, isUTF16 := decodeUTF16(data); isUTF16 {
 		data = decoded
@@ -533,8 +547,6 @@ func (d *Dispatcher) handleViewFile(ctx context.Context, execCtx ExecContext, ar
 		rawLines = rawLines[:len(rawLines)-1]
 	}
 
-	startLine, hasStart := ArgInt(args, "StartLine", "start_line")
-	endLine, hasEnd := ArgInt(args, "EndLine", "end_line")
 	if !hasStart || startLine < 1 {
 		startLine = 1
 	}
@@ -656,7 +668,7 @@ func (d *Dispatcher) handleWriteToFile(ctx context.Context, execCtx ExecContext,
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return SoftError("Failed to create parent directory for %s: %v", target, err)
 	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
+	if err := atomicWriteFilePreserveMode(target, data, 0o644); err != nil {
 		return SoftError("Failed to write to file %s: %v", target, err)
 	}
 	return ToolResult{Data: map[string]any{
@@ -727,7 +739,7 @@ func (d *Dispatcher) handleReplaceFileContent(ctx context.Context, execCtx ExecC
 	if ctx != nil && ctx.Err() != nil {
 		return SoftError("Operation canceled: %v", ctx.Err())
 	}
-	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
+	if err := atomicWriteFilePreserveMode(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to edit file: %v", err)
 	}
 	return ToolResult{Data: map[string]any{
@@ -775,7 +787,7 @@ func (d *Dispatcher) handleMultiReplaceFileContent(ctx context.Context, execCtx 
 	if ctx != nil && ctx.Err() != nil {
 		return SoftError("Operation canceled: %v", ctx.Err())
 	}
-	if err := os.WriteFile(target, encodeEditableText(updated, meta), 0o644); err != nil {
+	if err := atomicWriteFilePreserveMode(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
 	return ToolResult{Data: map[string]any{
@@ -1247,73 +1259,7 @@ func (d *Dispatcher) handleFindByName(execCtx ExecContext, args map[string]any) 
 	if err != nil {
 		return SoftError("%v", err)
 	}
-	if _, err := os.ReadDir(root); err != nil {
-		return SoftError("Failed to read directory %s: %v", root, err)
-	}
-
-	var matches []string
-	var unreadable []string
-	truncated := false
-	_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			unreadable = append(unreadable, p)
-			return nil
-		}
-		if p == root {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, p)
-		depth := strings.Count(rel, string(filepath.Separator)) + 1
-		if maxDepth > 0 && depth > maxDepth {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.Type()&fs.ModeSymlink != 0 && !d.isAuthorizedSymlinkTargetReadOnly(execCtx, p) {
-			unreadable = append(unreadable, p)
-			return nil
-		}
-		if typeFilter == "file" && entry.IsDir() {
-			return nil
-		}
-		if typeFilter == "directory" && !entry.IsDir() {
-			return nil
-		}
-		matched, mErr := filepath.Match(pattern, entry.Name())
-		if mErr != nil {
-			return mErr
-		}
-		if matched {
-			matches = append(matches, p)
-			if len(matches) >= maxFindMatches {
-				truncated = true
-				return fs.SkipAll
-			}
-		}
-		return nil
-	})
-
-	res := map[string]any{
-		"matches": matches,
-		"count":   len(matches),
-		"query":   pattern,
-	}
-	if matches == nil {
-		res["matches"] = []string{}
-	}
-	var notes []string
-	if truncated {
-		notes = append(notes, fmt.Sprintf("Results truncated at %d matches.", maxFindMatches))
-	}
-	if len(unreadable) > 0 {
-		res["unreadable"] = unreadable
-		notes = append(notes, fmt.Sprintf("Skipped %d unreadable or unconnected path(s).", len(unreadable)))
-	}
-	if len(notes) > 0 {
-		res["note"] = strings.Join(notes, " ")
-	}
-	return ToolResult{Data: res}
+	return d.findByNameBFS(execCtx, root, pattern, typeFilter, maxDepth)
 }
 
 func (d *Dispatcher) handleGrepSearch(execCtx ExecContext, args map[string]any) ToolResult {
@@ -1348,90 +1294,18 @@ func (d *Dispatcher) handleGrepSearch(execCtx ExecContext, args map[string]any) 
 			return SoftError("Invalid regular expression: %v", err)
 		}
 	}
-	lowerQuery := strings.ToLower(query)
 
 	var results []map[string]any
 	var unreadable []string
 	var skippedLarge []string
 	truncated := false
-	searchFile := func(fp string) error {
-		linfo, lerr := os.Lstat(fp)
-		if lerr != nil {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 && !d.isAuthorizedSymlinkTargetReadOnly(execCtx, fp) {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		st, err := os.Stat(fp)
-		if err != nil {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		if !st.Mode().IsRegular() {
-			return nil
-		}
-		if st.Size() > maxGrepFileBytes {
-			skippedLarge = append(skippedLarge, fp)
-			return nil
-		}
-		data, err := os.ReadFile(fp)
-		if err != nil {
-			unreadable = append(unreadable, fp)
-			return nil
-		}
-		if decoded, isUTF16 := decodeUTF16(data); isUTF16 {
-			data = decoded
-		}
-		if isBinaryData(data) {
-			return nil
-		}
-		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-		for idx, line := range lines {
-			var hit bool
-			if re != nil {
-				hit = re.MatchString(line)
-			} else if caseInsensitive {
-				hit = strings.Contains(strings.ToLower(line), lowerQuery)
-			} else {
-				hit = strings.Contains(line, query)
-			}
-			if hit {
-				results = append(results, map[string]any{
-					"path":         fp,
-					"line_number":  idx + 1,
-					"line_content": line,
-				})
-				if len(results) >= maxGrepMatches {
-					truncated = true
-					return fs.SkipAll
-				}
-			}
-		}
-		return nil
-	}
 
-	if !info.IsDir() {
-		_ = searchFile(root)
+	if rgResults, rgTrunc, rgOK := d.runRipgrepSearch(execCtx, root, info.IsDir(), query, caseInsensitive, isRegex); rgOK {
+		results = rgResults
+		truncated = rgTrunc
+		unreadable, skippedLarge = d.collectSearchDiagnostics(execCtx, root, info.IsDir())
 	} else {
-		_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				unreadable = append(unreadable, p)
-				return nil
-			}
-			if entry.Type()&fs.ModeSymlink != 0 && !d.isAuthorizedSymlinkTargetReadOnly(execCtx, p) {
-				unreadable = append(unreadable, p)
-				return nil
-			}
-			if entry.IsDir() {
-				if entry.Name() == ".git" || entry.Name() == "node_modules" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			return searchFile(p)
-		})
+		results, unreadable, skippedLarge, truncated = d.grepSearchGoFallback(execCtx, root, info.IsDir(), query, caseInsensitive, re)
 	}
 
 	out := map[string]any{
