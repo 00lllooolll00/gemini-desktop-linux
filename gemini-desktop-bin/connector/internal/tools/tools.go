@@ -718,7 +718,7 @@ func (d *Dispatcher) handleReplaceFileContent(ctx context.Context, execCtx ExecC
 	if err != nil {
 		return SoftError("Failed to edit file: %v", err)
 	}
-	updated, count, err := applyEditChunks(text, []editChunk{{
+	updated, summary, err := applyEditChunksDetailed(text, []editChunk{{
 		startLine:     startLine,
 		endLine:       endLine,
 		target:        targetContent,
@@ -742,11 +742,21 @@ func (d *Dispatcher) handleReplaceFileContent(ctx context.Context, execCtx ExecC
 	if err := atomicWriteFilePreserveMode(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to edit file: %v", err)
 	}
-	return ToolResult{Data: map[string]any{
+	out := map[string]any{
 		"success":      true,
 		"path":         target,
-		"replacements": count,
-	}}
+		"replacements": summary.Replacements,
+		"total_lines":  summary.TotalLines,
+		"line_delta":   summary.LineDelta,
+	}
+	if len(summary.Ranges) == 1 {
+		out["edited_start_line"] = summary.Ranges[0].StartLine
+		out["edited_end_line"] = summary.Ranges[0].EndLine
+	}
+	if len(summary.Ranges) > 0 {
+		out["edited_ranges"] = formatEditedRanges(summary.Ranges)
+	}
+	return ToolResult{Data: out}
 }
 
 func (d *Dispatcher) handleMultiReplaceFileContent(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
@@ -772,7 +782,7 @@ func (d *Dispatcher) handleMultiReplaceFileContent(ctx context.Context, execCtx 
 	if err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
-	updated, total, err := applyEditChunks(text, chunks)
+	updated, summary, err := applyEditChunksDetailed(text, chunks)
 	if err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
@@ -790,12 +800,22 @@ func (d *Dispatcher) handleMultiReplaceFileContent(ctx context.Context, execCtx 
 	if err := atomicWriteFilePreserveMode(target, encodeEditableText(updated, meta), 0o644); err != nil {
 		return SoftError("Failed to apply multi-replace: %v", err)
 	}
-	return ToolResult{Data: map[string]any{
+	out := map[string]any{
 		"success":            true,
 		"path":               target,
 		"total_chunks":       len(chunks),
-		"total_replacements": total,
-	}}
+		"total_replacements": summary.Replacements,
+		"total_lines":        summary.TotalLines,
+		"line_delta":         summary.LineDelta,
+	}
+	if len(summary.Ranges) == 1 {
+		out["edited_start_line"] = summary.Ranges[0].StartLine
+		out["edited_end_line"] = summary.Ranges[0].EndLine
+	}
+	if len(summary.Ranges) > 0 {
+		out["edited_ranges"] = formatEditedRanges(summary.Ranges)
+	}
+	return ToolResult{Data: out}
 }
 
 func parseReplacementChunks(args map[string]any) ([]editChunk, error) {
@@ -1134,7 +1154,55 @@ func (s editSource) writeChanged(b *strings.Builder, start, end int, repl string
 	}
 }
 
+type editedLineRange struct {
+	StartLine int
+	EndLine   int
+	LineDelta int
+}
+
+type editSummary struct {
+	Replacements int
+	TotalLines   int
+	LineDelta    int
+	Ranges       []editedLineRange
+}
+
+const maxReturnedEditRanges = 20
+
+func formatEditedRanges(ranges []editedLineRange) []map[string]any {
+	n := len(ranges)
+	if n > maxReturnedEditRanges {
+		n = maxReturnedEditRanges
+	}
+	out := make([]map[string]any, 0, n)
+	for i := 0; i < n; i++ {
+		r := ranges[i]
+		out = append(out, map[string]any{
+			"start_line": r.StartLine,
+			"end_line":   r.EndLine,
+			"line_delta": r.LineDelta,
+		})
+	}
+	return out
+}
+
+func countLogicalLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	n := strings.Count(s, "\n")
+	if strings.HasSuffix(s, "\n") {
+		return n
+	}
+	return n + 1
+}
+
 func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
+	updated, summary, err := applyEditChunksDetailed(content, chunks)
+	return updated, summary.Replacements, err
+}
+
+func applyEditChunksDetailed(content string, chunks []editChunk) (string, editSummary, error) {
 	source := newEditSource(content)
 	lineStarts := source.lineStarts
 	totalLines := len(lineStarts)
@@ -1146,13 +1214,13 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 		winEnd := len(source.text)
 		if ch.startLine > 0 {
 			if ch.startLine > totalLines {
-				return "", 0, fmt.Errorf("chunk %d StartLine %d exceeds file line count %d", i, ch.startLine, totalLines)
+				return "", editSummary{}, fmt.Errorf("chunk %d StartLine %d exceeds file line count %d", i, ch.startLine, totalLines)
 			}
 			winStart = lineStarts[ch.startLine-1]
 		}
 		if ch.endLine > 0 {
 			if ch.endLine < ch.startLine {
-				return "", 0, fmt.Errorf("chunk %d EndLine %d < StartLine %d", i, ch.endLine, ch.startLine)
+				return "", editSummary{}, fmt.Errorf("chunk %d EndLine %d < StartLine %d", i, ch.endLine, ch.startLine)
 			}
 			if ch.endLine < totalLines {
 				winEnd = lineStarts[ch.endLine]
@@ -1162,7 +1230,7 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 		target := strings.ReplaceAll(ch.target, "\r\n", "\n")
 		repl := strings.ReplaceAll(ch.replacement, "\r\n", "\n")
 		if target == "" {
-			return "", 0, fmt.Errorf("TargetContent is empty for chunk %d", i)
+			return "", editSummary{}, fmt.Errorf("TargetContent is empty for chunk %d", i)
 		}
 		before := len(spans)
 		for off := winStart; off < winEnd; {
@@ -1171,7 +1239,7 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 				break
 			}
 			if !ch.allowMultiple && len(spans) != before {
-				return "", 0, fmt.Errorf("TargetContent matched multiple times in chunk %d; set AllowMultiple=true or narrow StartLine/EndLine", i)
+				return "", editSummary{}, fmt.Errorf("TargetContent matched multiple times in chunk %d; set AllowMultiple=true or narrow StartLine/EndLine", i)
 			}
 			from := off + idx
 			off = from + len(target)
@@ -1182,7 +1250,7 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 			})
 		}
 		if len(spans) == before {
-			return "", 0, fmt.Errorf("TargetContent not found for chunk %d", i)
+			return "", editSummary{}, fmt.Errorf("TargetContent not found for chunk %d", i)
 		}
 	}
 
@@ -1194,20 +1262,49 @@ func applyEditChunks(content string, chunks []editChunk) (string, int, error) {
 	})
 	for i := 1; i < len(spans); i++ {
 		if spans[i].start < spans[i-1].end {
-			return "", 0, errors.New("overlapping replacement chunks")
+			return "", editSummary{}, errors.New("overlapping replacement chunks")
 		}
 	}
 
+	oldTotalLines := countLogicalLines(content)
+
 	var b strings.Builder
 	b.Grow(len(content))
+	ranges := make([]editedLineRange, 0, len(spans))
 	cur := 0
+	curLine := 1
 	for _, sp := range spans {
-		b.WriteString(content[cur:sp.start])
+		prefix := content[cur:sp.start]
+		b.WriteString(prefix)
+		curLine += strings.Count(prefix, "\n")
+
+		startLine := curLine
+		oldNL := strings.Count(content[sp.start:sp.end], "\n")
+		newNL := strings.Count(sp.repl, "\n")
+		endLine := startLine + newNL
+		if newNL > 0 && strings.HasSuffix(sp.repl, "\n") {
+			endLine = startLine + newNL - 1
+		}
+		ranges = append(ranges, editedLineRange{
+			StartLine: startLine,
+			EndLine:   endLine,
+			LineDelta: newNL - oldNL,
+		})
+
 		b.WriteString(sp.repl)
+		curLine += newNL
 		cur = sp.end
 	}
 	b.WriteString(content[cur:])
-	return b.String(), len(spans), nil
+	updated := b.String()
+	newTotalLines := countLogicalLines(updated)
+
+	return updated, editSummary{
+		Replacements: len(spans),
+		TotalLines:   newTotalLines,
+		LineDelta:    newTotalLines - oldTotalLines,
+		Ranges:       ranges,
+	}, nil
 }
 
 func computeLineStarts(s string) []int {

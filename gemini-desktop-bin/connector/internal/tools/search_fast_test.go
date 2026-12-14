@@ -169,3 +169,53 @@ func TestGrepSearchRipgrepAndGoFallbackConsistency(t *testing.T) {
 		t.Fatalf("unexpected Go fallback result: trunc=%v res=%#v", trunc, goRes)
 	}
 }
+
+func TestReplaceAndMultiReplaceReturnUpdatedLineInfo(t *testing.T) {
+	disp, _, workDir, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	fp := filepath.Join(workDir, "lines.txt")
+	if err := os.WriteFile(fp, []byte("L1\nL2\nL3\nL4\nL5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single replace inserting 2 extra lines at line 2 -> new lines 2..4, total 7, delta +2.
+	res1 := disp.Dispatch(ctx, ec, "ReplaceFileContent", map[string]any{
+		"TargetFile":         fp,
+		"TargetContent":      "L2",
+		"ReplacementContent": "L2a\nL2b\nL2c",
+	})
+	if res1.Data["error"] != nil {
+		t.Fatalf("ReplaceFileContent failed: %#v", res1.Data)
+	}
+	if res1.Data["total_lines"] != 7 || res1.Data["line_delta"] != 2 || res1.Data["edited_start_line"] != 2 || res1.Data["edited_end_line"] != 4 {
+		t.Fatalf("unexpected ReplaceFileContent line metadata: %#v", res1.Data)
+	}
+
+	// MultiReplace: expand line 1 (+1 line) and shrink lines 6..7 (L4\nL5 -> L45, -1 line) => net delta 0, total 7.
+	res2 := disp.Dispatch(ctx, ec, "MultiReplaceFileContent", map[string]any{
+		"TargetFile": fp,
+		"ReplacementChunks": []any{
+			map[string]any{"TargetContent": "L1\n", "ReplacementContent": "L1a\nL1b\n", "StartLine": 1, "EndLine": 1},
+			map[string]any{"TargetContent": "L4\nL5\n", "ReplacementContent": "L45\n", "StartLine": 6, "EndLine": 7},
+		},
+	})
+	if res2.Data["error"] != nil {
+		t.Fatalf("MultiReplaceFileContent failed: %#v", res2.Data)
+	}
+	if res2.Data["total_lines"] != 7 || res2.Data["line_delta"] != 0 {
+		t.Fatalf("unexpected MultiReplaceFileContent totals: %#v", res2.Data)
+	}
+	ranges, _ := res2.Data["edited_ranges"].([]map[string]any)
+	if len(ranges) != 2 {
+		t.Fatalf("expected 2 edited_ranges, got %#v", res2.Data)
+	}
+	if ranges[0]["start_line"] != 1 || ranges[0]["end_line"] != 2 || ranges[0]["line_delta"] != 1 {
+		t.Fatalf("unexpected range[0]: %#v", ranges[0])
+	}
+	// Second edit shifted down by +1 from line 6 -> starts at line 7 and collapses to line 7.
+	if ranges[1]["start_line"] != 7 || ranges[1]["end_line"] != 7 || ranges[1]["line_delta"] != -1 {
+		t.Fatalf("unexpected range[1]: %#v", ranges[1])
+	}
+}
