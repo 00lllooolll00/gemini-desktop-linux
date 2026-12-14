@@ -383,3 +383,51 @@ test('UI zoom factor normalizes, persists, and respects GEMINI_ZOOM_FACTOR', t =
   assert.equal(linuxEnv.getUiZoomState().zoomFactor, 1.25);
   assert.equal(linuxEnv.getUiZoomState().envForced, true);
 });
+
+test('MCP image preview bridge validates paths, rejects symlinks/traversal, and lists/reads chat images', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-mcp-img-test-'));
+  t.after(() => { fs.rmSync(tmpData, {recursive: true, force: true}); });
+
+  const linux = loadLinuxWithMockElectron(t, {XDG_DATA_HOME: tmpData});
+  const imgDir = path.join(tmpData, 'gemini-desktop', 'mcp-images');
+  fs.mkdirSync(imgDir, {recursive: true});
+
+  const samplePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const validName = 'mcp_img_1700000000001_abcd1234_matlab_plot.png';
+  fs.writeFileSync(path.join(imgDir, validName), samplePng);
+
+  const outsideFile = path.join(tmpData, 'secret.png');
+  fs.writeFileSync(outsideFile, samplePng);
+  const symlinkName = 'mcp_img_1700000000002_symlink.png';
+  fs.symlinkSync(outsideFile, path.join(imgDir, symlinkName));
+
+  fs.writeFileSync(path.join(imgDir, 'index.json'), JSON.stringify({
+    version: 1,
+    images: [
+      {id: validName, fileName: validName, chatId: 'c_abc123', server: 'matlab', tool: 'evaluate_matlab_code', mimeType: 'image/png', size: samplePng.length, createdAt: Date.now()},
+      {id: symlinkName, fileName: symlinkName, chatId: 'c_abc123', server: 'matlab', tool: 'evil', mimeType: 'image/png', size: samplePng.length, createdAt: Date.now()},
+      {id: 'other.png', fileName: 'other.png', chatId: 'c_other', server: 'kicad', tool: 'view', mimeType: 'image/png', size: 10, createdAt: Date.now()},
+    ],
+  }));
+
+  // Reject path traversal, bad extension, and symlink
+  assert.equal(linux.readMcpImage('../secret.png').ok, false);
+  assert.equal(linux.readMcpImage('index.json').ok, false);
+  assert.equal(linux.readMcpImage(symlinkName).ok, false);
+
+  // List filters by chatId (handling c_ prefix) and excludes symlinks / missing files
+  const listed = linux.listMcpImages({}, 'https://gemini.google.com/app/abc123');
+  assert.equal(listed.ok, true);
+  assert.equal(listed.images.length, 1);
+  assert.equal(listed.images[0].fileName, validName);
+  assert.equal(listed.images[0].server, 'matlab');
+
+  // Read returns Uint8Array bytes
+  const readRes = linux.readMcpImage(validName);
+  assert.equal(readRes.ok, true);
+  assert.equal(readRes.mimeType, 'image/png');
+  assert.ok(readRes.bytes instanceof Uint8Array);
+  assert.deepEqual(Buffer.from(readRes.bytes), samplePng);
+});

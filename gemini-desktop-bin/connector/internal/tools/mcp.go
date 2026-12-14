@@ -117,6 +117,7 @@ type McpManager struct {
 	configPath  string
 	envFilePath string
 	oauthStore  *mcpOAuthStore
+	imageStore  *mcpImageStore
 	log         *log.Logger
 
 	mu          sync.Mutex
@@ -146,6 +147,7 @@ func NewMcpManager(configPath string, logger *log.Logger) *McpManager {
 		configPath:  strings.TrimSpace(configPath),
 		envFilePath: strings.TrimSpace(envPath),
 		oauthStore:  newMcpOAuthStore("", logger),
+		imageStore:  newMcpImageStore(""),
 		log:         logger,
 		servers:     make(map[string]McpServerConfig),
 		clients:     make(map[mcpClientKey]*mcpClientEntry),
@@ -154,7 +156,7 @@ func NewMcpManager(configPath string, logger *log.Logger) *McpManager {
 	}
 }
 
-// SetStateDir configures where MCP OAuth tokens are persisted (mcp-oauth.json).
+// SetStateDir configures where MCP OAuth tokens (mcp-oauth.json) and cached MCP preview images (mcp-images/) are persisted.
 func (m *McpManager) SetStateDir(stateDir string) {
 	if m == nil {
 		return
@@ -165,9 +167,13 @@ func (m *McpManager) SetStateDir(stateDir string) {
 	}
 	m.mu.Lock()
 	store := m.oauthStore
+	imgStore := m.imageStore
 	m.mu.Unlock()
 	if store != nil {
 		store.SetPath(filepath.Join(stateDir, "mcp-oauth.json"))
+	}
+	if imgStore != nil {
+		imgStore.SetStateDir(stateDir)
 	}
 }
 
@@ -729,7 +735,7 @@ func (m *McpManager) ExecuteTool(ctx context.Context, chatID, serverName, toolNa
 		return SoftError("Failed to start MCP server '%s': %v", serverName, err)
 	}
 
-	output, atts, isErr, err := client.callTool(callCtx, m.getAttachments(), serverName, toolName, args)
+	output, atts, isErr, err := client.callTool(callCtx, m.getAttachments(), m.imageStore, chatID, serverName, toolName, args)
 	if err != nil {
 		m.evictClient(chatID, serverName, client)
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
@@ -1005,7 +1011,7 @@ func normalizeInputSchema(raw any) map[string]any {
 	return out
 }
 
-func (c *mcpClient) callTool(ctx context.Context, attachments *AttachmentManager, serverName, toolName string, args map[string]any) (string, []ToolAttachment, bool, error) {
+func (c *mcpClient) callTool(ctx context.Context, attachments *AttachmentManager, imageStore *mcpImageStore, chatID, serverName, toolName string, args map[string]any) (string, []ToolAttachment, bool, error) {
 	if c.isClosed() {
 		return "", nil, false, errors.New("MCP client closed")
 	}
@@ -1045,10 +1051,16 @@ func (c *mcpClient) callTool(ctx context.Context, attachments *AttachmentManager
 				continue
 			}
 			atts = append(atts, att)
+			previewTag := ""
+			if imageStore != nil && isPreviewableImageMIME(mt) {
+				if rec, serr := imageStore.Save(chatID, serverName, toolName, mt, blk.Data); serr == nil && rec.FileName != "" {
+					previewTag = fmt.Sprintf(" | local_preview=%s", rec.FileName)
+				}
+			}
 			if meta.Resized {
-				parts = append(parts, fmt.Sprintf("[attached image %s: %s (%dx%d -> %dx%d, %d bytes)]", att.Name, att.MimeType, meta.OriginalWidth, meta.OriginalHeight, meta.Width, meta.Height, meta.FinalBytes))
+				parts = append(parts, fmt.Sprintf("[attached image %s: %s (%dx%d -> %dx%d, %d bytes)%s]", att.Name, att.MimeType, meta.OriginalWidth, meta.OriginalHeight, meta.Width, meta.Height, meta.FinalBytes, previewTag))
 			} else {
-				parts = append(parts, fmt.Sprintf("[attached image %s: %s (%d bytes)]", att.Name, att.MimeType, len(blk.Data)))
+				parts = append(parts, fmt.Sprintf("[attached image %s: %s (%d bytes)%s]", att.Name, att.MimeType, len(blk.Data), previewTag))
 			}
 		case *mcp.AudioContent:
 			attIdx++
@@ -1092,7 +1104,13 @@ func (c *mcpClient) callTool(ctx context.Context, attachments *AttachmentManager
 						continue
 					}
 					atts = append(atts, att)
-					parts = append(parts, fmt.Sprintf("[attached resource %s: %s (%d bytes)]", att.Name, att.MimeType, len(blk.Resource.Blob)))
+					previewTag := ""
+					if imageStore != nil && isPreviewableImageMIME(mt) {
+						if rec, serr := imageStore.Save(chatID, serverName, toolName, mt, blk.Resource.Blob); serr == nil && rec.FileName != "" {
+							previewTag = fmt.Sprintf(" | local_preview=%s", rec.FileName)
+						}
+					}
+					parts = append(parts, fmt.Sprintf("[attached resource %s: %s (%d bytes)%s]", att.Name, att.MimeType, len(blk.Resource.Blob), previewTag))
 					continue
 				}
 				parts = append(parts, fmt.Sprintf("[resource: %s (%s, %d bytes)]", blk.Resource.URI, mt, len(blk.Resource.Blob)))

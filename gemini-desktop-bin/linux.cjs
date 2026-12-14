@@ -2839,6 +2839,193 @@ function searchConnectedFiles(opts = {}, senderUrl = '') {
   };
 }
 
+// --- Local MCP Image Preview Bridge (Read-only within <dataDir>/mcp-images) ---
+
+const MCP_IMAGE_NAME_RE = /^[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif)$/i;
+const MCP_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+const MCP_IMAGE_DEFAULT_LIMIT = 40;
+const MCP_IMAGE_MAX_LIMIT = 100;
+
+function mcpImagesDir(customBaseDir) {
+  if (typeof customBaseDir === 'string' && customBaseDir.trim()) {
+    return path.resolve(customBaseDir.trim());
+  }
+  return path.join(dataDir(), 'mcp-images');
+}
+
+function inferImageMimeFromName(fileName) {
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return 'image/png';
+}
+
+function resolveSafeMcpImagePath(fileName, customBaseDir) {
+  if (typeof fileName !== 'string') return {ok: false, error: 'invalid_name'};
+  const clean = fileName.trim();
+  if (!clean || !MCP_IMAGE_NAME_RE.test(clean) || clean.includes('..') || clean.includes('/') || clean.includes('\\')) {
+    return {ok: false, error: 'invalid_name'};
+  }
+  const root = mcpImagesDir(customBaseDir);
+  const resolved = path.resolve(root, clean);
+  if (resolved !== path.join(root, clean) || !resolved.startsWith(root + path.sep)) {
+    return {ok: false, error: 'invalid_path'};
+  }
+  let st;
+  try {
+    st = fs.lstatSync(resolved);
+  } catch {
+    return {ok: false, error: 'not_found'};
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {ok: false, error: 'invalid_file'};
+  }
+  if (st.size <= 0 || st.size > MCP_IMAGE_MAX_BYTES) {
+    return {ok: false, error: 'invalid_size'};
+  }
+  return {
+    ok: true,
+    fileName: clean,
+    filePath: resolved,
+    size: st.size,
+    mimeType: inferImageMimeFromName(clean),
+  };
+}
+
+function normalizeChatIdSet(chatId) {
+  const set = new Set();
+  const raw = typeof chatId === 'string' ? chatId.trim() : '';
+  if (!raw) return set;
+  set.add(raw);
+  if (raw.startsWith('c_')) {
+    set.add(raw.slice(2));
+  } else {
+    set.add(`c_${raw}`);
+  }
+  return set;
+}
+
+function listMcpImages(opts = {}, senderUrl = '', customBaseDir) {
+  const root = mcpImagesDir(customBaseDir);
+  const indexPath = path.join(root, 'index.json');
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+  } catch {
+    return {ok: true, chatId: '', images: []};
+  }
+  const rawList = Array.isArray(parsed?.images) ? parsed.images : [];
+  const requestedChat = (typeof opts?.chatId === 'string' && opts.chatId.trim())
+    || extractChatIdFromUrl(senderUrl);
+  const chatSet = normalizeChatIdSet(requestedChat);
+  const nameFilter = Array.isArray(opts?.names)
+    ? new Set(opts.names.filter(n => typeof n === 'string' && MCP_IMAGE_NAME_RE.test(n.trim())).map(n => n.trim()))
+    : null;
+  const since = typeof opts?.since === 'number' && Number.isFinite(opts.since) ? opts.since : 0;
+  const rawLimit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
+    ? Math.floor(opts.limit)
+    : MCP_IMAGE_DEFAULT_LIMIT;
+  const limit = Math.max(1, Math.min(MCP_IMAGE_MAX_LIMIT, rawLimit));
+
+  const matched = [];
+  for (const rec of rawList) {
+    if (!rec || typeof rec !== 'object') continue;
+    const fn = typeof rec.fileName === 'string' ? rec.fileName.trim() : '';
+    if (!fn || !MCP_IMAGE_NAME_RE.test(fn)) continue;
+    const createdAt = typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
+    if (since > 0 && createdAt < since) continue;
+
+    if (nameFilter && nameFilter.size > 0) {
+      if (!nameFilter.has(fn)) continue;
+    } else if (chatSet.size > 0) {
+      const recChat = typeof rec.chatId === 'string' ? rec.chatId.trim() : '';
+      const recMatchesChat = chatSet.has(recChat) ||
+        (recChat.startsWith('c_') && chatSet.has(recChat.slice(2))) ||
+        (recChat && chatSet.has(`c_${recChat}`));
+      const recentDefaultFallback = (!recChat || recChat === 'default') && (Date.now() - createdAt <= 10 * 60 * 1000);
+      if (!recMatchesChat && !recentDefaultFallback) continue;
+    }
+
+    const check = resolveSafeMcpImagePath(fn, customBaseDir);
+    if (!check.ok) continue;
+
+    matched.push({
+      id: typeof rec.id === 'string' && rec.id ? rec.id : fn,
+      fileName: fn,
+      chatId: typeof rec.chatId === 'string' ? rec.chatId : '',
+      server: typeof rec.server === 'string' ? rec.server : '',
+      tool: typeof rec.tool === 'string' ? rec.tool : '',
+      mimeType: typeof rec.mimeType === 'string' && rec.mimeType ? rec.mimeType : check.mimeType,
+      size: check.size,
+      createdAt,
+    });
+  }
+
+  matched.sort((a, b) => a.createdAt - b.createdAt);
+  const sliced = matched.length > limit ? matched.slice(matched.length - limit) : matched;
+  return {
+    ok: true,
+    chatId: requestedChat,
+    images: sliced,
+  };
+}
+
+function readMcpImage(fileName, customBaseDir) {
+  const resolved = resolveSafeMcpImagePath(fileName, customBaseDir);
+  if (!resolved.ok) {
+    return {ok: false, error: resolved.error};
+  }
+  try {
+    const buf = fs.readFileSync(resolved.filePath);
+    if (buf.length === 0 || buf.length > MCP_IMAGE_MAX_BYTES) {
+      return {ok: false, error: 'invalid_size'};
+    }
+    return {
+      ok: true,
+      fileName: resolved.fileName,
+      mimeType: resolved.mimeType,
+      size: buf.length,
+      bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+    };
+  } catch {
+    return {ok: false, error: 'read_failed'};
+  }
+}
+
+async function saveMcpImage(fileName, customBaseDir) {
+  const resolved = resolveSafeMcpImagePath(fileName, customBaseDir);
+  if (!resolved.ok) {
+    return {ok: false, error: resolved.error};
+  }
+  let electron;
+  try {
+    electron = require('electron');
+  } catch {
+    return {ok: false, error: 'electron_unavailable'};
+  }
+  const dialog = electron?.dialog;
+  if (!dialog || typeof dialog.showSaveDialog !== 'function') {
+    return {ok: false, error: 'dialog_unavailable'};
+  }
+  const ext = path.extname(resolved.fileName).replace(/^\./, '') || 'png';
+  const defaultDir = electron?.app?.getPath?.('pictures') || electron?.app?.getPath?.('downloads') || os.homedir();
+  const parentWin = electron?.BrowserWindow?.getFocusedWindow?.() || null;
+  const result = await dialog.showSaveDialog(parentWin, {
+    defaultPath: path.join(defaultDir, resolved.fileName),
+    filters: [{name: 'Images', extensions: [ext, 'png', 'jpg', 'jpeg', 'webp', 'gif']}],
+  });
+  if (!result || result.canceled || !result.filePath) {
+    return {ok: false, canceled: true};
+  }
+  try {
+    fs.copyFileSync(resolved.filePath, result.filePath);
+    return {ok: true, savedPath: result.filePath};
+  } catch (err) {
+    return {ok: false, error: err?.message || 'save_failed'};
+  }
+}
+
 module.exports = {
   start,
   send,
@@ -2897,6 +3084,10 @@ module.exports = {
   setUiZoomFactor,
   normalizeUiZoomFactor,
   searchConnectedFiles,
+  listMcpImages,
+  readMcpImage,
+  saveMcpImage,
+  _resolveSafeMcpImagePath: resolveSafeMcpImagePath,
   _extractChatIdFromUrl: extractChatIdFromUrl,
   _matchFileQuery: matchFileQuery,
   _parseUsageCardText: parseUsageCardText,
