@@ -116,13 +116,16 @@ const CSS = `
   box-sizing: border-box;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  justify-content: center;
   gap: 12px;
-  margin: 14px 0 8px;
-  max-width: 100%;
+  width: 100%;
+  max-width: min(100%, 760px);
+  margin: 14px auto 10px;
   font-family: "Google Sans Flex", "Google Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
 }
 .gdu-mcp-img-gallery.single {
   grid-template-columns: minmax(0, 680px);
+  justify-content: center;
 }
 .gdu-mcp-img-gallery * {
   box-sizing: border-box;
@@ -233,14 +236,22 @@ const CSS = `
 .gdu-mcp-img-pill {
   display: inline-flex;
   align-items: center;
-  padding: 1px 7px;
+  padding: 2px 8px;
   border-radius: 9999px;
   font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.02em;
-  background: color-mix(in srgb, var(--gem-sys-color--primary, #8ab4f8) 16%, transparent);
-  color: var(--lumi-sys-color-acc-color--accent, var(--gem-sys-color--primary, #a8c7fa));
+  letter-spacing: 0.03em;
+  background: rgba(138, 180, 248, 0.16);
+  color: #a8c7fa;
+  border: 1px solid rgba(168, 199, 250, 0.28);
   flex-shrink: 0;
+}
+@media (prefers-color-scheme: light) {
+  .gdu-mcp-img-pill {
+    background: rgba(11, 87, 208, 0.1);
+    color: #0b57d0;
+    border-color: rgba(11, 87, 208, 0.24);
+  }
 }
 .gdu-mcp-img-meta {
   font-variant-numeric: tabular-nums;

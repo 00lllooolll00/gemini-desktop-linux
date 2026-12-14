@@ -147,51 +147,51 @@ function isOnUsagePage() {
 const CSS = `
 #${BAR_ID} {
   box-sizing: border-box;
-  container-type: inline-size;
-  width: 100%;
-  max-width: var(--gdu-usage-max-width, 830px);
-  min-height: 32px;
-  margin: 8px auto 2px;
-  padding: 4px 6px 4px 10px;
-  display: flex;
+  position: fixed;
+  right: 16px;
+  bottom: var(--gdu-usage-bottom, 8px);
+  z-index: 900;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  height: 26px;
+  margin: 0;
+  padding: 2px 4px 2px 8px;
+  display: inline-flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: nowrap;
-  border-radius: 16px;
+  border-radius: 9999px;
   font-family: "Google Sans Flex", "Google Sans", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Helvetica Neue", system-ui, -apple-system, sans-serif;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 400;
-  line-height: 1.25;
+  line-height: 1.2;
   letter-spacing: 0.01em;
   -webkit-font-smoothing: antialiased;
   color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.72)));
-  background: var(--lumi-sys-color--surface-container-low, color-mix(in srgb, var(--gem-sys-color--surface-container, #1e1f20) 58%, transparent));
-  border: 1px solid var(--lumi-sys-color--on-surface-low, color-mix(in srgb, currentColor 11%, transparent));
-  transition: background-color 160ms ease, border-color 160ms ease;
+  background: var(--lumi-sys-color--surface-container-low, color-mix(in srgb, var(--gem-sys-color--surface-container, #1e1f20) 76%, transparent));
+  border: 1px solid var(--lumi-sys-color--on-surface-low, color-mix(in srgb, currentColor 12%, transparent));
+  backdrop-filter: blur(8px);
+  transition: background-color 160ms ease, border-color 160ms ease, bottom 140ms ease;
   user-select: none;
   pointer-events: auto;
 }
 #${BAR_ID}:hover {
-  background: var(--lumi-sys-color--surface-container, color-mix(in srgb, var(--gem-sys-color--surface-container, #1e1f20) 78%, transparent));
-  border-color: color-mix(in srgb, currentColor 18%, transparent);
-}
-#${BAR_ID}.gdu-usage-full {
-  max-width: none;
+  background: var(--lumi-sys-color--surface-container, color-mix(in srgb, var(--gem-sys-color--surface-container, #1e1f20) 92%, transparent));
+  border-color: color-mix(in srgb, currentColor 20%, transparent);
 }
 #${BAR_ID} * {
   box-sizing: border-box;
 }
 #${BAR_ID} .gdu-usage-main {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 10px;
-  flex: 1 1 auto;
+  gap: 8px;
   min-width: 0;
   overflow: hidden;
   cursor: pointer;
-  padding: 2px 4px 2px 0;
-  border-radius: 10px;
+  padding: 1px 2px 1px 0;
+  border-radius: 9999px;
 }
 #${BAR_ID} .gdu-usage-badge {
   display: inline-flex;
@@ -205,9 +205,16 @@ const CSS = `
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  background: color-mix(in srgb, var(--gem-sys-color--primary, #8ab4f8) 16%, transparent);
-  color: var(--lumi-sys-color-acc-color--accent, var(--gem-sys-color--primary, #a8c7fa));
-  border: 1px solid color-mix(in srgb, var(--gem-sys-color--primary, #8ab4f8) 28%, transparent);
+  background: rgba(138, 180, 248, 0.16);
+  color: #a8c7fa;
+  border: 1px solid rgba(168, 199, 250, 0.3);
+}
+@media (prefers-color-scheme: light) {
+  #${BAR_ID} .gdu-usage-badge {
+    background: rgba(11, 87, 208, 0.1);
+    color: #0b57d0;
+    border-color: rgba(11, 87, 208, 0.24);
+  }
 }
 #${BAR_ID} .gdu-usage-badge.plan-ultra {
   background: color-mix(in srgb, #c58af9 16%, transparent);
@@ -233,13 +240,13 @@ const CSS = `
   white-space: nowrap;
 }
 #${BAR_ID} .gdu-usage-label {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 400;
   color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.72)));
 }
 #${BAR_ID} .gdu-usage-track {
   position: relative;
-  width: 52px;
+  width: 34px;
   height: 4px;
   flex-shrink: 0;
   border-radius: 9999px;
@@ -272,11 +279,16 @@ const CSS = `
   color: #f28b82;
 }
 #${BAR_ID} .gdu-usage-reset {
-  font-size: 11px;
-  color: var(--lumi-sys-color--on-surface-variant, var(--gem-sys-color--on-surface-variant, rgba(227, 227, 227, 0.56)));
-  opacity: 0.78;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  display: none;
+}
+#${BAR_ID}.gdu-usage-compact .gdu-usage-track,
+#${BAR_ID}.gdu-usage-compact .gdu-usage-time {
+  display: none;
+}
+#${BAR_ID}.gdu-usage-mini .gdu-usage-label,
+#${BAR_ID}.gdu-usage-mini .gdu-usage-track,
+#${BAR_ID}.gdu-usage-mini .gdu-usage-time {
+  display: none;
 }
 #${BAR_ID} .gdu-usage-status-dot {
   width: 6px;
@@ -312,8 +324,8 @@ const CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: none;
   border-radius: 9999px;
@@ -336,19 +348,6 @@ const CSS = `
 }
 #${BAR_ID} .gdu-usage-refresh.spinning svg {
   animation: gdu-usage-spin 0.85s linear infinite;
-}
-@container (max-width: 660px) {
-  #${BAR_ID} .gdu-usage-reset {
-    display: none;
-  }
-}
-@container (max-width: 460px) {
-  #${BAR_ID} .gdu-usage-track {
-    width: 36px;
-  }
-  #${BAR_ID} .gdu-usage-time {
-    display: none;
-  }
 }
 @keyframes gdu-usage-spin {
   from { transform: rotate(0deg); }
@@ -612,18 +611,46 @@ function renderBar() {
   barEl.appendChild(right);
 }
 
-function syncBarWidth(area) {
-  if (!barEl || !area) return;
-  const zeroState = area.classList.contains('is-zero-state');
-  const computedMax = window.getComputedStyle(area).maxWidth;
-  if (!zeroState && computedMax === 'none') {
-    barEl.classList.add('gdu-usage-full');
-    barEl.style.removeProperty('--gdu-usage-max-width');
-  } else {
-    barEl.classList.remove('gdu-usage-full');
-    const maxW = computedMax && computedMax !== 'none' && computedMax !== '0px' ? computedMax : '830px';
-    barEl.style.setProperty('--gdu-usage-max-width', maxW);
+function findDisclaimerElement() {
+  const selectors = [
+    'input-container hallucination-disclaimer',
+    'hallucination-disclaimer',
+    'input-container condensed-tos-disclaimer',
+    'condensed-tos-disclaimer',
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && rect.bottom <= window.innerHeight + 8) {
+      return el;
+    }
   }
+  return null;
+}
+
+function syncBarPosition() {
+  if (!barEl || !barEl.isConnected) return;
+  const barHeight = barEl.offsetHeight || 26;
+  const disclaimer = findDisclaimerElement();
+  let bottomPx = 8;
+  let rightSpace = Math.floor(window.innerWidth * 0.34);
+
+  if (disclaimer) {
+    const rect = disclaimer.getBoundingClientRect();
+    const centerY = rect.top + rect.height / 2;
+    bottomPx = Math.max(4, Math.min(48, Math.round(window.innerHeight - centerY - barHeight / 2)));
+
+    // Measure actual text span inside disclaimer when available so we avoid overlap accurately.
+    const textEl = disclaimer.querySelector('span, p, a') || disclaimer;
+    const textRect = textEl.getBoundingClientRect();
+    const textRight = textRect.width > 0 ? textRect.right : rect.right;
+    rightSpace = Math.max(0, window.innerWidth - textRight - 28);
+  }
+
+  barEl.style.setProperty('--gdu-usage-bottom', `${bottomPx}px`);
+  barEl.classList.toggle('gdu-usage-mini', rightSpace < 230);
+  barEl.classList.toggle('gdu-usage-compact', rightSpace >= 230 && rightSpace < 340);
 }
 
 function ensureMounted() {
@@ -634,8 +661,11 @@ function ensureMounted() {
     return;
   }
   const inputContainer = document.querySelector('input-container');
-  const area = inputContainer?.querySelector('.input-area-container');
-  if (!inputContainer || !area) return;
+  const root = document.body || document.documentElement;
+  if (!inputContainer || !root) {
+    if (barEl && barEl.isConnected) barEl.remove();
+    return;
+  }
 
   ensureStyle();
   if (!barEl) {
@@ -643,11 +673,11 @@ function ensureMounted() {
     barEl.id = BAR_ID;
     barEl.setAttribute('data-gemini-userscript', typeof geminiUserscript !== 'undefined' ? geminiUserscript.filename : 'usage-bar.js');
   }
-  if (barEl.previousElementSibling !== area) {
-    area.insertAdjacentElement('afterend', barEl);
+  if (barEl.parentElement !== root) {
+    root.appendChild(barEl);
   }
-  syncBarWidth(area);
   renderBar();
+  syncBarPosition();
 }
 
 function scheduleMount() {
@@ -767,6 +797,8 @@ const observer = new MutationObserver(() => {
   if (disposed) return;
   if (!barEl || !barEl.isConnected) {
     scheduleMount();
+  } else {
+    syncBarPosition();
   }
   checkTurnCompletion();
 });
@@ -776,7 +808,10 @@ if (document.body) {
 }
 
 const onPopState = () => scheduleMount();
+const onResize = () => syncBarPosition();
 window.addEventListener('popstate', onPopState);
+window.addEventListener('resize', onResize, {passive: true});
+window.navigation?.addEventListener?.('currententrychange', onPopState);
 
 // Initial load: hydrate instantly from local/main cache, then trigger low-frequency sync
 currentSnapshot = readLocalCache();
@@ -790,6 +825,7 @@ requestUsageSync({cacheOnly: true}).then(() => {
 relTimeTimer = setInterval(() => {
   if (!disposed && barEl && barEl.isConnected && !document.hidden) {
     renderBar();
+    syncBarPosition();
   }
 }, 60 * 1000);
 
@@ -797,6 +833,8 @@ return () => {
   disposed = true;
   observer.disconnect();
   window.removeEventListener('popstate', onPopState);
+  window.removeEventListener('resize', onResize);
+  window.navigation?.removeEventListener?.('currententrychange', onPopState);
   if (mountTimer) clearTimeout(mountTimer);
   if (turnTimer) clearTimeout(turnTimer);
   if (noticeTimer) clearTimeout(noticeTimer);
