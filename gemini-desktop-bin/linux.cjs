@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 
-const {app, BaseWindow, Menu, Tray, desktopCapturer, globalShortcut, nativeImage, screen, shell, dialog, webContents} = require('electron');
+const {app, BaseWindow, BrowserWindow, Menu, Tray, desktopCapturer, globalShortcut, nativeImage, screen, shell, dialog, webContents} = require('electron');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -11,6 +11,8 @@ const {spawn} = require('node:child_process');
 
 const desktopId = 'com.google.Gemini.desktop';
 const stateDir = () => path.join((process.env.XDG_STATE_HOME || '').trim() || path.join(os.homedir(), '.local', 'state'), 'gemini-desktop');
+const cacheDir = () => path.join((process.env.XDG_CACHE_HOME || '').trim() || path.join(os.homedir(), '.cache'), 'gemini-desktop');
+const usageCacheFile = () => path.join(cacheDir(), 'usage-cache.json');
 const dataDir = () => path.join((process.env.XDG_DATA_HOME || '').trim() || path.join(os.homedir(), '.local', 'share'), 'gemini-desktop');
 const tasksDir = () => path.join(dataDir(), 'tasks');
 const configDir = () => path.join((process.env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config'), 'gemini-desktop');
@@ -77,7 +79,10 @@ let minichatShortcut;
 let shortcutState = {main: null, stc: null, minichat: null};
 let quitting = false;
 
-app.on('before-quit', () => {quitting = true;});
+app.on('before-quit', () => {
+  quitting = true;
+  destroyActiveUsageWindows();
+});
 
 function addon() {
   if (!native) native = require('./gemini_native.node');
@@ -101,7 +106,7 @@ function setAutostart(enabled) {
       const temporary = `${filename}.${process.pid}.tmp`;
       fs.writeFileSync(temporary, '[Desktop Entry]\nType=Application\nName=Gemini\n' +
         'Exec=/usr/bin/gemini-desktop --hide\nTryExec=/usr/bin/gemini-desktop\n' +
-        'Icon=gemini-desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\n', {mode: 0o600});
+        'Icon=com.google.Gemini\nTerminal=false\nX-GNOME-Autostart-enabled=true\n', {mode: 0o600});
       fs.renameSync(temporary, filename);
     } else {
       fs.rmSync(filename, {force: true});
@@ -1974,6 +1979,465 @@ async function captureWindowSource(exposedId) {
   }
 }
 
+// --- Low-frequency Gemini Account Usage Reader (official /usage page) ---
+
+const USAGE_AUTO_COOLDOWN_MS = 5 * 60 * 1000;
+const USAGE_MANUAL_COOLDOWN_MS = 30 * 1000;
+const USAGE_ERROR_BACKOFF_MS = 60 * 1000;
+const USAGE_FETCH_TIMEOUT_MS = 18 * 1000;
+const USAGE_POLL_INTERVAL_MS = 700;
+const USAGE_POLL_MAX_ATTEMPTS = 14;
+
+const usageMemoryCache = new Map();
+const usageLastFetchAt = new Map();
+const usageLastErrorAt = new Map();
+const usageInFlight = new Map();
+const activeUsageWindows = new Set();
+
+function destroyActiveUsageWindows() {
+  for (const win of Array.from(activeUsageWindows)) {
+    activeUsageWindows.delete(win);
+    try {
+      if (win && !win.isDestroyed()) win.destroy();
+    } catch {}
+  }
+}
+
+function resolveUsageAccountPrefix(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'gemini.google.com') {
+      return '';
+    }
+    const match = /^((?:\/(?:u\/\d+|corp\d+))+)(?:\/|$)/i.exec(parsed.pathname);
+    return match ? match[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeShortText(value, maxLen = 120) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function parseUsageCardText(rawText, fallbackLabel = '') {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map(line => line.replace(/\s+/g, ' ').trim())
+    .filter(line => line && !/^(info|help|help_outline|info_outline)$/i.test(line));
+  if (lines.length === 0) return null;
+
+  let percent = null;
+  let usedText = '';
+  let resetText = '';
+  let label = '';
+
+  for (const line of lines) {
+    if (!usedText) {
+      const pctMatch = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(line);
+      if (pctMatch) {
+        const val = Number(pctMatch[1]);
+        if (Number.isFinite(val)) {
+          percent = Math.min(100, Math.max(0, Math.round(val * 10) / 10));
+          usedText = sanitizeShortText(line, 64);
+          continue;
+        }
+      }
+    }
+    if (!resetText && /(?:重置|重設|reset|リセット|재설정|\d{1,2}:\d{2})/i.test(line)) {
+      resetText = sanitizeShortText(line, 80);
+      continue;
+    }
+    if (!label) {
+      label = sanitizeShortText(line, 64);
+    }
+  }
+
+  if (percent === null && !usedText && !resetText && lines.length <= 1) {
+    return null;
+  }
+
+  return {
+    label: label || fallbackLabel,
+    percent,
+    remainingPercent: percent === null ? null : Math.max(0, Math.round((100 - percent) * 10) / 10),
+    usedText: usedText || (percent !== null ? `${percent}%` : sanitizeShortText(lines.slice(1).join(' · '), 80)),
+    resetText,
+  };
+}
+
+function normalizeUsageSnapshot(raw, accountPrefix = '') {
+  if (!raw || typeof raw !== 'object') return null;
+  const plan = sanitizeShortText(raw.plan, 24).toUpperCase();
+  const updatedText = sanitizeShortText(raw.updatedText, 48);
+  const current = raw.current && typeof raw.current === 'object'
+    ? {
+        label: sanitizeShortText(raw.current.label, 64),
+        percent: Number.isFinite(Number(raw.current.percent))
+          ? Math.min(100, Math.max(0, Number(raw.current.percent)))
+          : null,
+        remainingPercent: Number.isFinite(Number(raw.current.remainingPercent))
+          ? Math.min(100, Math.max(0, Number(raw.current.remainingPercent)))
+          : null,
+        usedText: sanitizeShortText(raw.current.usedText, 64),
+        resetText: sanitizeShortText(raw.current.resetText, 80),
+      }
+    : parseUsageCardText(raw.currentRaw, 'Current');
+  const weekly = raw.weekly && typeof raw.weekly === 'object'
+    ? {
+        label: sanitizeShortText(raw.weekly.label, 64),
+        percent: Number.isFinite(Number(raw.weekly.percent))
+          ? Math.min(100, Math.max(0, Number(raw.weekly.percent)))
+          : null,
+        remainingPercent: Number.isFinite(Number(raw.weekly.remainingPercent))
+          ? Math.min(100, Math.max(0, Number(raw.weekly.remainingPercent)))
+          : null,
+        usedText: sanitizeShortText(raw.weekly.usedText, 64),
+        resetText: sanitizeShortText(raw.weekly.resetText, 80),
+      }
+    : parseUsageCardText(raw.weeklyRaw, 'Weekly');
+
+  const extras = [];
+  if (Array.isArray(raw.extras)) {
+    for (const item of raw.extras.slice(0, 4)) {
+      if (item && typeof item === 'object') {
+        const text = sanitizeShortText(item.text || item.usedText, 80);
+        const label = sanitizeShortText(item.label, 48);
+        if (label || text) extras.push({label, text});
+      }
+    }
+  } else if (Array.isArray(raw.extraRaws)) {
+    for (const text of raw.extraRaws.slice(0, 4)) {
+      const parsed = parseUsageCardText(text, '');
+      if (parsed && (parsed.label || parsed.usedText)) {
+        extras.push({label: parsed.label, text: parsed.usedText || parsed.resetText});
+      }
+    }
+  }
+
+  if (!current && !weekly && extras.length === 0) return null;
+  const updatedAt = Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0
+    ? Math.round(Number(raw.updatedAt))
+    : Date.now();
+  return {
+    accountPrefix: String(accountPrefix || ''),
+    usageUrl: `https://gemini.google.com${accountPrefix || ''}/usage`,
+    plan,
+    updatedText,
+    current,
+    weekly,
+    extras,
+    updatedAt,
+  };
+}
+
+function readUsageDiskCache() {
+  try {
+    const raw = fs.readFileSync(usageCacheFile(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+function writeUsageDiskCache(accountPrefix, snapshot) {
+  const key = accountPrefix || 'default';
+  try {
+    const store = readUsageDiskCache();
+    store[key] = snapshot;
+    const filename = usageCacheFile();
+    fs.mkdirSync(path.dirname(filename), {recursive: true, mode: 0o700});
+    const tmp = `${filename}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, {mode: 0o600});
+    fs.renameSync(tmp, filename);
+  } catch {}
+}
+
+function getCachedUsageSnapshot(accountPrefix) {
+  const key = accountPrefix || 'default';
+  if (usageMemoryCache.has(key)) return usageMemoryCache.get(key);
+  const disk = readUsageDiskCache();
+  const normalized = normalizeUsageSnapshot(disk[key], accountPrefix);
+  if (normalized) {
+    usageMemoryCache.set(key, normalized);
+    return normalized;
+  }
+  return null;
+}
+
+function reportUsageSnapshot(rawSnapshot, senderUrl = '') {
+  const prefix = resolveUsageAccountPrefix(senderUrl || findMainWebContents()?.getURL?.() || '');
+  const normalized = normalizeUsageSnapshot(rawSnapshot, prefix);
+  if (!normalized) return null;
+  const key = prefix || 'default';
+  usageMemoryCache.set(key, normalized);
+  usageLastFetchAt.set(key, normalized.updatedAt);
+  usageLastErrorAt.delete(key);
+  writeUsageDiskCache(prefix, normalized);
+  return normalized;
+}
+
+const USAGE_PAGE_EXTRACT_SCRIPT = `(() => {
+  const curEl = document.querySelector('[data-testid="current-usage"]');
+  const weekEl = document.querySelector('[data-testid="weekly-usage"]');
+  const updatedEl = document.querySelector('[data-testid="usage-updated"]');
+  const sec = (curEl || weekEl || updatedEl)?.closest('section') || null;
+  if (!curEl && !weekEl) return null;
+
+  let plan = '';
+  const header = sec?.querySelector('header');
+  if (header) {
+    const h1 = header.querySelector('h1');
+    const spans = Array.from(header.querySelectorAll('span'))
+      .map(el => (el.innerText || '').trim())
+      .filter(t => t && t.length <= 24 && t !== (h1?.innerText || '').trim());
+    const badge = spans.find(t => /^(?:FREE|PLUS|PRO|ULTRA|AI\\s+(?:PLUS|PRO|ULTRA)|WORKSPACE|ENTERPRISE)$/i.test(t));
+    if (badge) plan = badge;
+  }
+
+  const extraRaws = [];
+  if (sec) {
+    for (const li of sec.querySelectorAll('ul > li')) {
+      const tid = li.getAttribute('data-testid') || '';
+      if (tid === 'current-usage' || tid === 'weekly-usage') continue;
+      const txt = (li.innerText || '').trim();
+      if (txt) extraRaws.push(txt);
+    }
+  }
+
+  return {
+    plan,
+    updatedText: (updatedEl?.innerText || '').trim(),
+    currentRaw: (curEl?.innerText || '').trim(),
+    weeklyRaw: (weekEl?.innerText || '').trim(),
+    extraRaws,
+    updatedAt: Date.now(),
+  };
+})()`;
+
+async function fetchUsageFromHiddenWindow(accountPrefix) {
+  if (quitting || typeof BrowserWindow !== 'function') {
+    throw new Error('BrowserWindow unavailable');
+  }
+  const usageUrl = `https://gemini.google.com${accountPrefix || ''}/usage`;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let pollTimer = null;
+    let timeoutTimer = null;
+    let win = null;
+
+    const cleanup = () => {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (win) {
+        activeUsageWindows.delete(win);
+        try {
+          if (!win.isDestroyed()) win.destroy();
+        } catch {}
+        win = null;
+      }
+    };
+
+    const finishOk = snap => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(snap);
+    };
+
+    const finishErr = err => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err || 'usage_fetch_failed')));
+    };
+
+    try {
+      win = new BrowserWindow({
+        show: false,
+        width: 1100,
+        height: 820,
+        skipTaskbar: true,
+        focusable: false,
+        webPreferences: {
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+      activeUsageWindows.add(win);
+    } catch (err) {
+      finishErr(err);
+      return;
+    }
+
+    const wc = win.webContents;
+    try { wc.setAudioMuted(true); } catch {}
+    try { wc.setWindowOpenHandler(() => ({action: 'deny'})); } catch {}
+    wc.on('will-navigate', (ev, targetUrl) => {
+      try {
+        const parsed = new URL(targetUrl);
+        if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'gemini.google.com') {
+          ev.preventDefault();
+          finishErr(new Error('not_signed_in'));
+        }
+      } catch {
+        ev.preventDefault();
+      }
+    });
+    wc.on('did-fail-load', (_ev, code, desc, _url, isMainFrame) => {
+      if (isMainFrame && code !== -3) {
+        finishErr(new Error(`load_failed:${code}:${desc || ''}`));
+      }
+    });
+    wc.on('render-process-gone', () => finishErr(new Error('renderer_gone')));
+    win.on('closed', () => {
+      if (!settled) finishErr(new Error('window_closed'));
+    });
+
+    let attempts = 0;
+    const pollDom = async () => {
+      if (settled || !win || win.isDestroyed() || wc.isDestroyed()) return;
+      attempts += 1;
+      try {
+        const currentUrl = wc.getURL();
+        if (!currentUrl.startsWith('https://gemini.google.com/')) {
+          finishErr(new Error('not_signed_in'));
+          return;
+        }
+        const raw = await wc.executeJavaScript(USAGE_PAGE_EXTRACT_SCRIPT, true);
+        const snap = normalizeUsageSnapshot(raw, accountPrefix);
+        if (snap) {
+          finishOk(snap);
+          return;
+        }
+      } catch {}
+      if (attempts >= USAGE_POLL_MAX_ATTEMPTS) {
+        finishErr(new Error('usage_unavailable'));
+        return;
+      }
+      pollTimer = setTimeout(pollDom, USAGE_POLL_INTERVAL_MS);
+      pollTimer.unref?.();
+    };
+
+    wc.on('did-finish-load', () => {
+      if (settled) return;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      attempts = 0;
+      pollTimer = setTimeout(pollDom, USAGE_POLL_INTERVAL_MS);
+      pollTimer.unref?.();
+    });
+
+    timeoutTimer = setTimeout(() => finishErr(new Error('timeout')), USAGE_FETCH_TIMEOUT_MS);
+    timeoutTimer.unref?.();
+
+    Promise.resolve(wc.loadURL(usageUrl)).catch(err => {
+      if (!settled) finishErr(err);
+    });
+  });
+}
+
+async function getUsageSnapshot(opts = {}, senderUrl = '') {
+  const force = Boolean(opts && opts.force);
+  const cacheOnly = Boolean(opts && opts.cacheOnly);
+  const prefix = resolveUsageAccountPrefix(senderUrl || findMainWebContents()?.getURL?.() || '');
+  const key = prefix || 'default';
+  const cached = getCachedUsageSnapshot(prefix);
+  const now = Date.now();
+  const lastFetch = usageLastFetchAt.get(key) || (cached ? cached.updatedAt : 0);
+  const ageMs = lastFetch > 0 ? Math.max(0, now - lastFetch) : Infinity;
+
+  if (cacheOnly) {
+    return {
+      ok: Boolean(cached),
+      cached: true,
+      snapshot: cached,
+      usageUrl: `https://gemini.google.com${prefix}/usage`,
+    };
+  }
+
+  if (usageInFlight.has(key)) {
+    return usageInFlight.get(key);
+  }
+
+  if (force && ageMs < USAGE_MANUAL_COOLDOWN_MS) {
+    return {
+      ok: Boolean(cached),
+      cached: true,
+      throttled: true,
+      retryAfterMs: USAGE_MANUAL_COOLDOWN_MS - ageMs,
+      snapshot: cached,
+      usageUrl: `https://gemini.google.com${prefix}/usage`,
+    };
+  }
+
+  if (!force && cached && ageMs < USAGE_AUTO_COOLDOWN_MS) {
+    return {
+      ok: true,
+      cached: true,
+      snapshot: cached,
+      usageUrl: `https://gemini.google.com${prefix}/usage`,
+    };
+  }
+
+  const lastErr = usageLastErrorAt.get(key) || 0;
+  if (!force && lastErr > 0 && now - lastErr < USAGE_ERROR_BACKOFF_MS) {
+    return {
+      ok: Boolean(cached),
+      cached: true,
+      backoff: true,
+      snapshot: cached,
+      usageUrl: `https://gemini.google.com${prefix}/usage`,
+    };
+  }
+
+  const task = (async () => {
+    try {
+      const snap = await fetchUsageFromHiddenWindow(prefix);
+      usageMemoryCache.set(key, snap);
+      usageLastFetchAt.set(key, snap.updatedAt);
+      usageLastErrorAt.delete(key);
+      writeUsageDiskCache(prefix, snap);
+      return {
+        ok: true,
+        cached: false,
+        snapshot: snap,
+        usageUrl: snap.usageUrl,
+      };
+    } catch (err) {
+      usageLastErrorAt.set(key, Date.now());
+      return {
+        ok: false,
+        cached: Boolean(cached),
+        error: err?.message || 'usage_fetch_failed',
+        snapshot: cached,
+        usageUrl: `https://gemini.google.com${prefix}/usage`,
+      };
+    } finally {
+      usageInFlight.delete(key);
+    }
+  })();
+
+  usageInFlight.set(key, task);
+  return task;
+}
+
 module.exports = {
   start,
   send,
@@ -2025,4 +2489,9 @@ module.exports = {
   syncMinichatMouseEvents,
   listWindowSources,
   captureWindowSource,
+  getUsageSnapshot,
+  reportUsageSnapshot,
+  _parseUsageCardText: parseUsageCardText,
+  _normalizeUsageSnapshot: normalizeUsageSnapshot,
+  _resolveUsageAccountPrefix: resolveUsageAccountPrefix,
 };

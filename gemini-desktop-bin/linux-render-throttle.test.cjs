@@ -317,3 +317,44 @@ test('applyWaylandMainBounds only resizes when dimensions change and never loops
   assert.equal(res.height, 1040);
   assert.equal(layoutCalls, 2);
 });
+
+test('usage parsing normalizes zh_CN/en cards and account prefix cleanly', t => {
+  const linux = loadLinuxWithMockElectron(t);
+
+  assert.equal(linux._resolveUsageAccountPrefix('https://gemini.google.com/app'), '');
+  assert.equal(linux._resolveUsageAccountPrefix('https://gemini.google.com/u/2/app/abc'), '/u/2');
+  assert.equal(linux._resolveUsageAccountPrefix('https://example.com/u/1/app'), '');
+
+  const cur = linux._parseUsageCardText('当前用量\ninfo\n已使用 5%\n重置时间：15:58', 'Current');
+  assert.deepEqual(cur, {
+    label: '当前用量',
+    percent: 5,
+    remainingPercent: 95,
+    usedText: '已使用 5%',
+    resetText: '重置时间：15:58',
+  });
+
+  const weekly = linux._parseUsageCardText('Weekly limit\nResets Dec 15, 3:58 PM\n12.5% used', 'Weekly');
+  assert.deepEqual(weekly, {
+    label: 'Weekly limit',
+    percent: 12.5,
+    remainingPercent: 87.5,
+    usedText: '12.5% used',
+    resetText: 'Resets Dec 15, 3:58 PM',
+  });
+
+  const snap = linux._normalizeUsageSnapshot({
+    plan: 'pro',
+    updatedText: '刚刚更新',
+    currentRaw: '当前用量\ninfo\n已使用 5%\n重置时间：15:58',
+    weeklyRaw: '每周限额\n重置时间：12月15日15:58\n已使用 0%',
+    extraRaws: ['AI Credits\n1,200 remaining'],
+    updatedAt: 1700000000000,
+  }, '/u/1');
+  assert.equal(snap.plan, 'PRO');
+  assert.equal(snap.usageUrl, 'https://gemini.google.com/u/1/usage');
+  assert.equal(snap.current.percent, 5);
+  assert.equal(snap.weekly.percent, 0);
+  assert.equal(snap.extras.length, 1);
+  assert.equal(snap.extras[0].label, 'AI Credits');
+});

@@ -59,8 +59,8 @@ generated-image.luminous-layout {
   max-width: none !important;
 }
 
-input-container .input-area-container,
-.lm-input-redesign .input-area-container,
+input-container .input-area-container:not(.is-zero-state),
+.lm-input-redesign .input-area-container:not(.is-zero-state),
 input-container resque-banner,
 input-container prompt-flow-bar,
 input-container .in-conv-flow-bar,
@@ -71,6 +71,8 @@ input-container condensed-tos-disclaimer,
   max-width: none !important;
 }
 
+input-container .input-area-container.is-zero-state,
+.lm-input-redesign .input-area-container.is-zero-state,
 :is(.zero-state-container, .zero-state-block-container, .initial-input-area-container, .initial-input-area) input-container .input-area-container,
 :is(.zero-state-container, .zero-state-block-container, .initial-input-area-container, .initial-input-area) .lm-input-redesign .input-area-container,
 .initial-input-area-container,

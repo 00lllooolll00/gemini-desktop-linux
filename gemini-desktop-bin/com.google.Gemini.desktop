@@ -4,10 +4,10 @@ Name=Gemini
 Comment=Unofficial Linux port of the official Google Gemini desktop app
 Comment[zh_CN]=Google 官方 Gemini 桌面应用的非官方 Linux 移植版
 Exec=gemini-desktop %U
-Icon=gemini-desktop
+Icon=com.google.Gemini
 Terminal=false
 Categories=Network;Chat;
-StartupWMClass=Gemini
+StartupWMClass=com.google.Gemini
 Actions=Settings;
 
 [Desktop Action Settings]

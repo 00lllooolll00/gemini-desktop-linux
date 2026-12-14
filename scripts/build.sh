@@ -157,6 +157,9 @@ ensure_patched_app() {
   mkdir -p "$work" "$patched"
   cp -a "${unpacked}/app" "${work}/app"
   rm -f "${work}/app/src/gemini_native.node" "${work}/app/assets/icon.ico"
+  if command -v rsvg-convert >/dev/null 2>&1 && [[ -f "${work}/app/assets/spark.svg" ]]; then
+    rsvg-convert -w 256 -h 256 "${work}/app/assets/spark.svg" -o "${work}/app/assets/icon.png"
+  fi
 
   GEMINI_PKGVER="${PKGVER}" node "${SRC_DIR}/prepare.cjs" "${work}/app" "${SRC_DIR}/linux-patches.json"
   mv "${work}/app" "${patched}/app"
@@ -718,7 +721,8 @@ cmd_deb() {
 
   write_bundled_launcher "${root_dir}/usr/bin/gemini-desktop" system
   install -Dm644 "${SRC_DIR}/com.google.Gemini.desktop" "${root_dir}/usr/share/applications/com.google.Gemini.desktop"
-  install -Dm644 "${stage_dir}/app/assets/icon.png" "${root_dir}/usr/share/icons/hicolor/256x256/apps/gemini-desktop.png"
+  install -Dm644 "${stage_dir}/app/assets/icon.png" "${root_dir}/usr/share/icons/hicolor/256x256/apps/com.google.Gemini.png"
+  ln -sf com.google.Gemini.png "${root_dir}/usr/share/icons/hicolor/256x256/apps/gemini-desktop.png"
   install -Dm644 "${REPO_ROOT}/README.md" "${root_dir}/usr/share/doc/${PKGNAME}/README.md"
   install -Dm644 "${SRC_DIR}/LICENSE" "${root_dir}/usr/share/doc/${PKGNAME}/LICENSE"
   install -Dm644 "${SRC_DIR}/UPSTREAM-NOTICE" "${root_dir}/usr/share/doc/${PKGNAME}/UPSTREAM-NOTICE"
@@ -803,7 +807,8 @@ cmd_rpm() {
   cp -a "${stage_dir}/app" "${payload}/opt/gemini-desktop/app"
   write_bundled_launcher "${payload}/usr/bin/gemini-desktop" system
   install -Dm644 "${SRC_DIR}/com.google.Gemini.desktop" "${payload}/usr/share/applications/com.google.Gemini.desktop"
-  install -Dm644 "${stage_dir}/app/assets/icon.png" "${payload}/usr/share/icons/hicolor/256x256/apps/gemini-desktop.png"
+  install -Dm644 "${stage_dir}/app/assets/icon.png" "${payload}/usr/share/icons/hicolor/256x256/apps/com.google.Gemini.png"
+  ln -sf com.google.Gemini.png "${payload}/usr/share/icons/hicolor/256x256/apps/gemini-desktop.png"
   install -Dm644 "${REPO_ROOT}/README.md" "${payload}/usr/share/doc/${PKGNAME}/README.md"
   install -Dm644 "${SRC_DIR}/LICENSE" "${payload}/usr/share/licenses/${PKGNAME}/LICENSE"
   install -Dm644 "${SRC_DIR}/UPSTREAM-NOTICE" "${payload}/usr/share/licenses/${PKGNAME}/UPSTREAM-NOTICE"
@@ -927,9 +932,10 @@ cmd_appimage() {
   chmod 644 "${appdir}/com.google.Gemini.desktop"
   cp "${appdir}/com.google.Gemini.desktop" "${appdir}/usr/share/applications/com.google.Gemini.desktop"
 
-  install -Dm644 "${stage_dir}/app/assets/icon.png" "${appdir}/gemini-desktop.png"
-  ln -sf gemini-desktop.png "${appdir}/.DirIcon"
-  install -Dm644 "${stage_dir}/app/assets/icon.png" "${appdir}/usr/share/icons/hicolor/256x256/apps/gemini-desktop.png"
+  install -Dm644 "${stage_dir}/app/assets/icon.png" "${appdir}/com.google.Gemini.png"
+  ln -sf com.google.Gemini.png "${appdir}/.DirIcon"
+  install -Dm644 "${stage_dir}/app/assets/icon.png" "${appdir}/usr/share/icons/hicolor/256x256/apps/com.google.Gemini.png"
+  ln -sf com.google.Gemini.png "${appdir}/usr/share/icons/hicolor/256x256/apps/gemini-desktop.png"
   install -Dm644 "${REPO_ROOT}/README.md" "${appdir}/usr/share/doc/${PKGNAME}/README.md"
   install -Dm644 "${SRC_DIR}/LICENSE" "${appdir}/usr/share/licenses/${PKGNAME}/LICENSE"
   install -Dm644 "${SRC_DIR}/UPSTREAM-NOTICE" "${appdir}/usr/share/licenses/${PKGNAME}/UPSTREAM-NOTICE"
