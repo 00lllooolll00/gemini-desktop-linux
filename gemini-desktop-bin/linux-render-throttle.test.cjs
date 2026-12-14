@@ -431,3 +431,35 @@ test('MCP image preview bridge validates paths, rejects symlinks/traversal, and 
   assert.ok(readRes.bytes instanceof Uint8Array);
   assert.deepEqual(Buffer.from(readRes.bytes), samplePng);
 });
+
+test('default model persists, merges known models, and respects GEMINI_DEFAULT_MODEL', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-model-test-'));
+  t.after(() => { fs.rmSync(tmpCfg, {recursive: true, force: true}); });
+
+  const linux = loadLinuxWithMockElectron(t, {XDG_CONFIG_HOME: tmpCfg, GEMINI_DEFAULT_MODEL: undefined});
+  const initState = linux.getDefaultModelState();
+  assert.equal(initState.ok, true);
+  assert.equal(initState.model, '');
+  assert.equal(initState.envForced, false);
+  assert.ok(initState.knownModels.includes('Neon'));
+  assert.ok(initState.knownModels.includes('Hydrogen'));
+
+  const saved = linux.setDefaultModel('  Neon  ');
+  assert.equal(saved.ok, true);
+  assert.equal(saved.model, 'Neon');
+  assert.equal(saved.savedModel, 'Neon');
+
+  const reported = linux.reportKnownModels(['Argon', 'neon', 'Hydrogen']);
+  assert.ok(reported.knownModels.includes('Argon'));
+  assert.equal(reported.knownModels.filter(m => m.toLowerCase() === 'neon').length, 1);
+
+  const linuxReloaded = loadLinuxWithMockElectron(t, {XDG_CONFIG_HOME: tmpCfg, GEMINI_DEFAULT_MODEL: undefined});
+  assert.equal(linuxReloaded.getDefaultModelState().model, 'Neon');
+  assert.ok(linuxReloaded.getDefaultModelState().knownModels.includes('Argon'));
+
+  const linuxEnv = loadLinuxWithMockElectron(t, {XDG_CONFIG_HOME: tmpCfg, GEMINI_DEFAULT_MODEL: 'Pro'});
+  assert.equal(linuxEnv.getDefaultModelState().model, 'Pro');
+  assert.equal(linuxEnv.getDefaultModelState().envForced, true);
+});

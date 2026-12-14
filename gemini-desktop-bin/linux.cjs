@@ -23,6 +23,7 @@ const connectorLogPath = () => path.join(stateDir(), 'connector.log');
 const authFile = () => path.join(configDir(), 'connector-auth.json');
 const sandboxConfigFile = () => path.join(configDir(), 'sandbox.json');
 const uiZoomConfigFile = () => path.join(configDir(), 'ui-zoom.json');
+const defaultModelConfigFile = () => path.join(configDir(), 'default-model.json');
 const autostartFile = () => path.join((process.env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config'), 'autostart', desktopId);
 
 function configureUserData() {
@@ -2555,6 +2556,155 @@ function initUiZoom() {
   });
 }
 
+// --- Persistent Default Model Selection ---
+
+const DEFAULT_MODEL_PRESETS = ['Neon', 'Hydrogen', 'Pro', 'Thinking', 'Flash'];
+const DEFAULT_MODEL_MAX_LEN = 64;
+const DEFAULT_MODEL_MAX_KNOWN = 24;
+let cachedDefaultModelData = null;
+
+function normalizeDefaultModelName(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.slice(0, DEFAULT_MODEL_MAX_LEN);
+}
+
+function normalizeKnownModelsList(list, extra = []) {
+  const seen = new Set();
+  const out = [];
+  const push = item => {
+    const clean = normalizeDefaultModelName(item);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  if (Array.isArray(list)) {
+    for (const m of list) push(m);
+  }
+  if (Array.isArray(extra)) {
+    for (const m of extra) push(m);
+  }
+  for (const preset of DEFAULT_MODEL_PRESETS) {
+    push(preset);
+  }
+  return out.slice(0, DEFAULT_MODEL_MAX_KNOWN);
+}
+
+function loadDefaultModelData() {
+  if (cachedDefaultModelData !== null) return cachedDefaultModelData;
+  let model = '';
+  let knownModels = [];
+  try {
+    const raw = fs.readFileSync(defaultModelConfigFile(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      model = normalizeDefaultModelName(parsed.model);
+      if (Array.isArray(parsed.knownModels)) {
+        knownModels = parsed.knownModels.map(normalizeDefaultModelName).filter(Boolean);
+      }
+    }
+  } catch {}
+  cachedDefaultModelData = {
+    model,
+    knownModels: normalizeKnownModelsList(knownModels, model ? [model] : []),
+  };
+  return cachedDefaultModelData;
+}
+
+function saveDefaultModelData(data) {
+  const filename = defaultModelConfigFile();
+  const payload = {
+    model: normalizeDefaultModelName(data?.model),
+    knownModels: normalizeKnownModelsList(data?.knownModels, data?.model ? [data.model] : []),
+  };
+  fs.mkdirSync(path.dirname(filename), {recursive: true, mode: 0o700});
+  const tmp = `${filename}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, {mode: 0o600});
+  fs.renameSync(tmp, filename);
+  cachedDefaultModelData = payload;
+  return payload;
+}
+
+function getDefaultModelState() {
+  const saved = loadDefaultModelData();
+  const envModel = normalizeDefaultModelName(process.env.GEMINI_DEFAULT_MODEL || '');
+  const envForced = Boolean(envModel);
+  const model = envForced ? envModel : saved.model;
+  return {
+    ok: true,
+    model,
+    savedModel: saved.model,
+    knownModels: normalizeKnownModelsList(saved.knownModels, model ? [model] : []),
+    envForced,
+  };
+}
+
+function broadcastDefaultModelChanged(state) {
+  try {
+    const list = webContents?.getAllWebContents?.() || [];
+    for (const wc of list) {
+      if (!wc || wc.isDestroyed?.()) continue;
+      if (wc.getType?.() === 'devtools' || activeUsageWebContents.has(wc)) continue;
+      const url = typeof wc.getURL === 'function' ? wc.getURL() : '';
+      if (!/^https:\/\/gemini\.google\.com(?:\/|$)/i.test(url)) continue;
+      try {
+        wc.send('linux:default-model-changed', state);
+      } catch {}
+    }
+  } catch {}
+}
+
+function setDefaultModel(rawName) {
+  const normalized = normalizeDefaultModelName(rawName);
+  const prev = loadDefaultModelData();
+  try {
+    saveDefaultModelData({
+      model: normalized,
+      knownModels: prev.knownModels,
+    });
+  } catch (error) {
+    console.error('[linux] Cannot save default model:', error.message);
+    return {ok: false, error: error.message, ...getDefaultModelState()};
+  }
+
+  // Auto-enable built-in default-model.js when user selects a default model so it works out of the box.
+  if (normalized) {
+    try {
+      const us = require('./linux-userscripts.cjs');
+      const cfg = us.getConfig?.();
+      if (cfg && (!Array.isArray(cfg.enabledBuiltins) || !cfg.enabledBuiltins.includes('default-model.js'))) {
+        us.applyConfigPatch?.({toggleScript: {id: 'builtin:default-model.js', enabled: true}});
+        void us.reloadAll?.({forceReload: true, cleanupWhenDisabled: false})?.catch?.(() => {});
+      }
+    } catch {}
+  }
+
+  const state = getDefaultModelState();
+  broadcastDefaultModelChanged(state);
+  return state;
+}
+
+function reportKnownModels(models) {
+  if (!Array.isArray(models) || models.length === 0) return getDefaultModelState();
+  const prev = loadDefaultModelData();
+  const merged = normalizeKnownModelsList(models, prev.knownModels);
+  const unchanged =
+    merged.length === prev.knownModels.length &&
+    merged.every((m, idx) => m === prev.knownModels[idx]);
+  if (!unchanged) {
+    try {
+      saveDefaultModelData({
+        model: prev.model,
+        knownModels: merged,
+      });
+    } catch {}
+  }
+  return getDefaultModelState();
+}
+
 // --- Connected Folders File Search (for @file mentions) ---
 
 const FILE_SEARCH_CACHE_TTL_MS = 15_000;
@@ -3113,6 +3263,10 @@ module.exports = {
   getUiZoomState,
   setUiZoomFactor,
   normalizeUiZoomFactor,
+  getDefaultModelState,
+  setDefaultModel,
+  reportKnownModels,
+  normalizeDefaultModelName,
   searchConnectedFiles,
   listMcpImages,
   readMcpImage,

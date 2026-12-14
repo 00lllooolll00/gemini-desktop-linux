@@ -183,6 +183,11 @@
 .userscripts-cdp-endpoint-row{margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .userscripts-cdp-endpoint{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;padding:3px 8px;border-radius:var(--shape-corner-sm);background:var(--preview-bg);border:1px solid var(--card-border);color:var(--text-primary);user-select:text;-webkit-user-select:text}
 .userscripts-cdp-endpoint-row .btn-action{padding:3px 10px;font-size:11px}
+.linux-default-model-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.linux-default-model-custom{display:none;align-items:center;gap:6px}
+.linux-default-model-custom.is-open{display:inline-flex}
+.linux-default-model-input{height:32px;width:150px;padding:0 10px;border-radius:var(--shape-corner-sm,8px);border:1px solid var(--card-border,rgba(128,128,128,0.35));background:var(--preview-bg,transparent);color:var(--text-primary);font-size:12.5px;outline:none}
+.linux-default-model-input:focus{border-color:var(--primary-blue,#1a73e8)}
 @media (prefers-color-scheme:dark){
   .userscript-badge-active{background:color-mix(in srgb,#81c995 18%,transparent);color:#9be69a}
 }
@@ -1603,19 +1608,268 @@
     } catch {}
   }
 
+  // --- Default Model Setting (General Tab) ---
+
+  const DEFAULT_MODEL_CUSTOM_VALUE = '__custom__';
+  const DEFAULT_MODEL_I18N = {
+    zh_CN: {
+      label: '默认模型',
+      desc: '新建空白对话时自动切换为指定模型（如 Neon），不再每次默认回到 Hydrogen。留空则保持 Gemini 默认。',
+      envForced: '已由环境变量 GEMINI_DEFAULT_MODEL 强制指定。',
+      followDefault: '跟随 Gemini 默认（不自动切换）',
+      customOption: '自定义模型名称…',
+      customPlaceholder: '输入模型名，如 Neon',
+      saveBtn: '保存',
+    },
+    zh_TW: {
+      label: '預設模型',
+      desc: '新建空白對話時自動切換為指定模型（如 Neon），不再每次預設回到 Hydrogen。留空則保持 Gemini 預設。',
+      envForced: '已由環境變數 GEMINI_DEFAULT_MODEL 強制指定。',
+      followDefault: '跟隨 Gemini 預設（不自動切換）',
+      customOption: '自訂模型名稱…',
+      customPlaceholder: '輸入模型名稱，如 Neon',
+      saveBtn: '儲存',
+    },
+    ja: {
+      label: 'デフォルトモデル',
+      desc: '新しいチャット開始時に指定したモデル（例: Neon）へ自動で切り替えます。未設定の場合は Gemini の既定に従います。',
+      envForced: '環境変数 GEMINI_DEFAULT_MODEL により強制設定されています。',
+      followDefault: 'Gemini の既定に従う（自動切替なし）',
+      customOption: 'カスタムモデル名…',
+      customPlaceholder: 'モデル名を入力 (例: Neon)',
+      saveBtn: '保存',
+    },
+    ko: {
+      label: '기본 모델',
+      desc: '새 대화를 시작할 때 지정한 모델(예: Neon)로 자동 전환합니다. 비워 두면 Gemini 기본값을 유지합니다.',
+      envForced: '환경 변수 GEMINI_DEFAULT_MODEL에 의해 강제 설정되어 있습니다.',
+      followDefault: 'Gemini 기본값 유지 (자동 전환 안 함)',
+      customOption: '사용자 지정 모델 이름…',
+      customPlaceholder: '모델 이름 입력 (예: Neon)',
+      saveBtn: '저장',
+    },
+    en: {
+      label: 'Default model',
+      desc: 'Automatically switch new empty chats to the selected model (e.g. Neon) instead of falling back to Hydrogen.',
+      envForced: 'Forced by the GEMINI_DEFAULT_MODEL environment variable.',
+      followDefault: 'Follow Gemini default (no auto-switch)',
+      customOption: 'Custom model name…',
+      customPlaceholder: 'Model name, e.g. Neon',
+      saveBtn: 'Save',
+    },
+  };
+
+  function resolveDefaultModelStrings() {
+    const raw = String(document.documentElement?.lang || navigator.language || 'en').toLowerCase().replace(/-/g, '_');
+    if (raw === 'zh' || raw === 'zh_cn' || raw === 'zh_sg' || raw.startsWith('zh_hans')) return DEFAULT_MODEL_I18N.zh_CN;
+    if (raw === 'zh_tw' || raw === 'zh_hk' || raw === 'zh_mo' || raw.startsWith('zh_hant')) return DEFAULT_MODEL_I18N.zh_TW;
+    if (raw === 'ja' || raw.startsWith('ja_')) return DEFAULT_MODEL_I18N.ja;
+    if (raw === 'ko' || raw.startsWith('ko_')) return DEFAULT_MODEL_I18N.ko;
+    return DEFAULT_MODEL_I18N.en;
+  }
+
+  async function saveDefaultModelChoice(modelName) {
+    const api = window.settingsApi;
+    if (!api || typeof api.setDefaultModel !== 'function') return;
+    const select = document.getElementById('select-linux-default-model');
+    const saveBtn = document.getElementById('btn-linux-default-model-save');
+    if (select) select.disabled = true;
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const res = await api.setDefaultModel(modelName);
+      if (res && typeof res === 'object') {
+        syncDefaultModelRow(res);
+      }
+      refresh();
+    } finally {
+      if (select && !select.dataset.envForced) select.disabled = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  function ensureDefaultModelRow() {
+    const list = document.querySelector('#pane-general .settings-list');
+    if (!list) return null;
+    let row = document.getElementById('linux-default-model-setting-item');
+    const strings = resolveDefaultModelStrings();
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'setting-item';
+      row.id = 'linux-default-model-setting-item';
+
+      const textBox = document.createElement('div');
+      textBox.className = 'setting-text';
+      const label = document.createElement('div');
+      label.className = 'setting-label';
+      label.id = 'label-linux-default-model';
+      const sub = document.createElement('div');
+      sub.className = 'setting-sublabel';
+      sub.id = 'desc-linux-default-model';
+      textBox.appendChild(label);
+      textBox.appendChild(sub);
+
+      const controls = document.createElement('div');
+      controls.className = 'linux-default-model-controls';
+
+      const selectWrap = document.createElement('div');
+      selectWrap.className = 'select-container';
+      const select = document.createElement('select');
+      select.className = 'setting-select';
+      select.id = 'select-linux-default-model';
+      select.setAttribute('aria-labelledby', 'label-linux-default-model');
+      select.setAttribute('aria-describedby', 'desc-linux-default-model');
+
+      const customBox = document.createElement('div');
+      customBox.className = 'linux-default-model-custom';
+      customBox.id = 'box-linux-default-model-custom';
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'linux-default-model-input';
+      input.id = 'input-linux-default-model-custom';
+      input.maxLength = 64;
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'btn-action';
+      saveBtn.id = 'btn-linux-default-model-save';
+
+      const commitCustom = () => {
+        const name = input.value.trim();
+        if (!name) return;
+        customBox.classList.remove('is-open');
+        saveDefaultModelChoice(name);
+      };
+
+      saveBtn.addEventListener('click', commitCustom);
+      input.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          commitCustom();
+        }
+      });
+
+      select.addEventListener('change', () => {
+        if (select.value === DEFAULT_MODEL_CUSTOM_VALUE) {
+          customBox.classList.add('is-open');
+          input.focus();
+          input.select();
+          return;
+        }
+        customBox.classList.remove('is-open');
+        saveDefaultModelChoice(select.value);
+      });
+
+      customBox.appendChild(input);
+      customBox.appendChild(saveBtn);
+      selectWrap.appendChild(select);
+      controls.appendChild(selectWrap);
+      controls.appendChild(customBox);
+
+      row.appendChild(textBox);
+      row.appendChild(controls);
+
+      const zoomRow = document.getElementById('linux-ui-zoom-setting-item');
+      if (zoomRow && zoomRow.parentElement === list) {
+        zoomRow.insertAdjacentElement('afterend', row);
+      } else {
+        list.prepend(row);
+      }
+    }
+
+    const labelEl = document.getElementById('label-linux-default-model');
+    const descEl = document.getElementById('desc-linux-default-model');
+    const inputEl = document.getElementById('input-linux-default-model-custom');
+    const saveBtnEl = document.getElementById('btn-linux-default-model-save');
+    if (labelEl) labelEl.textContent = strings.label;
+    if (descEl && !descEl.dataset.envForced) descEl.textContent = strings.desc;
+    if (inputEl) inputEl.placeholder = strings.customPlaceholder;
+    if (saveBtnEl) saveBtnEl.textContent = strings.saveBtn;
+    return row;
+  }
+
+  function syncDefaultModelRow(state) {
+    ensureDefaultModelRow();
+    const select = document.getElementById('select-linux-default-model');
+    const descEl = document.getElementById('desc-linux-default-model');
+    const customBox = document.getElementById('box-linux-default-model-custom');
+    const strings = resolveDefaultModelStrings();
+    if (!select) return;
+
+    const currentModel = typeof state?.model === 'string' ? state.model.trim() : '';
+    const known = Array.isArray(state?.knownModels) ? state.knownModels : ['Neon', 'Hydrogen', 'Pro', 'Thinking', 'Flash'];
+
+    const optionsList = [];
+    const seen = new Set();
+    const addModel = name => {
+      const clean = typeof name === 'string' ? name.trim() : '';
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      optionsList.push(clean);
+    };
+    if (currentModel) addModel(currentModel);
+    for (const m of known) addModel(m);
+
+    select.textContent = '';
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = strings.followDefault;
+    select.appendChild(noneOpt);
+
+    for (const name of optionsList) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      select.appendChild(opt);
+    }
+
+    const customOpt = document.createElement('option');
+    customOpt.value = DEFAULT_MODEL_CUSTOM_VALUE;
+    customOpt.textContent = strings.customOption;
+    select.appendChild(customOpt);
+
+    select.value = currentModel;
+    if (customBox) customBox.classList.remove('is-open');
+
+    const envForced = Boolean(state?.envForced);
+    select.disabled = envForced;
+    select.dataset.envForced = envForced ? '1' : '';
+    if (descEl) {
+      descEl.dataset.envForced = envForced ? '1' : '';
+      descEl.textContent = envForced ? strings.envForced : strings.desc;
+    }
+  }
+
+  async function refreshDefaultModel() {
+    ensureDefaultModelRow();
+    const api = window.settingsApi;
+    if (!api || typeof api.getDefaultModel !== 'function') return;
+    try {
+      const state = await api.getDefaultModel();
+      if (state && typeof state === 'object') {
+        syncDefaultModelRow(state);
+      }
+    } catch {}
+  }
+
   function init() {
     ensureDomStructure();
     ensureUiZoomRow();
+    ensureDefaultModelRow();
     if (window.settingsApi && typeof window.settingsApi.onOpened === 'function') {
       window.settingsApi.onOpened(() => {
         statusNotice = null;
         closeCodeViewer();
         refresh();
         refreshUiZoom();
+        refreshDefaultModel();
       });
     }
     refresh();
     refreshUiZoom();
+    refreshDefaultModel();
   }
 
   if (document.readyState === 'loading') {
