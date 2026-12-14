@@ -300,6 +300,7 @@ func TestMcpBridgeEndToEnd(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "mock.pid")
 
 	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
 	t.Cleanup(mgr.CloseAll)
 
 	disp := NewDispatcher(Config{MCP: mgr})
@@ -434,6 +435,7 @@ func TestMcpBridgeEndToEnd(t *testing.T) {
 func TestMcpTimeoutAndHotReloadAndBudget(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "mcp_servers.json")
 	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
 	t.Cleanup(mgr.CloseAll)
 	disp := NewDispatcher(Config{MCP: mgr})
 	ctx := context.Background()
@@ -689,6 +691,7 @@ func TestMcpHTTPTransportJSONAndSSE(t *testing.T) {
 	})
 
 	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
 	disp := NewDispatcher(Config{MCP: mgr})
 	ctx := context.Background()
 	ec := ExecContext{ChatID: "chat-http"}
@@ -739,6 +742,7 @@ func TestMcpSetConfigPathSwitchesAndClosesOldClients(t *testing.T) {
 	})
 
 	mgr := NewMcpManager(pathA, nil)
+	mgr.SetStateDir(t.TempDir())
 	t.Cleanup(mgr.CloseAll)
 	disp := NewDispatcher(Config{MCP: mgr})
 	ctx := context.Background()
@@ -839,6 +843,7 @@ func TestMcpMultimodalAttachmentsAndLegacySSE(t *testing.T) {
 	})
 
 	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
 	mgr.SetAttachments(attMgr)
 	t.Cleanup(mgr.CloseAll)
 	disp := NewDispatcher(Config{MCP: mgr, Attachments: attMgr})
@@ -918,6 +923,7 @@ func TestMcpListServersRunsInParallel(t *testing.T) {
 	})
 
 	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
 	t.Cleanup(mgr.CloseAll)
 
 	start := time.Now()
@@ -947,6 +953,7 @@ func TestMcpScheduleStopChatKeepsWarmAndExpiresWhenIdle(t *testing.T) {
 	})
 
 	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
 	mgr.SetIdleTTL(90 * time.Millisecond)
 	t.Cleanup(mgr.CloseAll)
 

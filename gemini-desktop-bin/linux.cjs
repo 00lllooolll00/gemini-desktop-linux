@@ -2929,27 +2929,37 @@ function listMcpImages(opts = {}, senderUrl = '', customBaseDir) {
   const limit = Math.max(1, Math.min(MCP_IMAGE_MAX_LIMIT, rawLimit));
 
   const matched = [];
+  const seenFiles = new Set();
   for (const rec of rawList) {
     if (!rec || typeof rec !== 'object') continue;
     const fn = typeof rec.fileName === 'string' ? rec.fileName.trim() : '';
-    if (!fn || !MCP_IMAGE_NAME_RE.test(fn)) continue;
+    if (!fn || !MCP_IMAGE_NAME_RE.test(fn) || seenFiles.has(fn)) continue;
     const createdAt = typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
     if (since > 0 && createdAt < since) continue;
 
-    if (nameFilter && nameFilter.size > 0) {
-      if (!nameFilter.has(fn)) continue;
-    } else if (chatSet.size > 0) {
+    const matchesName = Boolean(nameFilter && nameFilter.has(fn));
+    let matchesChat = false;
+    if (chatSet.size > 0) {
       const recChat = typeof rec.chatId === 'string' ? rec.chatId.trim() : '';
       const recMatchesChat = chatSet.has(recChat) ||
         (recChat.startsWith('c_') && chatSet.has(recChat.slice(2))) ||
         (recChat && chatSet.has(`c_${recChat}`));
       const recentDefaultFallback = (!recChat || recChat === 'default') && (Date.now() - createdAt <= 10 * 60 * 1000);
-      if (!recMatchesChat && !recentDefaultFallback) continue;
+      matchesChat = recMatchesChat || recentDefaultFallback;
+    }
+
+    if (nameFilter && nameFilter.size > 0 && chatSet.size > 0) {
+      if (!matchesName && !matchesChat) continue;
+    } else if (nameFilter && nameFilter.size > 0) {
+      if (!matchesName) continue;
+    } else if (chatSet.size > 0) {
+      if (!matchesChat) continue;
     }
 
     const check = resolveSafeMcpImagePath(fn, customBaseDir);
     if (!check.ok) continue;
 
+    seenFiles.add(fn);
     matched.push({
       id: typeof rec.id === 'string' && rec.id ? rec.id : fn,
       fileName: fn,
@@ -2960,6 +2970,26 @@ function listMcpImages(opts = {}, senderUrl = '', customBaseDir) {
       size: check.size,
       createdAt,
     });
+  }
+
+  // Also resolve any explicitly referenced cached filenames that exist on disk even if missing from index.json.
+  if (nameFilter && nameFilter.size > 0) {
+    for (const fn of nameFilter) {
+      if (seenFiles.has(fn)) continue;
+      const check = resolveSafeMcpImagePath(fn, customBaseDir);
+      if (!check.ok) continue;
+      seenFiles.add(fn);
+      matched.push({
+        id: fn,
+        fileName: fn,
+        chatId: requestedChat,
+        server: '',
+        tool: '',
+        mimeType: check.mimeType,
+        size: check.size,
+        createdAt: 0,
+      });
+    }
   }
 
   matched.sort((a, b) => a.createdAt - b.createdAt);

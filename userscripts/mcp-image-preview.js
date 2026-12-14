@@ -333,6 +333,7 @@ let pollTimer = null;
 let syncTimer = null;
 let wasGenerating = false;
 let syncInFlight = false;
+let pendingResync = false;
 let activeLightbox = null;
 let lightboxKeyHandler = null;
 
@@ -340,6 +341,8 @@ let lightboxKeyHandler = null;
 const blobCache = new Map();
 // Track rendered image sets per model-response element to avoid redundant DOM rebuilds.
 const renderedByResponse = new WeakMap();
+// Track model-response elements already synced (with non-empty text) so SPA late hydration always triggers a sync.
+const seenResponses = new WeakSet();
 
 function ensureStyle() {
   let style = document.getElementById(STYLE_ID);
@@ -808,7 +811,11 @@ function extractExplicitFileNamesByResponse(responses) {
 }
 
 async function syncMcpImages() {
-  if (disposed || syncInFlight) return;
+  if (disposed) return;
+  if (syncInFlight) {
+    pendingResync = true;
+    return;
+  }
   const bridge = window.geminiLinuxMcpImages;
   if (!bridge || typeof bridge.list !== 'function') return;
 
@@ -824,16 +831,23 @@ async function syncMcpImages() {
   try {
     const res = await bridge.list({
       chatId,
-      names: allNames.length > 0 && !chatId ? allNames : undefined,
+      names: allNames.length > 0 ? allNames : undefined,
       limit: 40,
     });
-    if (disposed || !res || !res.ok || !Array.isArray(res.images) || res.images.length === 0) {
-      return;
-    }
+    if (disposed) return;
 
     const latestResponses = getModelResponses();
+    for (const el of latestResponses) {
+      if ((el.textContent || '').trim().length > 0) {
+        seenResponses.add(el);
+      }
+    }
+    if (!res || !res.ok || !Array.isArray(res.images) || res.images.length === 0) {
+      return;
+    }
     if (latestResponses.length === 0) return;
 
+    const latestExplicit = extractExplicitFileNamesByResponse(latestResponses);
     const anchorToEl = new Map();
     latestResponses.forEach((el, idx) => {
       anchorToEl.set(getResponseAnchorKey(el, idx), el);
@@ -851,7 +865,7 @@ async function syncMcpImages() {
       let targetAnchor = '';
 
       // 1. Explicit filename match inside a specific response.
-      const explicit = byFileName.get(rec.fileName);
+      const explicit = latestExplicit.byFileName.get(rec.fileName) || byFileName.get(rec.fileName);
       if (explicit && explicit.respEl.isConnected) {
         targetEl = explicit.respEl;
         targetAnchor = explicit.anchorKey;
@@ -891,16 +905,34 @@ async function syncMcpImages() {
     // Keep UI unaffected on transient IPC errors.
   } finally {
     syncInFlight = false;
+    if (pendingResync && !disposed) {
+      pendingResync = false;
+      scheduleSync(200);
+    }
   }
 }
 
-function scheduleSync(delayMs = 280) {
+function scheduleSync(delayMs = 240) {
   if (disposed) return;
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
     syncTimer = null;
     syncMcpImages();
   }, delayMs);
+}
+
+function needsResponseResync() {
+  const responses = getModelResponses();
+  if (responses.length === 0) return false;
+  for (const el of responses) {
+    if (!seenResponses.has(el) && (el.textContent || '').trim().length > 0) {
+      return true;
+    }
+    if (renderedByResponse.has(el) && !el.querySelector(`[${GALLERY_ATTR}="1"]`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function updateGenerationPolling() {
@@ -926,7 +958,9 @@ const observer = new MutationObserver(() => {
   const nextChat = extractChatIdFromLocation();
   if (nextChat !== currentChatId) {
     currentChatId = nextChat;
-    scheduleSync(450);
+    scheduleSync(350);
+  } else if (needsResponseResync()) {
+    scheduleSync(220);
   }
   updateGenerationPolling();
 });
