@@ -22,10 +22,12 @@ const crashDir = () => path.join(stateDir(), 'Crashpad');
 const connectorLogPath = () => path.join(stateDir(), 'connector.log');
 const authFile = () => path.join(configDir(), 'connector-auth.json');
 const sandboxConfigFile = () => path.join(configDir(), 'sandbox.json');
+const uiZoomConfigFile = () => path.join(configDir(), 'ui-zoom.json');
 const autostartFile = () => path.join((process.env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config'), 'autostart', desktopId);
 
 function configureUserData() {
   require('./linux-userscripts.cjs').init();
+  initUiZoom();
   if (app.commandLine.hasSwitch('user-data-dir')) return app.getPath('userData');
   const dir = electronUserDataDir();
   try { fs.mkdirSync(dir, {recursive: true, mode: 0o700}); } catch {}
@@ -1993,6 +1995,7 @@ const usageLastFetchAt = new Map();
 const usageLastErrorAt = new Map();
 const usageInFlight = new Map();
 const activeUsageWindows = new Set();
+const activeUsageWebContents = new WeakSet();
 
 function destroyActiveUsageWindows() {
   for (const win of Array.from(activeUsageWindows)) {
@@ -2285,6 +2288,7 @@ async function fetchUsageFromHiddenWindow(accountPrefix) {
     }
 
     const wc = win.webContents;
+    activeUsageWebContents.add(wc);
     try { wc.setAudioMuted(true); } catch {}
     try { wc.setWindowOpenHandler(() => ({action: 'deny'})); } catch {}
     wc.on('will-navigate', (ev, targetUrl) => {
@@ -2438,6 +2442,109 @@ async function getUsageSnapshot(opts = {}, senderUrl = '') {
   return task;
 }
 
+// --- Persistent UI Zoom Factor (applies immediately across views) ---
+
+const UI_ZOOM_MIN = 0.75;
+const UI_ZOOM_MAX = 2.0;
+const UI_ZOOM_DEFAULT = 1.0;
+let uiZoomInitialized = false;
+let cachedUiZoomFactor = null;
+
+function normalizeUiZoomFactor(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return UI_ZOOM_DEFAULT;
+  const clamped = Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+function loadSavedUiZoomFactor() {
+  if (cachedUiZoomFactor !== null) return cachedUiZoomFactor;
+  try {
+    const raw = fs.readFileSync(uiZoomConfigFile(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.zoomFactor !== undefined) {
+      cachedUiZoomFactor = normalizeUiZoomFactor(parsed.zoomFactor);
+      return cachedUiZoomFactor;
+    }
+  } catch {}
+  cachedUiZoomFactor = UI_ZOOM_DEFAULT;
+  return cachedUiZoomFactor;
+}
+
+function getUiZoomState() {
+  const savedZoomFactor = loadSavedUiZoomFactor();
+  const envRaw = String(process.env.GEMINI_ZOOM_FACTOR || '').trim();
+  const envNum = envRaw ? Number(envRaw) : NaN;
+  const envForced = Number.isFinite(envNum) && envNum > 0;
+  const zoomFactor = envForced ? normalizeUiZoomFactor(envNum) : savedZoomFactor;
+  return {
+    ok: true,
+    zoomFactor,
+    savedZoomFactor,
+    envForced,
+  };
+}
+
+function applyUiZoomToWebContents(wc, factor) {
+  if (!wc || wc.isDestroyed?.() || typeof wc.setZoomFactor !== 'function') return false;
+  if (wc.getType?.() === 'devtools' || activeUsageWebContents.has(wc)) return false;
+  try {
+    wc.setZoomFactor(normalizeUiZoomFactor(factor));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applyUiZoomToAll(factor) {
+  const target = normalizeUiZoomFactor(factor);
+  let count = 0;
+  try {
+    const list = webContents?.getAllWebContents?.() || [];
+    for (const wc of list) {
+      if (applyUiZoomToWebContents(wc, target)) count += 1;
+    }
+  } catch {}
+  return count;
+}
+
+function setUiZoomFactor(rawValue) {
+  const num = Number(rawValue);
+  if (!Number.isFinite(num) || num <= 0) {
+    return {ok: false, error: 'Invalid zoom factor.', ...getUiZoomState()};
+  }
+  const normalized = normalizeUiZoomFactor(num);
+  const filename = uiZoomConfigFile();
+  try {
+    fs.mkdirSync(path.dirname(filename), {recursive: true, mode: 0o700});
+    const tmp = `${filename}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({zoomFactor: normalized}, null, 2)}\n`, {mode: 0o600});
+    fs.renameSync(tmp, filename);
+    cachedUiZoomFactor = normalized;
+  } catch (error) {
+    console.error('[linux] Cannot save UI zoom factor:', error.message);
+    return {ok: false, error: error.message, ...getUiZoomState()};
+  }
+  const state = getUiZoomState();
+  applyUiZoomToAll(state.zoomFactor);
+  return {ok: true, ...state};
+}
+
+function initUiZoom() {
+  if (uiZoomInitialized) return;
+  uiZoomInitialized = true;
+  const syncWc = wc => {
+    const {zoomFactor} = getUiZoomState();
+    applyUiZoomToWebContents(wc, zoomFactor);
+  };
+  app.on?.('web-contents-created', (_ev, wc) => {
+    if (!wc || wc.isDestroyed?.()) return;
+    syncWc(wc);
+    wc.on?.('dom-ready', () => syncWc(wc));
+    wc.on?.('did-finish-load', () => syncWc(wc));
+  });
+}
+
 module.exports = {
   start,
   send,
@@ -2491,6 +2598,9 @@ module.exports = {
   captureWindowSource,
   getUsageSnapshot,
   reportUsageSnapshot,
+  getUiZoomState,
+  setUiZoomFactor,
+  normalizeUiZoomFactor,
   _parseUsageCardText: parseUsageCardText,
   _normalizeUsageSnapshot: normalizeUsageSnapshot,
   _resolveUsageAccountPrefix: resolveUsageAccountPrefix,

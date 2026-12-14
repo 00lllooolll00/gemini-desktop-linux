@@ -358,3 +358,28 @@ test('usage parsing normalizes zh_CN/en cards and account prefix cleanly', t => 
   assert.equal(snap.extras.length, 1);
   assert.equal(snap.extras[0].label, 'AI Credits');
 });
+
+test('UI zoom factor normalizes, persists, and respects GEMINI_ZOOM_FACTOR', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-zoom-test-'));
+  t.after(() => { fs.rmSync(tmpCfg, {recursive: true, force: true}); });
+
+  const linux = loadLinuxWithMockElectron(t, {XDG_CONFIG_HOME: tmpCfg, GEMINI_ZOOM_FACTOR: undefined});
+  assert.equal(linux.normalizeUiZoomFactor(0.5), 0.75);
+  assert.equal(linux.normalizeUiZoomFactor(3.0), 2.0);
+  assert.equal(linux.normalizeUiZoomFactor('bad'), 1.0);
+  assert.equal(linux.getUiZoomState().zoomFactor, 1.0);
+
+  const saved = linux.setUiZoomFactor(1.15);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.zoomFactor, 1.15);
+  assert.equal(saved.envForced, false);
+
+  const linuxReloaded = loadLinuxWithMockElectron(t, {XDG_CONFIG_HOME: tmpCfg, GEMINI_ZOOM_FACTOR: undefined});
+  assert.equal(linuxReloaded.getUiZoomState().zoomFactor, 1.15);
+
+  const linuxEnv = loadLinuxWithMockElectron(t, {XDG_CONFIG_HOME: tmpCfg, GEMINI_ZOOM_FACTOR: '1.25'});
+  assert.equal(linuxEnv.getUiZoomState().zoomFactor, 1.25);
+  assert.equal(linuxEnv.getUiZoomState().envForced, true);
+});

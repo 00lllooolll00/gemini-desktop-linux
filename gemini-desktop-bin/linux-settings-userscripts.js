@@ -1450,16 +1450,172 @@
     } catch {}
   }
 
+  const UI_ZOOM_PRESETS = [0.8, 0.9, 1, 1.1, 1.15, 1.2, 1.25, 1.33, 1.5, 1.75];
+  const UI_ZOOM_I18N = {
+    zh_CN: {
+      label: '界面缩放',
+      desc: '调整 Gemini 主窗口与界面的整体显示比例，修改后立即生效并持久保存。',
+      envForced: '当前已由环境变量 GEMINI_ZOOM_FACTOR 强制指定缩放比例。',
+      defaultSuffix: '（默认）',
+    },
+    zh_TW: {
+      label: '介面縮放',
+      desc: '調整 Gemini 主視窗與介面的整體顯示比例，修改後立即生效並持久儲存。',
+      envForced: '目前已由環境變數 GEMINI_ZOOM_FACTOR 強制指定縮放比例。',
+      defaultSuffix: '（預設）',
+    },
+    ja: {
+      label: '画面ズーム',
+      desc: 'Gemini ウィンドウ全体の表示倍率を調整します。変更は即時に適用・保存されます。',
+      envForced: '環境変数 GEMINI_ZOOM_FACTOR により強制設定されています。',
+      defaultSuffix: '（既定）',
+    },
+    ko: {
+      label: '화면 배율',
+      desc: 'Gemini 창의 전체 표시 크기를 조절합니다. 변경 즉시 적용되고 저장됩니다.',
+      envForced: '환경 변수 GEMINI_ZOOM_FACTOR에 의해 강제 설정되어 있습니다.',
+      defaultSuffix: '(기본값)',
+    },
+    en: {
+      label: 'Interface zoom',
+      desc: 'Adjust the overall scale of the Gemini window. Changes apply immediately and persist across restarts.',
+      envForced: 'Forced by the GEMINI_ZOOM_FACTOR environment variable.',
+      defaultSuffix: ' (Default)',
+    },
+  };
+
+  function resolveZoomStrings() {
+    const raw = String(document.documentElement?.lang || navigator.language || 'en').toLowerCase().replace(/-/g, '_');
+    if (raw === 'zh' || raw === 'zh_cn' || raw === 'zh_sg' || raw.startsWith('zh_hans')) return UI_ZOOM_I18N.zh_CN;
+    if (raw === 'zh_tw' || raw === 'zh_hk' || raw === 'zh_mo' || raw.startsWith('zh_hant')) return UI_ZOOM_I18N.zh_TW;
+    if (raw === 'ja' || raw.startsWith('ja_')) return UI_ZOOM_I18N.ja;
+    if (raw === 'ko' || raw.startsWith('ko_')) return UI_ZOOM_I18N.ko;
+    return UI_ZOOM_I18N.en;
+  }
+
+  function ensureUiZoomRow() {
+    const list = document.querySelector('#pane-general .settings-list');
+    if (!list) return null;
+    let row = document.getElementById('linux-ui-zoom-setting-item');
+    const strings = resolveZoomStrings();
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'setting-item';
+      row.id = 'linux-ui-zoom-setting-item';
+
+      const textBox = document.createElement('div');
+      textBox.className = 'setting-text';
+      const label = document.createElement('div');
+      label.className = 'setting-label';
+      label.id = 'label-linux-ui-zoom';
+      const sub = document.createElement('div');
+      sub.className = 'setting-sublabel';
+      sub.id = 'desc-linux-ui-zoom';
+      textBox.appendChild(label);
+      textBox.appendChild(sub);
+
+      const selectWrap = document.createElement('div');
+      selectWrap.className = 'select-container';
+      const select = document.createElement('select');
+      select.className = 'setting-select';
+      select.id = 'select-linux-ui-zoom';
+      select.setAttribute('aria-labelledby', 'label-linux-ui-zoom');
+      select.setAttribute('aria-describedby', 'desc-linux-ui-zoom');
+
+      for (const factor of UI_ZOOM_PRESETS) {
+        const opt = document.createElement('option');
+        opt.value = String(factor);
+        opt.textContent = `${Math.round(factor * 100)}%${factor === 1 ? strings.defaultSuffix : ''}`;
+        select.appendChild(opt);
+      }
+
+      select.addEventListener('change', async () => {
+        const api = window.settingsApi;
+        if (!api || typeof api.setUiZoom !== 'function') return;
+        const val = Number(select.value);
+        if (!Number.isFinite(val) || val <= 0) return;
+        select.disabled = true;
+        try {
+          const res = await api.setUiZoom(val);
+          if (res && typeof res.zoomFactor === 'number') {
+            syncUiZoomRow(res);
+          }
+        } finally {
+          if (!select.dataset.envForced) select.disabled = false;
+        }
+      });
+
+      selectWrap.appendChild(select);
+      row.appendChild(textBox);
+      row.appendChild(selectWrap);
+      list.prepend(row);
+    }
+
+    const labelEl = document.getElementById('label-linux-ui-zoom');
+    const descEl = document.getElementById('desc-linux-ui-zoom');
+    if (labelEl) labelEl.textContent = strings.label;
+    if (descEl && !descEl.dataset.envForced) descEl.textContent = strings.desc;
+    return row;
+  }
+
+  function syncUiZoomRow(state) {
+    ensureUiZoomRow();
+    const select = document.getElementById('select-linux-ui-zoom');
+    const descEl = document.getElementById('desc-linux-ui-zoom');
+    const strings = resolveZoomStrings();
+    if (!select) return;
+
+    const factor = Number(state?.zoomFactor);
+    if (Number.isFinite(factor) && factor > 0) {
+      const valueStr = String(Math.round(factor * 100) / 100);
+      let matched = Array.from(select.options).some(opt => opt.value === valueStr);
+      if (!matched) {
+        let customOpt = select.querySelector('option[data-custom-zoom="1"]');
+        if (!customOpt) {
+          customOpt = document.createElement('option');
+          customOpt.dataset.customZoom = '1';
+          select.appendChild(customOpt);
+        }
+        customOpt.value = valueStr;
+        customOpt.textContent = `${Math.round(factor * 100)}%`;
+      }
+      select.value = valueStr;
+    }
+
+    const envForced = Boolean(state?.envForced);
+    select.disabled = envForced;
+    select.dataset.envForced = envForced ? '1' : '';
+    if (descEl) {
+      descEl.dataset.envForced = envForced ? '1' : '';
+      descEl.textContent = envForced ? strings.envForced : strings.desc;
+    }
+  }
+
+  async function refreshUiZoom() {
+    ensureUiZoomRow();
+    const api = window.settingsApi;
+    if (!api || typeof api.getUiZoom !== 'function') return;
+    try {
+      const state = await api.getUiZoom();
+      if (state && typeof state === 'object') {
+        syncUiZoomRow(state);
+      }
+    } catch {}
+  }
+
   function init() {
     ensureDomStructure();
+    ensureUiZoomRow();
     if (window.settingsApi && typeof window.settingsApi.onOpened === 'function') {
       window.settingsApi.onOpened(() => {
         statusNotice = null;
         closeCodeViewer();
         refresh();
+        refreshUiZoom();
       });
     }
     refresh();
+    refreshUiZoom();
   }
 
   if (document.readyState === 'loading') {
