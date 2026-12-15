@@ -231,6 +231,7 @@ prepare() {
   install -Dm644 "\${_src}/linux.cjs" "\${srcdir}/app/src/linux.cjs"
   install -Dm644 "\${_src}/linux-auth.cjs" "\${srcdir}/app/src/linux-auth.cjs"
   install -Dm644 "\${_src}/linux-userscripts.cjs" "\${srcdir}/app/src/linux-userscripts.cjs"
+  install -Dm755 "\${_src}/linux-wayland-screencast.py" "\${srcdir}/app/src/linux-wayland-screencast.py"
   install -Dm644 "\${_src}/linux-settings-userscripts.js" "\${srcdir}/app/src/settings/linux-settings-userscripts.js"
   for _builtin in "\${srcdir}/\${_pkgname}/userscripts/"*.js; do
     [[ -f "\$_builtin" ]] || continue

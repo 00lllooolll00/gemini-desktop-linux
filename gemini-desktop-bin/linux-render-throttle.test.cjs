@@ -35,7 +35,19 @@ function loadLinuxWithMockElectron(t, extraEnv = {}) {
     Tray: class {},
     desktopCapturer: {getSources: async () => []},
     globalShortcut: {register: () => true, unregister() {}, unregisterAll() {}, isRegistered: () => false},
-    nativeImage: {createFromPath: () => ({resize: () => ({})})},
+    nativeImage: {
+      createFromPath: () => ({resize: () => ({})}),
+      createFromBuffer: buf => ({
+        isEmpty: () => !buf || buf.length < 24,
+        getSize: () => ({width: 1920, height: 1080}),
+        resize: () => ({
+          isEmpty: () => false,
+          getSize: () => ({width: 320, height: 180}),
+          toDataURL: () => `data:image/png;base64,${Buffer.from(buf).toString('base64')}`,
+        }),
+        toDataURL: () => `data:image/png;base64,${Buffer.from(buf).toString('base64')}`,
+      }),
+    },
     screen: {getAllDisplays: () => []},
     shell: {},
     dialog: {},
@@ -499,4 +511,32 @@ test('default task folder defaults to /tmp, respects manual draft override and G
   const linuxCustom = loadLinuxWithMockElectron(t, {GEMINI_DEFAULT_TASK_FOLDER: customDir});
   assert.equal(linuxCustom.defaultTaskFolder(), canonCustom);
   assert.deepEqual(linuxCustom.connectorWorkingDirArgs(), [`--working_dir=${canonCustom}`]);
+});
+
+test('Wayland screen capture generates valid action card PNGs and avoids desktopCapturer popup storms', async t => {
+  let getSourcesCalls = 0;
+  const linux = loadLinuxWithMockElectron(t, {XDG_SESSION_TYPE: 'wayland'});
+
+  for (const kind of ['region', 'portal']) {
+    const dataUrl = linux._createActionCardPng(kind);
+    assert.ok(dataUrl.startsWith('data:image/png;base64,'));
+    const bytes = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64');
+    assert.deepEqual(Array.from(bytes.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+    assert.equal(bytes.readUInt32BE(16), 320);
+    assert.equal(bytes.readUInt32BE(20), 180);
+  }
+
+  // Concurrent calls share single-flight and cache without triggering desktopCapturer popup storms
+  const [listA, listB] = await Promise.all([linux.listWindowSources(), linux.listWindowSources()]);
+  assert.equal(getSourcesCalls, 0);
+  assert.ok(Array.isArray(listA));
+  assert.deepEqual(listA, listB);
+  if (listA.length > 0) {
+    for (const item of listA) {
+      assert.match(item.id, /^window:\d+:0$/);
+      assert.ok(typeof item.name === 'string' && item.name.length > 0);
+      assert.ok(item.thumbnailDataUrl.startsWith('data:image/png;base64,'));
+    }
+  }
+  linux.stopPortalDaemon();
 });

@@ -183,6 +183,7 @@ stage_app() {
   install -Dm644 "${SRC_DIR}/linux.cjs" "${app_dir}/src/linux.cjs"
   install -Dm644 "${SRC_DIR}/linux-auth.cjs" "${app_dir}/src/linux-auth.cjs"
   install -Dm644 "${SRC_DIR}/linux-userscripts.cjs" "${app_dir}/src/linux-userscripts.cjs"
+  install -Dm755 "${SRC_DIR}/linux-wayland-screencast.py" "${app_dir}/src/linux-wayland-screencast.py"
   install -Dm644 "${SRC_DIR}/linux-settings-userscripts.js" "${app_dir}/src/settings/linux-settings-userscripts.js"
   local builtin
   for builtin in "${REPO_ROOT}/userscripts/"*.js; do

@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const {spawn} = require('node:child_process');
+const {spawn, execFile} = require('node:child_process');
+const zlib = require('node:zlib');
 
 const desktopId = 'com.google.Gemini.desktop';
 const stateDir = () => path.join((process.env.XDG_STATE_HOME || '').trim() || path.join(os.homedir(), '.local', 'state'), 'gemini-desktop');
@@ -968,6 +969,7 @@ function send(message) {
 }
 
 function stop() {
+  stopPortalDaemon();
   if (proactiveRefreshTimer) {
     clearTimeout(proactiveRefreshTimer);
     proactiveRefreshTimer = null;
@@ -1333,7 +1335,13 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_desktop_settings_menu_item: 'Desktop settings',
     linux_tray_devtools: 'Open DevTools',
     linux_tray_disable_all_scripts: 'Disable all scripts',
-    linux_capture_entire_screen: 'Entire screen',
+    linux_capture_entire_screen: 'Entire screen (live)',
+    linux_capture_current_monitor: 'Current display (live)',
+    linux_capture_region: 'Select region (Spectacle)',
+    linux_capture_pick_window: 'Choose window or screen (Wayland)',
+    linux_capture_switch_window: 'Change shared window (Wayland)',
+    linux_capture_active_window: 'Shared window (live)',
+    linux_capture_active_screen: 'Shared screen (live)',
     linux_capture_shared_source: 'Shared screen or window',
   },
   zh_CN: {
@@ -1365,7 +1373,13 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_desktop_settings_menu_item: '桌面版设置',
     linux_tray_devtools: '打开开发者工具',
     linux_tray_disable_all_scripts: '禁用全部脚本',
-    linux_capture_entire_screen: '整个屏幕',
+    linux_capture_entire_screen: '整个屏幕（实时）',
+    linux_capture_current_monitor: '当前显示器（实时）',
+    linux_capture_region: '框选区域截图（Spectacle）',
+    linux_capture_pick_window: '选择指定窗口（系统持久共享）',
+    linux_capture_switch_window: '更换共享窗口（系统共享）',
+    linux_capture_active_window: '已共享窗口（实时）',
+    linux_capture_active_screen: '已共享屏幕（实时）',
     linux_capture_shared_source: '共享的屏幕或窗口',
   },
   zh_TW: {
@@ -1397,7 +1411,13 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_desktop_settings_menu_item: '桌面版設定',
     linux_tray_devtools: '開啟開發人員工具',
     linux_tray_disable_all_scripts: '停用全部腳本',
-    linux_capture_entire_screen: '整個螢幕',
+    linux_capture_entire_screen: '整個螢幕（即時）',
+    linux_capture_current_monitor: '目前顯示器（即時）',
+    linux_capture_region: '框選區域截圖（Spectacle）',
+    linux_capture_pick_window: '選擇指定視窗（系統持久共用）',
+    linux_capture_switch_window: '更換共用視窗（系統共用）',
+    linux_capture_active_window: '已共用視窗（即時）',
+    linux_capture_active_screen: '已共用螢幕（即時）',
     linux_capture_shared_source: '共用的螢幕或視窗',
   },
   ja: {
@@ -1429,7 +1449,13 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_desktop_settings_menu_item: 'デスクトップ設定',
     linux_tray_devtools: '開発者ツールを開く',
     linux_tray_disable_all_scripts: 'すべてのスクリプトを無効化',
-    linux_capture_entire_screen: '画面全体',
+    linux_capture_entire_screen: '画面全体（ライブ）',
+    linux_capture_current_monitor: '現在のディスプレイ（ライブ）',
+    linux_capture_region: '範囲を選択して撮影（Spectacle）',
+    linux_capture_pick_window: 'ウィンドウを選択（システム共有）',
+    linux_capture_switch_window: '共有ウィンドウを変更',
+    linux_capture_active_window: '共有中のウィンドウ（ライブ）',
+    linux_capture_active_screen: '共有中の画面（ライブ）',
     linux_capture_shared_source: '共有画面またはウィンドウ',
   },
   ko: {
@@ -1461,7 +1487,13 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_desktop_settings_menu_item: '데스크톱 설정',
     linux_tray_devtools: '개발자 도구 열기',
     linux_tray_disable_all_scripts: '모든 스크립트 비활성화',
-    linux_capture_entire_screen: '전체 화면',
+    linux_capture_entire_screen: '전체 화면(실시간)',
+    linux_capture_current_monitor: '현재 디스플레이(실시간)',
+    linux_capture_region: '영역 선택 캡처(Spectacle)',
+    linux_capture_pick_window: '창 선택(시스템 지속 공유)',
+    linux_capture_switch_window: '공유 창 변경',
+    linux_capture_active_window: '공유 중인 창(실시간)',
+    linux_capture_active_screen: '공유 중인 화면(실시간)',
     linux_capture_shared_source: '공유 화면 또는 창',
   },
 };
@@ -1816,10 +1848,131 @@ const WINDOW_CAPTURE_MAX_EDGE = 2560;
 const WINDOW_CAPTURE_FALLBACK_SIZE = {width: 1920, height: 1080};
 const WINDOW_CAPTURE_MAX_SOURCES = 50;
 const WAYLAND_CAPTURE_CACHE_MS = 15_000;
+const WAYLAND_FRESH_PREVIEW_MS = 3_000;
+const WAYLAND_LIST_CACHE_MS = 2_500;
+const WAYLAND_PORTAL_CANCEL_COOLDOWN_MS = 4_000;
 
 const captureSourceRegistry = new Map();
 let nextSyntheticSourceId = 900000;
 let windowCaptureInProgress = false;
+let listSourcesInFlight = null;
+let listSourcesCache = {ts: 0, items: null};
+let portalCancelUntilMs = 0;
+
+let spectaclePathCache = null;
+let grimPathCache = null;
+let portalHelperAvailableCache = null;
+const actionCardPngCache = new Map();
+
+let portalDaemonProc = null;
+let portalDaemonStdoutBuf = '';
+let portalDaemonNextReqId = 1;
+const portalDaemonPending = new Map();
+let activePortalSession = null; // { seq, nodeId, sourceType, width, height }
+let portalSessionSeq = 0;
+let portalQuitHookRegistered = false;
+
+function findExecutableOnPath(name) {
+  const candidates = [`/usr/bin/${name}`, `/usr/local/bin/${name}`];
+  const pathEnv = String(process.env.PATH || '');
+  for (const dir of pathEnv.split(':')) {
+    if (dir) candidates.push(path.join(dir, name));
+  }
+  for (const p of candidates) {
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      return p;
+    } catch {}
+  }
+  return '';
+}
+
+function getSpectaclePath() {
+  if (spectaclePathCache === null) {
+    spectaclePathCache = findExecutableOnPath('spectacle');
+  }
+  return spectaclePathCache;
+}
+
+function getGrimPath() {
+  if (grimPathCache === null) {
+    grimPathCache = findExecutableOnPath('grim');
+  }
+  return grimPathCache;
+}
+
+function portalHelperScriptPath() {
+  const candidates = [
+    path.join(__dirname, 'linux-wayland-screencast.py'),
+    path.join(__dirname, '..', 'src', 'linux-wayland-screencast.py'),
+    '/usr/lib/gemini-desktop/src/linux-wayland-screencast.py',
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return '';
+}
+
+function portalTokenFile() {
+  return path.join(stateDir(), 'wayland-screencast-token.json');
+}
+
+function loadPortalRestoreToken() {
+  try {
+    const raw = fs.readFileSync(portalTokenFile(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.restoreToken === 'string' ? parsed.restoreToken.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function savePortalRestoreToken(token) {
+  const trimmed = typeof token === 'string' ? token.trim() : '';
+  const file = portalTokenFile();
+  try {
+    if (!trimmed) {
+      fs.rmSync(file, {force: true});
+      return;
+    }
+    fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({restoreToken: trimmed, updatedAt: Date.now()}, null, 2) + '\n', {mode: 0o600});
+    fs.renameSync(tmp, file);
+  } catch {}
+}
+
+function execFilePromise(file, args, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, {timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024}, (err, stdout, stderr) => {
+      if (err) {
+        err.stderr = stderr;
+        reject(err);
+      } else {
+        resolve({stdout, stderr});
+      }
+    });
+  });
+}
+
+async function isPortalHelperAvailable() {
+  if (portalHelperAvailableCache !== null) return portalHelperAvailableCache;
+  const script = portalHelperScriptPath();
+  const py = findExecutableOnPath('python3');
+  if (!script || !py) {
+    portalHelperAvailableCache = false;
+    return false;
+  }
+  try {
+    await execFilePromise(py, [script, '--check'], 4000);
+    portalHelperAvailableCache = true;
+  } catch {
+    portalHelperAvailableCache = false;
+  }
+  return portalHelperAvailableCache;
+}
 
 function computeCaptureSize() {
   let maxW = 0;
@@ -1871,8 +2024,371 @@ function nativeImageToThumbnailDataUrl(img, maxW = WINDOW_THUMBNAIL_SIZE.width, 
   }
 }
 
+function pngBufferToCapturePair(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 64) return null;
+  let img;
+  try {
+    img = nativeImage.createFromBuffer(buf);
+  } catch {
+    return null;
+  }
+  if (!img || img.isEmpty()) return null;
+  const size = img.getSize();
+  if (!size || size.width <= 0 || size.height <= 0) return null;
+  const maxEdge = Math.max(size.width, size.height);
+  let fullImg = img;
+  if (maxEdge > WINDOW_CAPTURE_MAX_EDGE) {
+    const ratio = WINDOW_CAPTURE_MAX_EDGE / maxEdge;
+    fullImg = img.resize({
+      width: Math.max(1, Math.round(size.width * ratio)),
+      height: Math.max(1, Math.round(size.height * ratio)),
+    });
+  }
+  const fullDataUrl = maxEdge > WINDOW_CAPTURE_MAX_EDGE
+    ? nativeImageToDataUrl(fullImg)
+    : `data:image/png;base64,${buf.toString('base64')}`;
+  const thumbnailDataUrl = nativeImageToThumbnailDataUrl(fullImg, WINDOW_THUMBNAIL_SIZE.width, WINDOW_THUMBNAIL_SIZE.height);
+  if (!fullDataUrl || !thumbnailDataUrl) return null;
+  return {fullDataUrl, thumbnailDataUrl};
+}
+
+// Pure-Node RGBA -> PNG encoder for clean zero-dependency Wayland action card thumbnails.
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = PNG_CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function encodeRgbaToPngDataUrl(width, height, rgba) {
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const dst = y * (width * 4 + 1);
+    raw[dst] = 0;
+    rgba.copy(raw, dst + 1, y * width * 4, (y + 1) * width * 4);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const compressed = zlib.deflateSync(raw, {level: 6});
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const png = Buffer.concat([
+    sig,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', compressed),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return `data:image/png;base64,${png.toString('base64')}`;
+}
+
+function createActionCardPng(kind) {
+  if (actionCardPngCache.has(kind)) return actionCardPngCache.get(kind);
+  const W = 320;
+  const H = 180;
+  const buf = Buffer.alloc(W * H * 4);
+  const setPx = (x, y, r, g, b, a = 255) => {
+    if (x < 0 || x >= W || y < 0 || y >= H) return;
+    const i = (y * W + x) * 4;
+    buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = a;
+  };
+  const fillRect = (x0, y0, w, h, r, g, b) => {
+    for (let y = y0; y < y0 + h; y++) {
+      for (let x = x0; x < x0 + w; x++) setPx(x, y, r, g, b);
+    }
+  };
+  const strokeRect = (x0, y0, w, h, t, r, g, b) => {
+    fillRect(x0, y0, w, t, r, g, b);
+    fillRect(x0, y0 + h - t, w, t, r, g, b);
+    fillRect(x0, y0, t, h, r, g, b);
+    fillRect(x0 + w - t, y0, t, h, r, g, b);
+  };
+
+  // Subtle dark gradient background matching Gemini dark surface
+  for (let y = 0; y < H; y++) {
+    const shade = Math.round(24 + (y / H) * 8);
+    for (let x = 0; x < W; x++) setPx(x, y, shade, shade + 2, shade + 6);
+  }
+  strokeRect(2, 2, W - 4, H - 4, 2, 54, 58, 66);
+
+  if (kind === 'region') {
+    // Dashed selection frame + bright corner brackets + center crosshair
+    const rx = 86, ry = 38, rw = 148, rh = 104;
+    fillRect(rx, ry, rw, rh, 34, 42, 58);
+    for (let x = rx; x < rx + rw; x += 12) {
+      fillRect(x, ry, Math.min(7, rx + rw - x), 2, 138, 180, 248);
+      fillRect(x, ry + rh - 2, Math.min(7, rx + rw - x), 2, 138, 180, 248);
+    }
+    for (let y = ry; y < ry + rh; y += 12) {
+      fillRect(rx, y, 2, Math.min(7, ry + rh - y), 138, 180, 248);
+      fillRect(rx + rw - 2, y, 2, Math.min(7, ry + rh - y), 138, 180, 248);
+    }
+    // Corner handles
+    const c = 18;
+    fillRect(rx - 3, ry - 3, c, 4, 168, 199, 250);
+    fillRect(rx - 3, ry - 3, 4, c, 168, 199, 250);
+    fillRect(rx + rw - c + 3, ry - 3, c, 4, 168, 199, 250);
+    fillRect(rx + rw - 1, ry - 3, 4, c, 168, 199, 250);
+    fillRect(rx - 3, ry + rh - 1, c, 4, 168, 199, 250);
+    fillRect(rx - 3, ry + rh - c + 3, 4, c, 168, 199, 250);
+    fillRect(rx + rw - c + 3, ry + rh - 1, c, 4, 168, 199, 250);
+    fillRect(rx + rw - 1, ry + rh - c + 3, 4, c, 168, 199, 250);
+    // Center crosshair
+    fillRect(159, 76, 2, 28, 138, 180, 248);
+    fillRect(146, 89, 28, 2, 138, 180, 248);
+  } else {
+    // Layered desktop windows icon with live status accent
+    fillRect(72, 34, 128, 86, 40, 44, 52);
+    strokeRect(72, 34, 128, 86, 2, 86, 92, 104);
+    fillRect(74, 36, 124, 16, 52, 57, 68);
+
+    fillRect(114, 58, 136, 90, 32, 37, 46);
+    strokeRect(114, 58, 136, 90, 3, 138, 180, 248);
+    fillRect(117, 61, 130, 18, 46, 58, 78);
+    // Window control dots
+    fillRect(124, 68, 6, 6, 129, 201, 149);
+    fillRect(135, 68, 6, 6, 253, 214, 99);
+    fillRect(146, 68, 6, 6, 242, 139, 130);
+    // Inner content bars
+    fillRect(130, 92, 96, 8, 92, 108, 134);
+    fillRect(130, 108, 72, 8, 70, 82, 104);
+    fillRect(130, 124, 52, 8, 70, 82, 104);
+  }
+
+  const dataUrl = encodeRgbaToPngDataUrl(W, H, buf);
+  actionCardPngCache.set(kind, dataUrl);
+  return dataUrl;
+}
+
+async function captureWithSpectacle(mode) {
+  const bin = getSpectaclePath();
+  if (!bin) throw new Error('Spectacle is not installed.');
+  const tmpFile = path.join(os.tmpdir(), `gemini-spectacle-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`);
+  const flag = mode === 'region' ? '-r' : mode === 'current-monitor' ? '-m' : '-f';
+  const timeoutMs = mode === 'region' ? 120_000 : 8_000;
+  try {
+    await execFilePromise(bin, ['-b', '-n', flag, '-o', tmpFile], timeoutMs);
+    const buf = fs.readFileSync(tmpFile);
+    const pair = pngBufferToCapturePair(buf);
+    if (!pair) throw new Error('Spectacle returned an empty image.');
+    return pair;
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
+async function captureWithGrim() {
+  const bin = getGrimPath();
+  if (!bin) throw new Error('grim is not installed.');
+  const tmpFile = path.join(os.tmpdir(), `gemini-grim-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`);
+  try {
+    await execFilePromise(bin, [tmpFile], 8_000);
+    const buf = fs.readFileSync(tmpFile);
+    const pair = pngBufferToCapturePair(buf);
+    if (!pair) throw new Error('grim returned an empty image.');
+    return pair;
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
+function rejectAllPortalPending(err) {
+  for (const [, pending] of portalDaemonPending) {
+    clearTimeout(pending.timer);
+    pending.reject(err);
+  }
+  portalDaemonPending.clear();
+}
+
+function stopPortalDaemon() {
+  activePortalSession = null;
+  listSourcesCache = {ts: 0, items: null};
+  const proc = portalDaemonProc;
+  portalDaemonProc = null;
+  portalDaemonStdoutBuf = '';
+  rejectAllPortalPending(new Error('ScreenCast helper stopped.'));
+  if (!proc) return;
+  try {
+    proc.stdin?.write?.('{"cmd":"stop"}\n');
+    proc.stdin?.end?.();
+  } catch {}
+  try {
+    proc.kill('SIGTERM');
+  } catch {}
+}
+
+function ensurePortalDaemon() {
+  if (portalDaemonProc && !portalDaemonProc.killed && portalDaemonProc.exitCode === null) {
+    return portalDaemonProc;
+  }
+  const script = portalHelperScriptPath();
+  const py = findExecutableOnPath('python3');
+  if (!script || !py) {
+    throw new Error('Wayland ScreenCast helper is unavailable.');
+  }
+  if (!portalQuitHookRegistered && app && typeof app.once === 'function') {
+    portalQuitHookRegistered = true;
+    app.once('before-quit', () => stopPortalDaemon());
+  }
+  const proc = spawn(py, [script], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  portalDaemonProc = proc;
+  portalDaemonStdoutBuf = '';
+
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', chunk => {
+    portalDaemonStdoutBuf += chunk;
+    let nl;
+    while ((nl = portalDaemonStdoutBuf.indexOf('\n')) !== -1) {
+      const line = portalDaemonStdoutBuf.slice(0, nl).trim();
+      portalDaemonStdoutBuf = portalDaemonStdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      const pending = portalDaemonPending.get(msg.id);
+      if (pending) {
+        portalDaemonPending.delete(msg.id);
+        clearTimeout(pending.timer);
+        pending.resolve(msg);
+      }
+    }
+  });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', chunk => {
+    const text = String(chunk || '').trim();
+    if (text) console.warn('[linux] wayland-screencast:', text.slice(0, 300));
+  });
+  proc.on('exit', () => {
+    if (portalDaemonProc === proc) {
+      portalDaemonProc = null;
+      activePortalSession = null;
+      rejectAllPortalPending(new Error('ScreenCast helper exited.'));
+    }
+  });
+  proc.on('error', err => {
+    if (portalDaemonProc === proc) {
+      portalDaemonProc = null;
+      activePortalSession = null;
+      rejectAllPortalPending(err);
+    }
+  });
+  return proc;
+}
+
+function sendPortalCommand(payload, timeoutMs = 15_000) {
+  const proc = ensurePortalDaemon();
+  const id = portalDaemonNextReqId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      portalDaemonPending.delete(id);
+      reject(new Error(`ScreenCast command ${payload.cmd} timed out.`));
+    }, timeoutMs);
+    timer.unref?.();
+    portalDaemonPending.set(id, {resolve, reject, timer});
+    try {
+      proc.stdin.write(`${JSON.stringify({...payload, id})}\n`);
+    } catch (err) {
+      portalDaemonPending.delete(id);
+      clearTimeout(timer);
+      reject(err);
+    }
+  });
+}
+
+async function grabPortalFrame(nodeId) {
+  const tmpFile = path.join(os.tmpdir(), `gemini-pw-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`);
+  try {
+    const res = await sendPortalCommand({
+      cmd: 'grab',
+      node_id: nodeId || activePortalSession?.nodeId || 0,
+      out_path: tmpFile,
+      max_edge: WINDOW_CAPTURE_MAX_EDGE,
+      timeout_sec: 5.0,
+    }, 10_000);
+    if (!res || !res.ok) {
+      if (res?.session_closed) {
+        activePortalSession = null;
+        listSourcesCache = {ts: 0, items: null};
+      }
+      const err = new Error(res?.error || 'Failed to capture PipeWire frame.');
+      err.sessionClosed = Boolean(res?.session_closed);
+      throw err;
+    }
+    const buf = fs.readFileSync(tmpFile);
+    const pair = pngBufferToCapturePair(buf);
+    if (!pair) throw new Error('PipeWire capture produced an empty image.');
+    return pair;
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
+async function startPortalSession({forcePicker = false} = {}) {
+  const restoreToken = forcePicker ? '' : loadPortalRestoreToken();
+  const res = await sendPortalCommand({
+    cmd: 'start',
+    restore_token: restoreToken,
+    source_types: 3, // Monitor | Window
+    multiple: false,
+    persist_mode: 2, // Persist across sessions
+  }, 130_000);
+  if (!res || !res.ok) {
+    if (res?.canceled) {
+      portalCancelUntilMs = Date.now() + WAYLAND_PORTAL_CANCEL_COOLDOWN_MS;
+      const err = new Error('Screen sharing was canceled.');
+      err.canceled = true;
+      throw err;
+    }
+    throw new Error(res?.error || 'Failed to start Wayland ScreenCast session.');
+  }
+  const stream = Array.isArray(res.streams) && res.streams.length > 0 ? res.streams[0] : null;
+  if (!stream || !stream.node_id) {
+    throw new Error('Wayland ScreenCast returned no streams.');
+  }
+  if (res.restore_token) {
+    savePortalRestoreToken(res.restore_token);
+  }
+  portalSessionSeq++;
+  activePortalSession = {
+    seq: portalSessionSeq,
+    nodeId: Number(stream.node_id),
+    sourceType: Number(stream.source_type) || 0,
+    width: Number(stream.width) || 0,
+    height: Number(stream.height) || 0,
+  };
+  listSourcesCache = {ts: 0, items: null};
+  const pair = await grabPortalFrame(activePortalSession.nodeId);
+  return {session: activePortalSession, pair};
+}
+
+function captureMessages() {
+  return LINUX_SETTINGS_MESSAGES[resolveLocale()] || LINUX_SETTINGS_MESSAGES.en;
+}
+
 function defaultCaptureName(rawId, index) {
-  const dict = LINUX_SETTINGS_MESSAGES[resolveLocale()] || LINUX_SETTINGS_MESSAGES.en;
+  const dict = captureMessages();
   if (String(rawId || '').startsWith('screen:')) {
     return `${dict.linux_capture_entire_screen}${index > 0 ? ` ${index + 1}` : ''}`;
   }
@@ -1893,8 +2409,125 @@ function pruneCaptureRegistry(keepIds) {
   }
 }
 
-async function listWindowSources() {
+function registerSyntheticSource(entry, name, thumbnailDataUrl, appIconDataUrl = '') {
+  const exposedId = `window:${++nextSyntheticSourceId}:0`;
+  captureSourceRegistry.set(exposedId, entry);
+  return {
+    id: exposedId,
+    name,
+    thumbnailDataUrl,
+    ...(appIconDataUrl ? {appIconDataUrl} : {}),
+  };
+}
+
+async function listWindowSourcesInternal() {
+  const dict = captureMessages();
   const result = [];
+  const hasKdeSpectacle = Boolean(getSpectaclePath());
+  const hasWlGrim = !hasKdeSpectacle && Boolean(getGrimPath());
+  const hasPortal = await isPortalHelperAvailable();
+
+  // 1. If a persistent Portal window/screen session is already active, grab its live preview silently (zero popup).
+  if (activePortalSession && hasPortal) {
+    try {
+      const pair = await grabPortalFrame(activePortalSession.nodeId);
+      const activeName = activePortalSession.sourceType === 1
+        ? dict.linux_capture_active_screen
+        : dict.linux_capture_active_window;
+      result.push(registerSyntheticSource({
+        kind: 'portal-active',
+        nodeId: activePortalSession.nodeId,
+        sessionSeq: activePortalSession.seq,
+        fullDataUrl: pair.fullDataUrl,
+        capturedAtMs: Date.now(),
+        consumed: false,
+      }, activeName, pair.thumbnailDataUrl));
+    } catch (err) {
+      if (err?.sessionClosed) {
+        activePortalSession = null;
+      } else {
+        console.warn('[linux] window_capture: active portal preview failed:', err?.message || err);
+      }
+    }
+  }
+
+  // 2. KDE Plasma native zero-popup capture via spectacle (instant live preview + region selector).
+  if (hasKdeSpectacle) {
+    try {
+      const fullPair = await captureWithSpectacle('fullscreen');
+      result.push(registerSyntheticSource({
+        kind: 'spectacle-fullscreen',
+        fullDataUrl: fullPair.fullDataUrl,
+        capturedAtMs: Date.now(),
+        consumed: false,
+      }, dict.linux_capture_entire_screen, fullPair.thumbnailDataUrl));
+    } catch (err) {
+      console.warn('[linux] window_capture: spectacle fullscreen preview failed:', err?.message || err);
+    }
+
+    let displayCount = 1;
+    try { displayCount = screen.getAllDisplays().length; } catch {}
+    if (displayCount > 1) {
+      try {
+        const monPair = await captureWithSpectacle('current-monitor');
+        result.push(registerSyntheticSource({
+          kind: 'spectacle-monitor',
+          fullDataUrl: monPair.fullDataUrl,
+          capturedAtMs: Date.now(),
+          consumed: false,
+        }, dict.linux_capture_current_monitor, monPair.thumbnailDataUrl));
+      } catch (err) {
+        console.warn('[linux] window_capture: spectacle monitor preview failed:', err?.message || err);
+      }
+    }
+
+    result.push(registerSyntheticSource({
+      kind: 'spectacle-region',
+      fullDataUrl: '',
+      capturedAtMs: 0,
+      consumed: true,
+    }, dict.linux_capture_region, createActionCardPng('region')));
+  } else if (hasWlGrim) {
+    // Generic wlroots (Hyprland/Sway) zero-popup capture via grim.
+    try {
+      const fullPair = await captureWithGrim();
+      result.push(registerSyntheticSource({
+        kind: 'grim-fullscreen',
+        fullDataUrl: fullPair.fullDataUrl,
+        capturedAtMs: Date.now(),
+        consumed: false,
+      }, dict.linux_capture_entire_screen, fullPair.thumbnailDataUrl));
+    } catch (err) {
+      console.warn('[linux] window_capture: grim fullscreen preview failed:', err?.message || err);
+    }
+  }
+
+  // 3. On-demand persistent Portal picker card: NEVER pops up when listing; only prompts once when clicked.
+  if (hasPortal) {
+    const pickLabel = activePortalSession
+      ? dict.linux_capture_switch_window
+      : dict.linux_capture_pick_window;
+    result.push(registerSyntheticSource({
+      kind: 'portal-pick',
+      forcePicker: Boolean(activePortalSession),
+      boundSessionSeq: 0,
+      boundNodeId: 0,
+      fullDataUrl: '',
+      capturedAtMs: 0,
+      consumed: true,
+    }, pickLabel, createActionCardPng('portal')));
+  }
+
+  if (result.length > 0) {
+    pruneCaptureRegistry(new Set(result.map(item => item.id)));
+    return result;
+  }
+
+  // 4. Last-resort fallback (minimal Wayland without spectacle/grim/py-gst):
+  // guard desktopCapturer with cancel cooldown so polling cannot cause a popup storm.
+  if (Date.now() < portalCancelUntilMs) {
+    return [];
+  }
   let sources;
   try {
     sources = await desktopCapturer.getSources({
@@ -1903,35 +2536,30 @@ async function listWindowSources() {
       fetchWindowIcons: false,
     });
   } catch (err) {
+    portalCancelUntilMs = Date.now() + WAYLAND_PORTAL_CANCEL_COOLDOWN_MS;
     console.warn('[linux] window_capture: Wayland getSources failed:', err?.message || err);
+    return [];
+  }
+  if (!Array.isArray(sources) || sources.length === 0) {
+    portalCancelUntilMs = Date.now() + WAYLAND_PORTAL_CANCEL_COOLDOWN_MS;
     return [];
   }
 
   for (const src of sources) {
     const fullDataUrl = nativeImageToDataUrl(src.thumbnail);
-    if (!fullDataUrl) {
-      console.warn('[linux] window_capture: skipping Wayland source with empty thumbnail:', src.id, src.name);
-      continue;
-    }
+    if (!fullDataUrl) continue;
     const thumbnailDataUrl = nativeImageToThumbnailDataUrl(src.thumbnail, WINDOW_THUMBNAIL_SIZE.width, WINDOW_THUMBNAIL_SIZE.height);
     if (!thumbnailDataUrl) continue;
 
-    const exposedId = `window:${++nextSyntheticSourceId}:0`;
     const name = (typeof src.name === 'string' ? src.name.trim() : '') || defaultCaptureName(src.id, result.length);
     const appIconDataUrl = nativeImageToDataUrl(src.appIcon);
-
-    captureSourceRegistry.set(exposedId, {
+    result.push(registerSyntheticSource({
+      kind: 'desktop-capturer',
       rawId: src.id,
       fullDataUrl,
       capturedAtMs: Date.now(),
       consumed: false,
-    });
-    result.push({
-      id: exposedId,
-      name,
-      thumbnailDataUrl,
-      ...(appIconDataUrl ? {appIconDataUrl} : {}),
-    });
+    }, name, thumbnailDataUrl, appIconDataUrl));
     if (result.length >= WINDOW_CAPTURE_MAX_SOURCES) break;
   }
 
@@ -1939,6 +2567,24 @@ async function listWindowSources() {
     pruneCaptureRegistry(new Set(result.map(item => item.id)));
   }
   return result;
+}
+
+async function listWindowSources() {
+  if (listSourcesCache.items && Date.now() - listSourcesCache.ts < WAYLAND_LIST_CACHE_MS) {
+    return listSourcesCache.items;
+  }
+  if (listSourcesInFlight) return listSourcesInFlight;
+  listSourcesInFlight = listWindowSourcesInternal()
+    .then(items => {
+      if (Array.isArray(items) && items.length > 0) {
+        listSourcesCache = {ts: Date.now(), items};
+      }
+      return items;
+    })
+    .finally(() => {
+      listSourcesInFlight = null;
+    });
+  return listSourcesInFlight;
 }
 
 async function captureWindowSource(exposedId) {
@@ -1951,9 +2597,95 @@ async function captureWindowSource(exposedId) {
   }
   windowCaptureInProgress = true;
   try {
+    if (entry.kind === 'spectacle-fullscreen' || entry.kind === 'spectacle-monitor') {
+      if (entry.fullDataUrl && !entry.consumed && Date.now() - entry.capturedAtMs < WAYLAND_FRESH_PREVIEW_MS) {
+        entry.consumed = true;
+        return entry.fullDataUrl;
+      }
+      const mode = entry.kind === 'spectacle-monitor' ? 'current-monitor' : 'fullscreen';
+      const pair = await captureWithSpectacle(mode);
+      entry.fullDataUrl = pair.fullDataUrl;
+      entry.capturedAtMs = Date.now();
+      entry.consumed = true;
+      return pair.fullDataUrl;
+    }
+
+    if (entry.kind === 'spectacle-region') {
+      const pair = await captureWithSpectacle('region');
+      entry.fullDataUrl = pair.fullDataUrl;
+      entry.capturedAtMs = Date.now();
+      entry.consumed = true;
+      return pair.fullDataUrl;
+    }
+
+    if (entry.kind === 'grim-fullscreen') {
+      if (entry.fullDataUrl && !entry.consumed && Date.now() - entry.capturedAtMs < WAYLAND_FRESH_PREVIEW_MS) {
+        entry.consumed = true;
+        return entry.fullDataUrl;
+      }
+      const pair = await captureWithGrim();
+      entry.fullDataUrl = pair.fullDataUrl;
+      entry.capturedAtMs = Date.now();
+      entry.consumed = true;
+      return pair.fullDataUrl;
+    }
+
+    if (entry.kind === 'portal-active') {
+      if (entry.fullDataUrl && !entry.consumed && Date.now() - entry.capturedAtMs < WAYLAND_FRESH_PREVIEW_MS) {
+        entry.consumed = true;
+        return entry.fullDataUrl;
+      }
+      if (!activePortalSession || activePortalSession.seq !== entry.sessionSeq) {
+        const started = await startPortalSession({forcePicker: false});
+        entry.nodeId = started.session.nodeId;
+        entry.sessionSeq = started.session.seq;
+        entry.fullDataUrl = started.pair.fullDataUrl;
+        entry.capturedAtMs = Date.now();
+        entry.consumed = true;
+        return started.pair.fullDataUrl;
+      }
+      const pair = await grabPortalFrame(entry.nodeId);
+      entry.fullDataUrl = pair.fullDataUrl;
+      entry.capturedAtMs = Date.now();
+      entry.consumed = true;
+      return pair.fullDataUrl;
+    }
+
+    if (entry.kind === 'portal-pick') {
+      // Once this source card has been picked, subsequent captures reuse the persistent PipeWire stream silently!
+      if (entry.boundSessionSeq && activePortalSession && activePortalSession.seq === entry.boundSessionSeq) {
+        try {
+          const pair = await grabPortalFrame(entry.boundNodeId);
+          entry.fullDataUrl = pair.fullDataUrl;
+          entry.capturedAtMs = Date.now();
+          entry.consumed = true;
+          return pair.fullDataUrl;
+        } catch (err) {
+          if (!err?.sessionClosed) throw err;
+          entry.boundSessionSeq = 0;
+          entry.boundNodeId = 0;
+        }
+      }
+      if (Date.now() < portalCancelUntilMs) {
+        throw new Error('Screen sharing was canceled.');
+      }
+      const started = await startPortalSession({forcePicker: entry.forcePicker === true});
+      entry.boundSessionSeq = started.session.seq;
+      entry.boundNodeId = started.session.nodeId;
+      entry.forcePicker = false;
+      entry.fullDataUrl = started.pair.fullDataUrl;
+      entry.capturedAtMs = Date.now();
+      entry.consumed = true;
+      return started.pair.fullDataUrl;
+    }
+
+    // Legacy desktopCapturer fallback entry
     if (entry.fullDataUrl && (!entry.consumed || Date.now() - entry.capturedAtMs < WAYLAND_CAPTURE_CACHE_MS)) {
       entry.consumed = true;
       return entry.fullDataUrl;
+    }
+    if (Date.now() < portalCancelUntilMs) {
+      throw new Error('Screen sharing was canceled.');
     }
     let sources;
     try {
@@ -1963,6 +2695,7 @@ async function captureWindowSource(exposedId) {
         fetchWindowIcons: false,
       });
     } catch (err) {
+      portalCancelUntilMs = Date.now() + WAYLAND_PORTAL_CANCEL_COOLDOWN_MS;
       console.warn('[linux] window_capture: Wayland capture failed:', err?.message || err);
       throw new Error('Failed to capture window.');
     }
@@ -1971,6 +2704,7 @@ async function captureWindowSource(exposedId) {
       sources.find(s => nativeImageToDataUrl(s.thumbnail));
     const png = nativeImageToDataUrl(matched?.thumbnail);
     if (!png) {
+      portalCancelUntilMs = Date.now() + WAYLAND_PORTAL_CANCEL_COOLDOWN_MS;
       throw new Error('Window is no longer available.');
     }
     entry.fullDataUrl = png;
@@ -3317,6 +4051,8 @@ module.exports = {
   syncMinichatMouseEvents,
   listWindowSources,
   captureWindowSource,
+  stopPortalDaemon,
+  _createActionCardPng: createActionCardPng,
   getUsageSnapshot,
   reportUsageSnapshot,
   isInternalUsageWindow,
