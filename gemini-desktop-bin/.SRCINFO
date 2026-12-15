@@ -1,7 +1,7 @@
 pkgbase = gemini-desktop-linux
 	pkgdesc = Unofficial Linux port of the official Google Gemini desktop app
 	pkgver = 1.27.2
-	pkgrel = 13
+	pkgrel = 14
 	url = https://github.com/xxnuo/gemini-desktop-linux
 	arch = x86_64
 	license = LicenseRef-proprietary

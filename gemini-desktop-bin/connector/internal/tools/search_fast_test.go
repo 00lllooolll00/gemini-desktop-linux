@@ -219,3 +219,82 @@ func TestReplaceAndMultiReplaceReturnUpdatedLineInfo(t *testing.T) {
 		t.Fatalf("unexpected range[1]: %#v", ranges[1])
 	}
 }
+
+func TestFolderStoreDefaultDirsExistingAccountAndDismissal(t *testing.T) {
+	stateDir := t.TempDir()
+	existingDir := t.TempDir()
+	defaultDir := t.TempDir()
+	canonDefault, err := ResolveCanonical(defaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First create an existing account without defaultDirs, mounting only existingDir.
+	fs1, err := NewFolderStore(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs1.SetActiveAccount("acct-legacy", "")
+	if _, _, err := fs1.MountFolder(existingDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reload store with defaultDir enabled: existing account should automatically include defaultDir.
+	fs2, err := NewFolderStore(stateDir, []string{defaultDir}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs2.SetActiveAccount("acct-legacy", "")
+	mounted, _, _, _, err := fs2.ListFolders("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDefault := false
+	for _, e := range mounted {
+		if e.Path == canonDefault {
+			foundDefault = true
+			break
+		}
+	}
+	if !foundDefault {
+		t.Fatalf("expected existing account to auto-mount defaultDir %s, got %#v", canonDefault, mounted)
+	}
+	if got := fs2.ChatFolders("acct-legacy", "chat-new"); len(got) != 1 || got[0] != canonDefault {
+		t.Fatalf("expected ChatFolders fallback to defaultDir, got %#v", got)
+	}
+
+	// Unmounting defaultDir should remember dismissal across reloads.
+	if status, _, err := fs2.UnmountFolder(defaultDir); err != nil || status != StatusUnmounted {
+		t.Fatalf("UnmountFolder failed: status=%s err=%v", status, err)
+	}
+	fs3, err := NewFolderStore(stateDir, []string{defaultDir}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs3.SetActiveAccount("acct-legacy", "")
+	mounted3, _, _, _, err := fs3.ListFolders("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range mounted3 {
+		if e.Path == canonDefault {
+			t.Fatalf("expected dismissed defaultDir not to reappear after reload, got %#v", mounted3)
+		}
+	}
+	if got := fs3.ChatFolders("acct-legacy", "chat-new"); len(got) != 0 {
+		t.Fatalf("expected dismissed defaultDir not used in ChatFolders fallback, got %#v", got)
+	}
+
+	// Explicitly mounting defaultDir again should clear the dismissal.
+	if _, _, err := fs3.MountFolder(defaultDir); err != nil {
+		t.Fatal(err)
+	}
+	fs4, err := NewFolderStore(stateDir, []string{defaultDir}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs4.SetActiveAccount("acct-legacy", "")
+	if got := fs4.ChatFolders("acct-legacy", "chat-new"); len(got) != 1 || got[0] != canonDefault {
+		t.Fatalf("expected re-mounted defaultDir to work again, got %#v", got)
+	}
+}

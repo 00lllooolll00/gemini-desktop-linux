@@ -463,3 +463,40 @@ test('default model persists, merges known models, and respects GEMINI_DEFAULT_M
   assert.equal(linuxEnv.getDefaultModelState().model, 'Pro');
   assert.equal(linuxEnv.getDefaultModelState().envForced, true);
 });
+
+test('default task folder defaults to /tmp, respects manual draft override and GEMINI_DEFAULT_TASK_FOLDER', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const customDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-default-dir-'));
+  t.after(() => { fs.rmSync(customDir, {recursive: true, force: true}); });
+  const canonTmp = fs.realpathSync('/tmp');
+  const canonCustom = fs.realpathSync(customDir);
+
+  const linux = loadLinuxWithMockElectron(t, {GEMINI_DEFAULT_TASK_FOLDER: undefined});
+  assert.equal(linux.defaultTaskFolder(), canonTmp);
+  assert.deepEqual(linux.connectorWorkingDirArgs(), [`--working_dir=${canonTmp}`]);
+
+  const mounted = [{path: '/home/user/proj', name: 'proj'}, {path: canonTmp, name: 'tmp'}];
+  assert.equal(linux.resolveDefaultDraftFolder(42, mounted), canonTmp);
+  assert.equal(linux.resolveDefaultDraftFolder(42, [{path: '/home/user/proj', name: 'proj'}]), '');
+
+  linux.markDraftDefaultFolderCustomized(42);
+  assert.equal(linux.resolveDefaultDraftFolder(42, mounted), '');
+  assert.equal(linux.resolveDefaultDraftFolder(99, mounted), canonTmp);
+
+  linux.resetDraftDefaultFolder(42);
+  assert.equal(linux.resolveDefaultDraftFolder(42, mounted), canonTmp);
+
+  linux.markDraftDefaultFolderCustomized(42);
+  linux.resetAllDraftDefaultFolders();
+  assert.equal(linux.resolveDefaultDraftFolder(42, mounted), canonTmp);
+
+  const linuxOff = loadLinuxWithMockElectron(t, {GEMINI_DEFAULT_TASK_FOLDER: 'off'});
+  assert.equal(linuxOff.defaultTaskFolder(), '');
+  assert.deepEqual(linuxOff.connectorWorkingDirArgs(), []);
+  assert.equal(linuxOff.resolveDefaultDraftFolder(1, mounted), '');
+
+  const linuxCustom = loadLinuxWithMockElectron(t, {GEMINI_DEFAULT_TASK_FOLDER: customDir});
+  assert.equal(linuxCustom.defaultTaskFolder(), canonCustom);
+  assert.deepEqual(linuxCustom.connectorWorkingDirArgs(), [`--working_dir=${canonCustom}`]);
+});

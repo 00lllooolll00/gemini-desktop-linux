@@ -3206,6 +3206,60 @@ async function saveMcpImage(fileName, customBaseDir) {
   }
 }
 
+const draftDefaultFolderCustomized = new Set();
+
+function defaultTaskFolder() {
+  const raw = process.env.GEMINI_DEFAULT_TASK_FOLDER;
+  let candidate = '/tmp';
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const lower = trimmed.toLowerCase();
+    if (!trimmed || lower === 'none' || lower === 'off' || lower === 'false' || lower === '0') {
+      return '';
+    }
+    candidate = trimmed;
+  }
+  try {
+    const resolved = fs.realpathSync(candidate);
+    if (fs.statSync(resolved).isDirectory()) return resolved;
+  } catch {}
+  return '';
+}
+
+function connectorWorkingDirArgs() {
+  const dir = defaultTaskFolder();
+  return dir ? [`--working_dir=${dir}`] : [];
+}
+
+function resolveDefaultDraftFolder(webContentsId, mountedList) {
+  if (draftDefaultFolderCustomized.has(webContentsId)) return '';
+  const defDir = defaultTaskFolder();
+  if (!defDir || !Array.isArray(mountedList)) return '';
+  const normDef = defDir.replace(/\/+$/, '') || '/';
+  const match = mountedList.find(entry => {
+    const p = typeof entry?.path === 'string' ? entry.path.trim() : '';
+    if (!p) return false;
+    return (p.replace(/\/+$/, '') || '/') === normDef;
+  });
+  return match ? match.path : '';
+}
+
+function markDraftDefaultFolderCustomized(webContentsId) {
+  if (webContentsId !== undefined && webContentsId !== null) {
+    draftDefaultFolderCustomized.add(webContentsId);
+  }
+}
+
+function resetDraftDefaultFolder(webContentsId) {
+  if (webContentsId !== undefined && webContentsId !== null) {
+    draftDefaultFolderCustomized.delete(webContentsId);
+  }
+}
+
+function resetAllDraftDefaultFolders() {
+  draftDefaultFolderCustomized.clear();
+}
+
 module.exports = {
   start,
   send,
@@ -3224,6 +3278,12 @@ module.exports = {
   connectorLogPath,
   connectorSocketPath,
   connectorPath,
+  defaultTaskFolder,
+  connectorWorkingDirArgs,
+  resolveDefaultDraftFolder,
+  markDraftDefaultFolderCustomized,
+  resetDraftDefaultFolder,
+  resetAllDraftDefaultFolders,
   autostartStatus,
   updates,
   openSettings,

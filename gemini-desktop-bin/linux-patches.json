@@ -544,7 +544,7 @@
         "stopBy": "end"
       }
     },
-    "fix": "[...$T !== null ? [`--env=${$T}`] : [], `--parent_pid=${$FN.getPid()}`, `--session_pipe=${require(\"./linux.cjs\").connectorSocketPath()}`]"
+    "fix": "[...$T !== null ? [`--env=${$T}`] : [], `--parent_pid=${$FN.getPid()}`, `--session_pipe=${require(\"./linux.cjs\").connectorSocketPath()}`, ...require(\"./linux.cjs\").connectorWorkingDirArgs()]"
   },
   {
     "id": "linux-connector-always-spawnable",
@@ -1368,5 +1368,94 @@
       }
     },
     "fix": "if ($CC || $FP() || $E1() || require(\"./linux.cjs\").isInternalUsageWindow($T) || !$T || $T === $A || $T === $YR() || $T === $RN()) return;"
+  },
+  {
+    "id": "linux-default-draft-folder-list",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "async function $FN($T, $E) { if ($NM($T), $E === \"\" || $E === void 0) { let $R = $OK($T.id), $O = await $ZF(\"\"); $$$HEAD let $S = $PT.get($T.id); if (!$S || $S.size === 0) return $AM($O, []); $$$TAIL } let $N = $PO($E); if ($N === null) return { mounted: [], attached: [] }; $VF($T.id, $N); $$$REST }"
+    },
+    "fix": "async function $FN($T, $E) { if ($NM($T), $E === \"\" || $E === void 0) { let $R = $OK($T.id), $O = await $ZF(\"\"); $$$HEAD let $S = $PT.get($T.id); if (!$S || $S.size === 0) { let _def = require(\"./linux.cjs\").resolveDefaultDraftFolder($T.id, $O.mounted); if (_def) { $S = new Set([_def]); $PT.set($T.id, $S); } else return $AM($O, []); } $$$TAIL } let $N = $PO($E); if ($N === null) return { mounted: [], attached: [] }; require(\"./linux.cjs\").resetDraftDefaultFolder($T.id); $VF($T.id, $N); $$$REST }"
+  },
+  {
+    "id": "linux-default-draft-folder-attach-detach",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "pattern": "let $D = $U ? $U.path : $N, $P = $PT.get($T.id);",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {"pattern": "\"NOT_ATTACHED\"", "stopBy": "end"},
+        "stopBy": "end"
+      }
+    },
+    "fix": "require(\"./linux.cjs\").markDraftDefaultFolderCustomized($T.id); let $D = $U ? $U.path : $N, $P = $PT.get($T.id);"
+  },
+  {
+    "id": "linux-default-draft-folder-pick",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "pattern": "let $C = $PT.get($T.id);",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {"pattern": "\"Native folder picker failed:\"", "stopBy": "end"},
+        "stopBy": "end"
+      }
+    },
+    "fix": "require(\"./linux.cjs\").markDraftDefaultFolderCustomized($T.id); let $C = $PT.get($T.id);"
+  },
+  {
+    "id": "linux-default-draft-folder-reset-nav",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN($T) { $GF.delete($T), $PT.delete($T), $OM($T), $UU.delete($T) }"
+    },
+    "fix": "function $FN($T) { $GF.delete($T), $PT.delete($T), $OM($T), $UU.delete($T), require(\"./linux.cjs\").resetDraftDefaultFolder($T) }"
+  },
+  {
+    "id": "linux-default-draft-folder-reset-migrate",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "pattern": "$PT.delete($T.id);",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {"pattern": "\"Skipping draft migration; conversation already known\"", "stopBy": "end"},
+        "stopBy": "end"
+      }
+    },
+    "fix": "$PT.delete($T.id); require(\"./linux.cjs\").resetDraftDefaultFolder($T.id);"
+  },
+  {
+    "id": "linux-default-draft-folder-reset-minichat",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN($T) { $T.isDestroyed() || ($OM($T.id), $KO.delete($T.id), $PT.delete($T.id) && $AI(\"\", $T)) }"
+    },
+    "fix": "function $FN($T) { $T.isDestroyed() || ($OM($T.id), $KO.delete($T.id), require(\"./linux.cjs\").resetDraftDefaultFolder($T.id), $PT.delete($T.id) && $AI(\"\", $T)) }"
+  },
+  {
+    "id": "linux-default-draft-folder-reset-all",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { $PT.clear(), $KO.clear(), $GF.clear(), $DU.clear(), $UU.clear(), $AI(\"\") }"
+    },
+    "fix": "function $FN() { $PT.clear(), $KO.clear(), $GF.clear(), $DU.clear(), $UU.clear(), require(\"./linux.cjs\").resetAllDraftDefaultFolders(), $AI(\"\") }"
   }
 ]

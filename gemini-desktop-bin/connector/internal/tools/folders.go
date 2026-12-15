@@ -45,6 +45,7 @@ type folderStoreAccount struct {
 	AlertOnBackupFailure *bool               `json:"alertOnBackupFailure,omitempty"`
 	PendingPurge         bool                `json:"pendingPurge,omitempty"`
 	Mounted              []string            `json:"mounted,omitempty"`
+	DismissedDefaults    []string            `json:"dismissedDefaults,omitempty"`
 	ByChat               map[string][]string `json:"byChat,omitempty"`
 }
 
@@ -141,13 +142,18 @@ func (s *FolderStore) ensureAccountLocked(acct string) *folderStoreAccount {
 		a = &folderStoreAccount{
 			ByChat: make(map[string][]string),
 		}
-		for _, d := range s.defaultDirs {
-			a.Mounted = appendUnique(a.Mounted, d)
-		}
 		s.accounts[acct] = a
 	}
 	if a.ByChat == nil {
 		a.ByChat = make(map[string][]string)
+	}
+	if !a.PendingPurge {
+		for _, d := range s.defaultDirs {
+			if slices.Contains(a.DismissedDefaults, d) {
+				continue
+			}
+			a.Mounted = appendUnique(a.Mounted, d)
+		}
 	}
 	return a
 }
@@ -539,12 +545,17 @@ func (s *FolderStore) MountFolderWithOptions(chat, rawPath, confirmedPath string
 	s.mu.Lock()
 	a := s.ensureAccountLocked(s.activeAccount)
 	prevMounted := append([]string(nil), a.Mounted...)
+	prevDismissed := append([]string(nil), a.DismissedDefaults...)
 	prevChat, hadChat := a.ByChat[trimmedChat]
 	if hadChat {
 		prevChat = append([]string(nil), prevChat...)
 	}
 	alreadyMounted := slices.Contains(a.Mounted, canon)
 	changed := false
+	if nextDismissed, removedDismissed := removeItem(a.DismissedDefaults, canon); removedDismissed {
+		a.DismissedDefaults = nextDismissed
+		changed = true
+	}
 	if !alreadyMounted {
 		a.Mounted = append(a.Mounted, canon)
 		changed = true
@@ -561,6 +572,7 @@ func (s *FolderStore) MountFolderWithOptions(chat, rawPath, confirmedPath string
 	if changed {
 		if err := s.saveLocked(); err != nil {
 			a.Mounted = prevMounted
+			a.DismissedDefaults = prevDismissed
 			if trimmedChat != "" {
 				if hadChat {
 					a.ByChat[trimmedChat] = prevChat
@@ -605,11 +617,16 @@ func (s *FolderStore) AttachFolder(chat, rawPath string) (string, []string, erro
 	s.mu.Lock()
 	a := s.ensureAccountLocked(s.activeAccount)
 	prevMounted := append([]string(nil), a.Mounted...)
+	prevDismissed := append([]string(nil), a.DismissedDefaults...)
 	prevChat, hadChat := a.ByChat[chat]
 	if hadChat {
 		prevChat = append([]string(nil), prevChat...)
 	}
 	mountedChanged := false
+	if nextDismissed, removedDismissed := removeItem(a.DismissedDefaults, canon); removedDismissed {
+		a.DismissedDefaults = nextDismissed
+		mountedChanged = true
+	}
 	if !slices.Contains(a.Mounted, canon) {
 		a.Mounted = append(a.Mounted, canon)
 		mountedChanged = true
@@ -623,6 +640,7 @@ func (s *FolderStore) AttachFolder(chat, rawPath string) (string, []string, erro
 	if mountedChanged || !already {
 		if err := s.saveLocked(); err != nil {
 			a.Mounted = prevMounted
+			a.DismissedDefaults = prevDismissed
 			if hadChat {
 				a.ByChat[chat] = prevChat
 			} else {
@@ -702,6 +720,7 @@ func (s *FolderStore) UnmountFolder(rawPath string) (string, []ipc.FolderEntry, 
 	s.mu.Lock()
 	a := s.ensureAccountLocked(s.activeAccount)
 	prevMounted := append([]string(nil), a.Mounted...)
+	prevDismissed := append([]string(nil), a.DismissedDefaults...)
 	prevByChat := make(map[string][]string, len(a.ByChat))
 	for k, v := range a.ByChat {
 		prevByChat[k] = append([]string(nil), v...)
@@ -716,6 +735,10 @@ func (s *FolderStore) UnmountFolder(rawPath string) (string, []ipc.FolderEntry, 
 		nextMounted = append(nextMounted, p)
 	}
 	a.Mounted = nextMounted
+	if slices.Contains(s.defaultDirs, canon) && !slices.Contains(a.DismissedDefaults, canon) {
+		a.DismissedDefaults = append(a.DismissedDefaults, canon)
+		removed = true
+	}
 	var affected []string
 	for chat, list := range a.ByChat {
 		nextChat := make([]string, 0, len(list))
@@ -740,6 +763,7 @@ func (s *FolderStore) UnmountFolder(rawPath string) (string, []ipc.FolderEntry, 
 	if removed {
 		if err := s.saveLocked(); err != nil {
 			a.Mounted = prevMounted
+			a.DismissedDefaults = prevDismissed
 			a.ByChat = prevByChat
 			entries := toFolderEntries(prevMounted)
 			s.mu.Unlock()
@@ -798,7 +822,11 @@ func (s *FolderStore) ChatFolders(acct, chat string) []string {
 	if chat != "" && len(a.ByChat[chat]) > 0 {
 		dirs = append(dirs, a.ByChat[chat]...)
 	} else if len(s.defaultDirs) > 0 {
-		dirs = append(dirs, s.defaultDirs...)
+		for _, d := range s.defaultDirs {
+			if !slices.Contains(a.DismissedDefaults, d) {
+				dirs = append(dirs, d)
+			}
+		}
 	}
 	s.mu.Unlock()
 	return dirs
@@ -1113,6 +1141,20 @@ func appendUnique(list []string, item string) []string {
 		return list
 	}
 	return append(list, item)
+}
+
+func removeItem(list []string, target string) ([]string, bool) {
+	if !slices.Contains(list, target) {
+		return list, false
+	}
+	out := make([]string, 0, len(list)-1)
+	for _, item := range list {
+		if item == target {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, true
 }
 
 func (s *FolderStore) load() error {
