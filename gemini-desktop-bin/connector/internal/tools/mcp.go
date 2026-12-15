@@ -59,6 +59,30 @@ type McpServerConfig struct {
 	Description    string            `json:"description,omitempty"`
 	Disabled       bool              `json:"disabled,omitempty"`
 	TimeoutSeconds int               `json:"timeoutSeconds,omitempty"`
+	ToolPrefix     string            `json:"toolPrefix,omitempty"`
+	ExcludeTools   []string          `json:"excludeTools,omitempty"`
+}
+
+// McpServerOverride applies Gemini Desktop-only per-server overrides without modifying
+// a shared Antigravity mcp_config.json file.
+type McpServerOverride struct {
+	Disabled     *bool    `json:"disabled,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	ToolPrefix   string   `json:"toolPrefix,omitempty"`
+	ExcludeTools []string `json:"excludeTools,omitempty"`
+}
+
+// DefaultMcpOverridesPath returns $XDG_CONFIG_HOME/gemini-desktop/mcp-overrides.json
+// or ~/.config/gemini-desktop/mcp-overrides.json.
+func DefaultMcpOverridesPath() (string, error) {
+	if cfgHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); cfgHome != "" {
+		return filepath.Join(cfgHome, "gemini-desktop", "mcp-overrides.json"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", errors.New("cannot determine user config directory")
+	}
+	return filepath.Join(home, ".config", "gemini-desktop", "mcp-overrides.json"), nil
 }
 
 func (c McpServerConfig) remoteURL() string {
@@ -114,46 +138,80 @@ type mcpClientEntry struct {
 
 // McpManager manages MCP server connections cached per chat via the official MCP Go SDK.
 type McpManager struct {
-	configPath  string
-	envFilePath string
-	oauthStore  *mcpOAuthStore
-	imageStore  *mcpImageStore
-	log         *log.Logger
+	configPath    string
+	overridesPath string
+	envFilePath   string
+	oauthStore    *mcpOAuthStore
+	imageStore    *mcpImageStore
+	log           *log.Logger
 
-	mu          sync.Mutex
-	attachments *AttachmentManager
-	hasLoaded   bool
-	lastExists  bool
-	lastMod     time.Time
-	lastSize    int64
-	servers     map[string]McpServerConfig
-	clients     map[mcpClientKey]*mcpClientEntry
-	idleTTL     time.Duration
-	idleTimers  map[string]*time.Timer
+	mu                sync.Mutex
+	attachments       *AttachmentManager
+	hasLoaded         bool
+	lastExists        bool
+	lastMod           time.Time
+	lastSize          int64
+	lastOverrideExist bool
+	lastOverrideMod   time.Time
+	lastOverrideSize  int64
+	servers           map[string]McpServerConfig
+	clients           map[mcpClientKey]*mcpClientEntry
+	idleTTL           time.Duration
+	idleTimers        map[string]*time.Timer
 }
 
 // NewMcpManager creates an McpManager reading configPath (or DefaultMcpConfigPath when empty).
 func NewMcpManager(configPath string, logger *log.Logger) *McpManager {
-	if strings.TrimSpace(configPath) == "" {
+	trimmedCfg := strings.TrimSpace(configPath)
+	useDefaultOverrides := trimmedCfg == ""
+	if trimmedCfg == "" {
 		if p, err := DefaultMcpConfigPath(); err == nil {
-			configPath = p
+			trimmedCfg = p
+		}
+	} else {
+		if defP, err := DefaultMcpConfigPath(); err == nil && filepath.Clean(trimmedCfg) == filepath.Clean(defP) {
+			useDefaultOverrides = true
+		} else if agP, err := AntigravityMcpConfigPath(); err == nil && filepath.Clean(trimmedCfg) == filepath.Clean(agP) {
+			useDefaultOverrides = true
 		}
 	}
 	if logger == nil {
 		logger = log.Default()
 	}
 	envPath, _ := DefaultMcpEnvFilePath()
-	return &McpManager{
-		configPath:  strings.TrimSpace(configPath),
-		envFilePath: strings.TrimSpace(envPath),
-		oauthStore:  newMcpOAuthStore("", logger),
-		imageStore:  newMcpImageStore(""),
-		log:         logger,
-		servers:     make(map[string]McpServerConfig),
-		clients:     make(map[mcpClientKey]*mcpClientEntry),
-		idleTTL:     defaultMcpIdleTTL,
-		idleTimers:  make(map[string]*time.Timer),
+	overridesPath := ""
+	if useDefaultOverrides {
+		if p, err := DefaultMcpOverridesPath(); err == nil {
+			overridesPath = strings.TrimSpace(p)
+		}
 	}
+	return &McpManager{
+		configPath:    trimmedCfg,
+		overridesPath: overridesPath,
+		envFilePath:   strings.TrimSpace(envPath),
+		oauthStore:    newMcpOAuthStore("", logger),
+		imageStore:    newMcpImageStore(""),
+		log:           logger,
+		servers:       make(map[string]McpServerConfig),
+		clients:       make(map[mcpClientKey]*mcpClientEntry),
+		idleTTL:       defaultMcpIdleTTL,
+		idleTimers:    make(map[string]*time.Timer),
+	}
+}
+
+// SetOverridesPath configures an optional mcp-overrides.json path (used for per-server
+// toolPrefix / excludeTools overrides without touching shared Antigravity mcp_config.json).
+func (m *McpManager) SetOverridesPath(overridesPath string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.overridesPath = strings.TrimSpace(overridesPath)
+	m.hasLoaded = false
+	m.lastOverrideExist = false
+	m.lastOverrideMod = time.Time{}
+	m.lastOverrideSize = 0
+	m.mu.Unlock()
 }
 
 // SetStateDir configures where MCP OAuth tokens (mcp-oauth.json) and cached MCP preview images (mcp-images/) are persisted.
@@ -268,10 +326,22 @@ func (m *McpManager) SetConfigPath(configPath string) {
 		return
 	}
 	m.configPath = configPath
+	if defP, err := DefaultMcpConfigPath(); err == nil && filepath.Clean(configPath) == filepath.Clean(defP) {
+		if ov, oerr := DefaultMcpOverridesPath(); oerr == nil {
+			m.overridesPath = strings.TrimSpace(ov)
+		}
+	} else if agP, err := AntigravityMcpConfigPath(); err == nil && filepath.Clean(configPath) == filepath.Clean(agP) {
+		if ov, oerr := DefaultMcpOverridesPath(); oerr == nil {
+			m.overridesPath = strings.TrimSpace(ov)
+		}
+	}
 	m.hasLoaded = false
 	m.lastExists = false
 	m.lastMod = time.Time{}
 	m.lastSize = 0
+	m.lastOverrideExist = false
+	m.lastOverrideMod = time.Time{}
+	m.lastOverrideSize = 0
 	m.servers = make(map[string]McpServerConfig)
 	m.cancelAllIdleTimersLocked()
 	var toClose []*mcpClient
@@ -297,6 +367,76 @@ func configSignature(cfg McpServerConfig) string {
 	return string(b)
 }
 
+func loadMcpOverridesFile(filePath string) (map[string]McpServerOverride, error) {
+	if strings.TrimSpace(filePath) == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(bytesTrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	var wrapped struct {
+		Servers map[string]McpServerOverride `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && len(wrapped.Servers) > 0 {
+		return wrapped.Servers, nil
+	}
+	var flat map[string]McpServerOverride
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return nil, err
+	}
+	delete(flat, "mcpServers")
+	return flat, nil
+}
+
+func isMcpToolExcluded(rawToolName string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	lowerName := strings.ToLower(strings.TrimSpace(rawToolName))
+	if lowerName == "" {
+		return true
+	}
+	for _, rawPat := range patterns {
+		pat := strings.ToLower(strings.TrimSpace(rawPat))
+		if pat == "" {
+			continue
+		}
+		if pat == lowerName {
+			return true
+		}
+		if matched, err := path.Match(pat, lowerName); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+func exposedMcpToolName(rawToolName, prefix string) string {
+	p := strings.TrimSpace(prefix)
+	if p == "" || strings.HasPrefix(rawToolName, p) {
+		return rawToolName
+	}
+	return p + rawToolName
+}
+
+func resolveUpstreamMcpToolName(requestedName, prefix string) string {
+	p := strings.TrimSpace(prefix)
+	if p != "" && strings.HasPrefix(requestedName, p) {
+		trimmed := strings.TrimPrefix(requestedName, p)
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return requestedName
+}
+
 func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -304,6 +444,18 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 	if m.configPath == "" {
 		return map[string]McpServerConfig{}
 	}
+	ovExist := false
+	var ovMod time.Time
+	var ovSize int64
+	if m.overridesPath != "" {
+		if ovInfo, ovErr := os.Stat(m.overridesPath); ovErr == nil {
+			ovExist = true
+			ovMod = ovInfo.ModTime()
+			ovSize = ovInfo.Size()
+		}
+	}
+	ovUnchanged := ovExist == m.lastOverrideExist && (!ovExist || (ovMod.Equal(m.lastOverrideMod) && ovSize == m.lastOverrideSize))
+
 	info, err := os.Stat(m.configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -318,6 +470,9 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 			m.lastExists = false
 			m.lastMod = time.Time{}
 			m.lastSize = 0
+			m.lastOverrideExist = ovExist
+			m.lastOverrideMod = ovMod
+			m.lastOverrideSize = ovSize
 			m.servers = make(map[string]McpServerConfig)
 			closeMcpClientsAsync(toClose)
 			return map[string]McpServerConfig{}
@@ -326,7 +481,7 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 		return copyServerMap(m.servers)
 	}
 
-	if m.hasLoaded && m.lastExists && info.ModTime().Equal(m.lastMod) && info.Size() == m.lastSize {
+	if m.hasLoaded && m.lastExists && info.ModTime().Equal(m.lastMod) && info.Size() == m.lastSize && ovUnchanged {
 		return copyServerMap(m.servers)
 	}
 
@@ -344,6 +499,9 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 			m.lastExists = true
 			m.lastMod = info.ModTime()
 			m.lastSize = info.Size()
+			m.lastOverrideExist = ovExist
+			m.lastOverrideMod = ovMod
+			m.lastOverrideSize = ovSize
 			m.servers = make(map[string]McpServerConfig)
 			var toClose []*mcpClient
 			for k, ent := range m.clients {
@@ -355,14 +513,37 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 		}
 	}
 
+	overrides, ovErr := loadMcpOverridesFile(m.overridesPath)
+	if ovErr != nil {
+		m.log.Printf("[McpTools] Failed to parse MCP overrides %s: %v", m.overridesPath, ovErr)
+	}
+
 	next := make(map[string]McpServerConfig, len(cfg.Servers))
 	for name, srv := range cfg.Servers {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
+		if ov, ok := overrides[name]; ok {
+			if ov.Disabled != nil {
+				srv.Disabled = *ov.Disabled
+			}
+			if strings.TrimSpace(ov.Description) != "" {
+				srv.Description = ov.Description
+			}
+			if strings.TrimSpace(ov.ToolPrefix) != "" {
+				srv.ToolPrefix = strings.TrimSpace(ov.ToolPrefix)
+			}
+			if len(ov.ExcludeTools) > 0 {
+				srv.ExcludeTools = append(append([]string(nil), srv.ExcludeTools...), ov.ExcludeTools...)
+			}
+		}
 		next[name] = srv
 	}
+
+	m.lastOverrideExist = ovExist
+	m.lastOverrideMod = ovMod
+	m.lastOverrideSize = ovSize
 
 	var toClose []*mcpClient
 	for k, ent := range m.clients {
@@ -626,11 +807,11 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 
 		toolMaps := make([]map[string]any, 0, len(listed))
 		for _, td := range listed {
-			if td.Name == "" {
+			if td.Name == "" || isMcpToolExcluded(td.Name, srv.ExcludeTools) {
 				continue
 			}
 			tm := map[string]any{
-				"name": td.Name,
+				"name": exposedMcpToolName(td.Name, srv.ToolPrefix),
 				"toolAnnotations": map[string]any{
 					"destructiveHint": td.DestructiveHint,
 				},
@@ -725,7 +906,12 @@ func (m *McpManager) ExecuteTool(ctx context.Context, chatID, serverName, toolNa
 		return SoftError("Unknown MCP server: '%s'. Use list_mcp to see available servers.", serverName)
 	}
 
-	m.log.Printf("[McpTools] Calling '%s' on server '%s' (destructiveHint: %v)", toolName, serverName, destructiveHint)
+	upstreamToolName := resolveUpstreamMcpToolName(toolName, srv.ToolPrefix)
+	if isMcpToolExcluded(upstreamToolName, srv.ExcludeTools) {
+		return SoftError("MCP tool '%s' on server '%s' is excluded by configuration.", toolName, serverName)
+	}
+
+	m.log.Printf("[McpTools] Calling '%s' (upstream '%s') on server '%s' (destructiveHint: %v)", toolName, upstreamToolName, serverName, destructiveHint)
 
 	callCtx, cancel := context.WithTimeout(ctx, m.effectiveCallTimeout(srv))
 	defer cancel()
@@ -735,7 +921,7 @@ func (m *McpManager) ExecuteTool(ctx context.Context, chatID, serverName, toolNa
 		return SoftError("Failed to start MCP server '%s': %v", serverName, err)
 	}
 
-	output, atts, isErr, err := client.callTool(callCtx, m.getAttachments(), m.imageStore, chatID, serverName, toolName, args)
+	output, atts, isErr, err := client.callTool(callCtx, m.getAttachments(), m.imageStore, chatID, serverName, upstreamToolName, args)
 	if err != nil {
 		m.evictClient(chatID, serverName, client)
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {

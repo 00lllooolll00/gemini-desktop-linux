@@ -995,3 +995,69 @@ func TestMcpScheduleStopChatKeepsWarmAndExpiresWhenIdle(t *testing.T) {
 	}
 	t.Fatalf("expected idle MCP process pid=%d to terminate after idleTTL", pid1)
 }
+
+func TestMcpToolPrefixExcludeAndOverrides(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "mcp_config.json")
+	overridesPath := filepath.Join(cfgDir, "mcp-overrides.json")
+
+	writeMcpConfigFile(t, cfgPath, map[string]McpServerConfig{
+		"cua-driver": mockMcpServerEntry(t, "", "", nil, 0),
+	})
+
+	// Apply toolPrefix and excludeTools purely via mcp-overrides.json without touching mcp_config.json.
+	ovBody := `{
+  "mcpServers": {
+    "cua-driver": {
+      "toolPrefix": "cua_",
+      "excludeTools": ["err_*", "crash_tool"]
+    }
+  }
+}`
+	if err := os.WriteFile(overridesPath, []byte(ovBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
+	mgr.SetOverridesPath(overridesPath)
+	t.Cleanup(mgr.CloseAll)
+
+	res := mgr.ListServers(context.Background(), "chat-ov", "")
+	servers, _ := res["servers"].([]any)
+	if len(servers) != 1 {
+		t.Fatalf("expected 1 server, got %#v", res)
+	}
+	ent, _ := servers[0].(map[string]any)
+	toolList, _ := ent["tools"].([]map[string]any)
+	names := make(map[string]bool)
+	for _, tm := range toolList {
+		if n, _ := tm["name"].(string); n != "" {
+			names[n] = true
+		}
+	}
+	if !names["cua_echo"] {
+		t.Fatalf("expected prefixed tool cua_echo, got %#v", names)
+	}
+	if names["cua_err_tool"] || names["err_tool"] || names["cua_crash_tool"] || names["crash_tool"] {
+		t.Fatalf("expected excluded tools to be filtered out, got %#v", names)
+	}
+
+	// Execute using prefixed name -> strips prefix and reaches upstream "echo".
+	execRes := mgr.ExecuteTool(context.Background(), "chat-ov", "cua-driver", "cua_echo", map[string]any{"msg": "hello"}, false)
+	if execRes.Data["error"] != nil {
+		t.Fatalf("prefixed ExecuteTool failed: %#v", execRes.Data)
+	}
+	if execRes.Data["tool"] != "cua_echo" {
+		t.Fatalf("expected response tool name cua_echo, got %#v", execRes.Data)
+	}
+	if outStr, _ := execRes.Data["output"].(string); !strings.Contains(outStr, "echo:hello") {
+		t.Fatalf("unexpected prefixed output: %#v", execRes.Data)
+	}
+
+	// Execute an excluded tool -> blocked with SoftError.
+	blocked := mgr.ExecuteTool(context.Background(), "chat-ov", "cua-driver", "cua_err_tool", nil, false)
+	if errMsg, _ := blocked.Data["error"].(string); !strings.Contains(errMsg, "excluded") {
+		t.Fatalf("expected excluded error, got %#v", blocked.Data)
+	}
+}
