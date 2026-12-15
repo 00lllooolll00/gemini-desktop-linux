@@ -1457,5 +1457,20 @@
       "pattern": "function $FN() { $PT.clear(), $KO.clear(), $GF.clear(), $DU.clear(), $UU.clear(), $AI(\"\") }"
     },
     "fix": "function $FN() { $PT.clear(), $KO.clear(), $GF.clear(), $DU.clear(), $UU.clear(), require(\"./linux.cjs\").resetAllDraftDefaultFolders(), $AI(\"\") }"
+  },
+  {
+    "id": "linux-will-quit-finish",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "2"},
+    "rule": {
+      "pattern": "$F.app.quit()",
+      "inside": {
+        "kind": "call_expression",
+        "has": {"pattern": "\"Application will quit; cleaning up helper IPC\"", "stopBy": "end"},
+        "stopBy": "end"
+      }
+    },
+    "fix": "require(\"./linux.cjs\").finishQuit()"
   }
 ]

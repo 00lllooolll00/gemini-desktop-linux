@@ -82,10 +82,60 @@ let stcShortcut;
 let minichatShortcut;
 let shortcutState = {main: null, stc: null, minichat: null};
 let quitting = false;
+let quitCompleted = false;
+let quitWatchdogTimer = null;
+
+function clearQuitWatchdog() {
+  if (quitWatchdogTimer !== null) {
+    clearTimeout(quitWatchdogTimer);
+    quitWatchdogTimer = null;
+  }
+}
+
+function closeOrphanWebContents() {
+  try {
+    const list = typeof webContents?.getAllWebContents === 'function' ? webContents.getAllWebContents() : [];
+    for (const wc of list) {
+      if (!wc || wc.isDestroyed?.()) continue;
+      try {
+        wc.close?.({waitForBeforeUnload: false});
+      } catch {}
+    }
+  } catch {}
+}
+
+function armQuitWatchdog(delayMs = 1500) {
+  if (quitCompleted) return;
+  clearQuitWatchdog();
+  quitWatchdogTimer = setTimeout(() => {
+    quitWatchdogTimer = null;
+    if (quitCompleted) return;
+    closeOrphanWebContents();
+    try { app.exit?.(0); } catch { process.exit(0); }
+  }, delayMs);
+  quitWatchdogTimer.unref?.();
+}
+
+function finishQuit() {
+  if (quitCompleted) return;
+  quitting = true;
+  destroyActiveUsageWindows();
+  stopPortalDaemon();
+  closeOrphanWebContents();
+  try { app.quit?.(); } catch {}
+  armQuitWatchdog(150);
+}
 
 app.on('before-quit', () => {
   quitting = true;
   destroyActiveUsageWindows();
+});
+app.on('will-quit', () => {
+  armQuitWatchdog(1500);
+});
+app.on('quit', () => {
+  quitCompleted = true;
+  clearQuitWatchdog();
 });
 
 function addon() {
@@ -3998,6 +4048,7 @@ module.exports = {
   start,
   send,
   stop,
+  finishQuit,
   closeToTray,
   computeLayoutBounds,
   isWaylandSession,

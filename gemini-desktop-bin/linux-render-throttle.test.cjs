@@ -540,3 +540,58 @@ test('Wayland screen capture generates valid action card PNGs and avoids desktop
   }
   linux.stopPortalDaemon();
 });
+
+test('finishQuit closes orphan WebContents and falls back to app.exit(0) when second app.quit stalls', async t => {
+  const linuxPath = path.join(__dirname, 'linux.cjs');
+  const origLoad = Module._load;
+  const appEmitter = new EventEmitter();
+  let quitCalls = 0;
+  let exitCalls = 0;
+  let wcClosed = 0;
+  appEmitter.setDesktopName = () => {};
+  appEmitter.commandLine = {getSwitchValue: () => '', appendSwitch: () => {}, hasSwitch: () => false};
+  appEmitter.setPath = () => {};
+  appEmitter.getPath = () => '/tmp';
+  appEmitter.quit = () => { quitCalls++; };
+  appEmitter.exit = () => { exitCalls++; };
+
+  const mockElectron = {
+    app: appEmitter,
+    BaseWindow: {getAllWindows: () => []},
+    Menu: {buildFromTemplate: () => ({popup() {}})},
+    Tray: class {},
+    desktopCapturer: {getSources: async () => []},
+    globalShortcut: {register: () => true, unregister() {}, unregisterAll() {}, isRegistered: () => false},
+    nativeImage: {createFromPath: () => ({resize: () => ({})})},
+    screen: {getAllDisplays: () => []},
+    shell: {},
+    dialog: {},
+    webContents: {
+      getAllWebContents: () => [{
+        isDestroyed: () => false,
+        close: () => { wcClosed++; },
+      }],
+    },
+  };
+
+  delete require.cache[linuxPath];
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === 'electron') return mockElectron;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  let linux;
+  try {
+    linux = require(linuxPath);
+  } finally {
+    Module._load = origLoad;
+  }
+  t.after(() => { delete require.cache[linuxPath]; });
+
+  linux.finishQuit();
+  assert.equal(quitCalls, 1);
+  assert.equal(wcClosed, 1);
+  assert.equal(exitCalls, 0);
+
+  await new Promise(r => setTimeout(r, 250));
+  assert.equal(exitCalls, 1);
+});
