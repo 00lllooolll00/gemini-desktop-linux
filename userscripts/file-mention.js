@@ -10,7 +10,7 @@ const STYLE_ID = 'gdu-file-mention-style';
 const POPUP_ID = 'gdu-file-mention-popup';
 const SUPPRESS_CLASS = 'gdu-fm-suppress-native';
 const MODE_KEY = 'gemini-userscript:file-mention:path-mode';
-const DEBOUNCE_MS = 60;
+const DEBOUNCE_MS = 35;
 const SEARCH_LIMIT = 30;
 const TRIGGER_RE = /(?:^|[\s(\[{"'‘“，。！？：；、])@([^\s@]*)$/;
 
@@ -225,6 +225,17 @@ const CSS = `
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+#${POPUP_ID} mark.gdu-fm-hl {
+  background: rgba(26, 115, 232, 0.16);
+  color: #1a73e8;
+  border-radius: 2px;
+  padding: 0 1px;
+  font-weight: 600;
+}
+#${POPUP_ID}.gdu-dark mark.gdu-fm-hl {
+  background: rgba(138, 180, 248, 0.24);
+  color: #a8c7fa;
 }
 #${POPUP_ID} .gdu-fm-root {
   font-size: 11px;
@@ -461,6 +472,50 @@ function positionPopup() {
   popupEl.style.top = `${Math.round(top)}px`;
 }
 
+function appendHighlightedText(el, text, query) {
+  const str = String(text || '');
+  const q = String(query || '').trim().replace(/\\/g, '/').toLowerCase();
+  if (!q) {
+    el.textContent = str;
+    return;
+  }
+  const lower = str.toLowerCase();
+  const positions = new Set();
+  const directIdx = lower.indexOf(q);
+  if (directIdx !== -1) {
+    for (let i = directIdx; i < directIdx + q.length; i++) positions.add(i);
+  } else {
+    let qi = 0;
+    for (let i = 0; i < lower.length && qi < q.length; i++) {
+      if (lower[i] === q[qi]) {
+        positions.add(i);
+        qi++;
+      }
+    }
+    if (qi < q.length) positions.clear();
+  }
+  if (positions.size === 0) {
+    el.textContent = str;
+    return;
+  }
+  let i = 0;
+  while (i < str.length) {
+    const isHit = positions.has(i);
+    let j = i + 1;
+    while (j < str.length && positions.has(j) === isHit) j++;
+    const slice = str.slice(i, j);
+    if (isHit) {
+      const mark = document.createElement('mark');
+      mark.className = 'gdu-fm-hl';
+      mark.textContent = slice;
+      el.appendChild(mark);
+    } else {
+      el.appendChild(document.createTextNode(slice));
+    }
+    i = j;
+  }
+}
+
 function renderPopup() {
   if (!state.open) {
     popupEl.style.display = 'none';
@@ -535,14 +590,16 @@ function renderPopup() {
       const main = document.createElement('div');
       main.className = 'gdu-fm-main';
 
+      const activeQuery = state.trigger?.query || '';
       const nameEl = document.createElement('div');
       nameEl.className = 'gdu-fm-name';
-      nameEl.textContent = item.name;
+      appendHighlightedText(nameEl, item.name, activeQuery);
       main.appendChild(nameEl);
 
       const pathEl = document.createElement('div');
       pathEl.className = 'gdu-fm-path';
-      pathEl.textContent = state.pathMode === 'absolute' ? item.absPath : item.relPath;
+      const displayPath = state.pathMode === 'absolute' ? item.absPath : item.relPath;
+      appendHighlightedText(pathEl, displayPath, activeQuery);
       main.appendChild(pathEl);
 
       row.appendChild(main);

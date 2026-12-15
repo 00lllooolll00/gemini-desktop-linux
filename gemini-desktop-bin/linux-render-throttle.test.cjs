@@ -595,3 +595,74 @@ test('finishQuit closes orphan WebContents and falls back to app.exit(0) when se
   await new Promise(r => setTimeout(r, 250));
   assert.equal(exitCalls, 1);
 });
+
+test('searchConnectedFiles respects .gitignore, excludes noise, and ranks with fzf', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-fsearch-data-'));
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-fsearch-proj-'));
+  t.after(() => {
+    fs.rmSync(tmpData, {recursive: true, force: true});
+    fs.rmSync(tmpProj, {recursive: true, force: true});
+  });
+
+  // Create project structure with root & nested .gitignore (even without .git) + build noise
+  fs.mkdirSync(path.join(tmpProj, 'src', 'tools'), {recursive: true});
+  fs.mkdirSync(path.join(tmpProj, 'ignored_dir'), {recursive: true});
+  fs.mkdirSync(path.join(tmpProj, 'node_modules', 'pkg'), {recursive: true});
+  fs.mkdirSync(path.join(tmpProj, '.git'), {recursive: true});
+
+  fs.writeFileSync(path.join(tmpProj, '.gitignore'), 'ignored_dir/\n*.log\ngenerated.txt\n');
+  fs.writeFileSync(path.join(tmpProj, 'src', '.gitignore'), 'secret.local\n');
+  fs.writeFileSync(path.join(tmpProj, 'src', 'tools', 'search_fast.go'), 'package tools\n');
+  fs.writeFileSync(path.join(tmpProj, 'src', 'file-mention.js'), '// ok\n');
+  fs.writeFileSync(path.join(tmpProj, 'src', 'secret.local'), 'ignored nested\n');
+  fs.writeFileSync(path.join(tmpProj, 'ignored_dir', 'skip.go'), 'ignored dir\n');
+  fs.writeFileSync(path.join(tmpProj, 'app.log'), 'ignored log\n');
+  fs.writeFileSync(path.join(tmpProj, 'generated.txt'), 'ignored file\n');
+  fs.writeFileSync(path.join(tmpProj, 'main.o'), 'binary obj noise\n');
+  fs.writeFileSync(path.join(tmpProj, 'node_modules', 'pkg', 'index.js'), 'dep noise\n');
+  fs.writeFileSync(path.join(tmpProj, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+
+  const storeDir = path.join(tmpData, 'gemini-desktop');
+  fs.mkdirSync(storeDir, {recursive: true});
+  fs.writeFileSync(path.join(storeDir, 'connected_folders.json'), JSON.stringify({
+    version: 2,
+    accounts: {
+      acct1: {
+        mounted: [tmpProj],
+        byChat: {c_testchat: [tmpProj]},
+      },
+    },
+  }));
+
+  const linux = loadLinuxWithMockElectron(t, {XDG_DATA_HOME: tmpData});
+  const all = await linux.searchConnectedFiles({query: '', chatId: 'c_testchat', refresh: true});
+  assert.equal(all.ok, true);
+  assert.equal(all.scope, 'chat');
+  const rels = all.files.map(f => f.relPath);
+  assert.ok(rels.includes('src/tools/search_fast.go'), `expected search_fast.go in ${rels}`);
+  assert.ok(rels.includes('src/file-mention.js'), `expected file-mention.js in ${rels}`);
+  assert.ok(!rels.includes('ignored_dir/skip.go'), 'should exclude .gitignore directory');
+  assert.ok(!rels.includes('app.log'), 'should exclude .gitignore glob');
+  assert.ok(!rels.includes('generated.txt'), 'should exclude .gitignore file');
+  assert.ok(!rels.includes('src/secret.local'), 'should exclude nested .gitignore file');
+  assert.ok(!rels.includes('main.o'), 'should exclude compiled object noise');
+  assert.ok(!rels.includes('node_modules/pkg/index.js'), 'should exclude node_modules');
+  assert.ok(!rels.some(r => r.startsWith('.git/')), 'should exclude .git internals');
+
+  // Fuzzy query via fzf --scheme=path (or builtin fallback)
+  const fuzzy = await linux.searchConnectedFiles({query: 'sfgo', chatId: 'c_testchat'});
+  assert.equal(fuzzy.ok, true);
+  assert.equal(fuzzy.files[0]?.relPath, 'src/tools/search_fast.go');
+
+  // Leading-dash query must not be misparsed as a CLI flag
+  const dash = await linux.searchConnectedFiles({query: '-m', chatId: 'c_testchat'});
+  assert.equal(dash.ok, true);
+  assert.equal(dash.files[0]?.relPath, 'src/file-mention.js');
+
+  // Non-matching query returns empty cleanly (fzf exit code 1)
+  const none = await linux.searchConnectedFiles({query: 'zzzz_no_such_file', chatId: 'c_testchat'});
+  assert.equal(none.ok, true);
+  assert.equal(none.files.length, 0);
+});
