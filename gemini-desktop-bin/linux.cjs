@@ -3867,6 +3867,13 @@ function extractChatIdFromUrl(rawUrl) {
   }
 }
 
+function normalizeConnectorChatId(chatId) {
+  if (typeof chatId !== 'string') return '';
+  const clean = chatId.trim();
+  if (!clean) return '';
+  return clean.startsWith('c_') ? clean : `c_${clean}`;
+}
+
 function normalizeExistingFolders(rawList) {
   if (!Array.isArray(rawList) || rawList.length === 0) return [];
   const seen = new Set();
@@ -4469,6 +4476,7 @@ module.exports = {
   handleDraftInPageNavigation,
   resetAllDraftDefaultFolders,
   extractChatIdFromUrl,
+  normalizeConnectorChatId,
   autostartStatus,
   updates,
   openSettings,
