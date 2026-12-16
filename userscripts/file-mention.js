@@ -36,9 +36,9 @@ const I18N = {
     en: 'Refresh file list cache',
   },
   empty_no_folders: {
-    zh_CN: '暂无已连接目录。请先在输入框工具栏或「设置 → Tasks」中连接文件夹。',
-    zh_TW: '尚無已連線目錄。請先在輸入框工具列或「設定 → Tasks」中連線資料夾。',
-    en: 'No connected folders yet. Connect a folder from the chat toolbar or Settings → Tasks.',
+    zh_CN: '当前对话未选择本地文件夹。请先点击输入框下方文件夹按钮勾选目录。',
+    zh_TW: '目前對話未選擇本機資料夾。請先點擊輸入框下方資料夾按鈕勾選目錄。',
+    en: 'No local folder selected for this conversation. Select a folder from the toolbar below.',
   },
   empty_no_matches: {
     zh_CN: '未找到匹配的文件',

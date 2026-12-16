@@ -431,7 +431,7 @@
     "rule": {
       "pattern": "$F.ipcMain.on(\"gemini:open-conversation-subscribe\", ($E, $T) => { $$$BODY })"
     },
-    "fix": "$F.ipcMain.on(\"gemini:open-conversation-subscribe\", ($E, $T) => { $$$BODY }); $F.ipcMain.on(\"linux:get-desktop-settings-label\", (ev, lang) => { try { ev.returnValue = require(\"./linux.cjs\").desktopSettingsLabel(typeof lang === \"string\" ? lang : \"\"); } catch { ev.returnValue = \"Desktop settings\"; } }); $F.ipcMain.on(\"linux:open-settings\", ev => { try { if (!U(ev, Y) || !Yr(ev)) return; A && !A.isDestroyed() && Qi(A, ci() ?? void 0); } catch {} }); $F.ipcMain.handle(\"linux:get-usage\", async (ev, opts) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getUsageSnapshot(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.on(\"linux:report-usage\", (ev, snap) => { try { if (!U(ev, Y) || !Yr(ev)) return; require(\"./linux.cjs\").reportUsageSnapshot(snap, ev.sender?.getURL?.() || \"\"); } catch {} }); $F.ipcMain.handle(\"linux:search-connected-files\", async (ev, opts) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\", files: [], folders: []}; return require(\"./linux.cjs\").searchConnectedFiles(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.handle(\"linux:list-mcp-images\", async (ev, opts) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\", images: []}; return require(\"./linux.cjs\").listMcpImages(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.handle(\"linux:read-mcp-image\", async (ev, fileName) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").readMcpImage(fileName); }); $F.ipcMain.handle(\"linux:save-mcp-image\", async (ev, fileName) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveMcpImage(fileName); }); $F.ipcMain.handle(\"linux:get-default-model\", async ev => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getDefaultModelState(); }); $F.ipcMain.on(\"linux:report-known-models\", (ev, models) => { try { if (!U(ev, Y) || !Yr(ev)) return; require(\"./linux.cjs\").reportKnownModels(models); } catch {} })"
+    "fix": "$F.ipcMain.on(\"gemini:open-conversation-subscribe\", ($E, $T) => { $$$BODY }); $F.ipcMain.on(\"linux:get-desktop-settings-label\", (ev, lang) => { try { ev.returnValue = require(\"./linux.cjs\").desktopSettingsLabel(typeof lang === \"string\" ? lang : \"\"); } catch { ev.returnValue = \"Desktop settings\"; } }); $F.ipcMain.on(\"linux:open-settings\", ev => { try { if (!U(ev, Y) || !Yr(ev)) return; A && !A.isDestroyed() && Qi(A, ci() ?? void 0); } catch {} }); $F.ipcMain.handle(\"linux:get-usage\", async (ev, opts) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getUsageSnapshot(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.on(\"linux:report-usage\", (ev, snap) => { try { if (!U(ev, Y) || !Yr(ev)) return; require(\"./linux.cjs\").reportUsageSnapshot(snap, ev.sender?.getURL?.() || \"\"); } catch {} }); $F.ipcMain.handle(\"linux:search-connected-files\", async (ev, opts) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\", files: [], folders: []}; let _url = ev.sender?.getURL?.() || \"\"; let _cid = opts && typeof opts.chatId === \"string\" && opts.chatId.trim() ? opts.chatId.trim() : require(\"./linux.cjs\").extractChatIdFromUrl(_url); let _attached = null; try { let _lf = await A3(ev.sender, _cid || \"\"); if (_lf && Array.isArray(_lf.attached)) _attached = _lf.attached; } catch {} return require(\"./linux.cjs\").searchConnectedFiles(opts, _url, _attached); }); $F.ipcMain.handle(\"linux:list-mcp-images\", async (ev, opts) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\", images: []}; return require(\"./linux.cjs\").listMcpImages(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.handle(\"linux:read-mcp-image\", async (ev, fileName) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").readMcpImage(fileName); }); $F.ipcMain.handle(\"linux:save-mcp-image\", async (ev, fileName) => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveMcpImage(fileName); }); $F.ipcMain.handle(\"linux:get-default-model\", async ev => { if (!U(ev, Y) || !Yr(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getDefaultModelState(); }); $F.ipcMain.on(\"linux:report-known-models\", (ev, models) => { try { if (!U(ev, Y) || !Yr(ev)) return; require(\"./linux.cjs\").reportKnownModels(models); } catch {} })"
   },
   {
     "id": "linux-preload-desktop-settings-menu",
@@ -1388,7 +1388,7 @@
       "kind": "function_declaration",
       "pattern": "async function $FN($T, $E) { if ($NM($T), $E === \"\" || $E === void 0) { let $R = $OK($T.id), $O = await $ZF(\"\"); $$$HEAD let $S = $PT.get($T.id); if (!$S || $S.size === 0) return $AM($O, []); $$$TAIL } let $N = $PO($E); if ($N === null) return { mounted: [], attached: [] }; $VF($T.id, $N); $$$REST }"
     },
-    "fix": "async function $FN($T, $E) { if ($NM($T), $E === \"\" || $E === void 0) { let $R = $OK($T.id), $O = await $ZF(\"\"); $$$HEAD let $S = $PT.get($T.id); if (!$S || $S.size === 0) { let _def = require(\"./linux.cjs\").resolveDefaultDraftFolder($T.id, $O.mounted); if (_def) { $S = new Set([_def]); $PT.set($T.id, $S); } else return $AM($O, []); } $$$TAIL } let $N = $PO($E); if ($N === null) return { mounted: [], attached: [] }; require(\"./linux.cjs\").resetDraftDefaultFolder($T.id); $VF($T.id, $N); $$$REST }"
+    "fix": "async function $FN($T, $E) { if ($NM($T), $E === \"\" || $E === void 0) { let $R = $OK($T.id), $O = await $ZF(\"\"); $$$HEAD let $S = $PT.get($T.id); if (!$S || $S.size === 0) { let _def = require(\"./linux.cjs\").resolveDefaultDraftFolder($T.id, $O.mounted); if (_def) { $S = new Set([_def]); $PT.set($T.id, $S); } else return $AM($O, []); } $$$TAIL } let $N = $PO($E); if ($N === null) return { mounted: [], attached: [] }; require(\"./linux.cjs\").noteConversationLoaded($T.id, $N); require(\"./linux.cjs\").resetDraftDefaultFolder($T.id); $VF($T.id, $N); $$$REST }"
   },
   {
     "id": "linux-default-draft-folder-attach-detach",
@@ -1429,7 +1429,7 @@
       "kind": "function_declaration",
       "pattern": "function $FN($T) { $GF.delete($T), $PT.delete($T), $OM($T), $UU.delete($T) }"
     },
-    "fix": "function $FN($T) { $GF.delete($T), $PT.delete($T), $OM($T), $UU.delete($T), require(\"./linux.cjs\").resetDraftDefaultFolder($T) }"
+    "fix": "function $FN($T) { $GF.delete($T), $PT.delete($T), $OM($T), $UU.delete($T), require(\"./linux.cjs\").resetDraftDefaultFolder($T, !0) }"
   },
   {
     "id": "linux-default-draft-folder-reset-migrate",
@@ -1455,7 +1455,7 @@
       "kind": "function_declaration",
       "pattern": "function $FN($T) { $T.isDestroyed() || ($OM($T.id), $KO.delete($T.id), $SR.delete($T.id), $UR.delete($T.id), $PT.delete($T.id) && $AI(\"\", $T)) }"
     },
-    "fix": "function $FN($T) { $T.isDestroyed() || ($OM($T.id), $KO.delete($T.id), $SR.delete($T.id), $UR.delete($T.id), require(\"./linux.cjs\").resetDraftDefaultFolder($T.id), $PT.delete($T.id) && $AI(\"\", $T)) }"
+    "fix": "function $FN($T) { $T.isDestroyed() || ($OM($T.id), $KO.delete($T.id), $SR.delete($T.id), $UR.delete($T.id), require(\"./linux.cjs\").resetDraftDefaultFolder($T.id, !0), $PT.delete($T.id) && $AI(\"\", $T)) }"
   },
   {
     "id": "linux-default-draft-folder-reset-all",
@@ -1467,6 +1467,28 @@
       "pattern": "function $FN() { $PT.clear(), $KO.clear(), $SR.clear(), $UR.clear(), $GF.clear(), $DU.clear(), $UU.clear(), $AI(\"\") }"
     },
     "fix": "function $FN() { $PT.clear(), $KO.clear(), $SR.clear(), $UR.clear(), $GF.clear(), $DU.clear(), $UU.clear(), require(\"./linux.cjs\").resetAllDraftDefaultFolders(), $AI(\"\") }"
+  },
+  {
+    "id": "linux-default-draft-folder-in-page-nav",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "call_expression",
+      "pattern": "$T.on(\"did-navigate-in-page\", ($N, $I, $R) => { if ($R === !1) return; let $O = $UR.get($E); if (!$O || typeof $I != \"string\" || $LE($I)) return; $UR.delete($E); let $S = $DT.get($E); $S || ($S = new Set, $DT.set($E, $S)); for (let $A of $O) $GU($S, $A) || $S.add($A); $QN(\"\", $T) })"
+    },
+    "fix": "$T.on(\"did-navigate-in-page\", ($N, $I, $R) => { if ($R === !1) return; if (typeof $I == \"string\" && !$LE($I)) { let _nav = require(\"./linux.cjs\").handleDraftInPageNavigation($E, $I); if (_nav && _nav.enteredNewDraft && !$UR.get($E)) { $DT.delete($E); $QN(\"\", $T); setTimeout(() => { try { !$T.isDestroyed() && !require(\"./linux.cjs\").extractChatIdFromUrl($T.getURL()) && (!$DT.get($E) || $DT.get($E).size === 0) && $QN(\"\", $T); } catch {} }, 250); } } let $O = $UR.get($E); if (!$O || typeof $I != \"string\" || $LE($I)) return; $UR.delete($E); let $S = $DT.get($E); $S || ($S = new Set, $DT.set($E, $S)); for (let $A of $O) $GU($S, $A) || $S.add($A); $QN(\"\", $T); })"
+  },
+  {
+    "id": "linux-default-draft-folder-turn-start",
+    "language": "JavaScript",
+    "files": ["src/main.js"],
+    "metadata": {"expectedMatches": "1"},
+    "rule": {
+      "kind": "arrow_function",
+      "pattern": "($T, $E, $N) => { $N && !$CE($T.id, $E) && $CV($T.id), $N && $M3($T) ? $K3($T, $E) : $EH($T.id, $E) }"
+    },
+    "fix": "($T, $E, $N) => { require(\"./linux.cjs\").noteConversationLoaded($T.id, $E); $N && !$CE($T.id, $E) && ($CV($T.id), require(\"./linux.cjs\").resetDraftDefaultFolder($T.id)); $N && $M3($T) ? $K3($T, $E) : $EH($T.id, $E); }"
   },
   {
     "id": "linux-will-quit-finish",
