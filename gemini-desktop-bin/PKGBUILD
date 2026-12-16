@@ -1,12 +1,12 @@
 # Maintainer: xxnuo <alexcheery5@gmail.com>
 # Contributor: w
 # Gemini uses the system Electron runtime. The upstream application stays proprietary.
-pkgname=gemini-desktop-linux
-pkgver=1.27.2
-pkgrel=18
-pkgdesc='Unofficial Linux port of the official Google Gemini desktop app'
+pkgname=gemini-desktop-linux-custom
+pkgver=1.27.8
+pkgrel=1
+pkgdesc='Unofficial Linux port of the official Google Gemini desktop app (custom fork)'
 arch=('x86_64')
-url='https://github.com/xxnuo/gemini-desktop-linux'
+url='https://github.com/00lllooolll00/gemini-desktop-linux'
 license=('LicenseRef-proprietary' 'MIT')
 depends=('electron44' 'at-spi2-core' 'glib2' 'glibc' 'libgcc' 'bash' 'xdg-utils' 'hicolor-icon-theme')
 makedepends=('7zip' 'asar' 'ast-grep' 'cargo' 'git' 'go' 'nodejs')
@@ -16,15 +16,15 @@ optdepends=(
   'pipewire: screen sharing on Wayland'
   'libappindicator: tray icon support'
 )
-provides=('gemini-desktop')
-conflicts=('gemini-desktop' 'gemini-desktop-bin')
+provides=('gemini-desktop' 'gemini-desktop-linux')
+conflicts=('gemini-desktop' 'gemini-desktop-bin' 'gemini-desktop-linux')
 options=('!lto')
 source=(
-  "Gemini-${pkgver}.crx3::https://dl.google.com/release2/Google%20DeepMind/adpjpo2ppqr6kxrmhi5ixvddioqq_${pkgver}/-533dd80c-942a-4464-b6a9-2e59428d784e-_${pkgver}_all_adgjgb2hyxufhvkbrciodgwo4jvq.crx3"
-  "${pkgname}::git+https://github.com/xxnuo/gemini-desktop-linux.git#tag=v${pkgver}-${pkgrel}"
+  "Gemini-${pkgver}.crx3::https://dl.google.com/release2/Google%20DeepMind/i34oq7qf64m3rcwc4yzyvwy4g4_${pkgver}/-533dd80c-942a-4464-b6a9-2e59428d784e-_${pkgver}_all_cmibekepcjsvnrs6sf6ip4q5k4.crx3"
+  "${pkgname}::git+https://github.com/00lllooolll00/gemini-desktop-linux.git#tag=v${pkgver}-${pkgrel}"
 )
 noextract=("Gemini-${pkgver}.crx3")
-sha256sums=('e443312d9ae2abb62a8af7d613bf167febbc095d5d26db3554c5c47df8120e80'
+sha256sums=('96fecd4db43e4403a8120536ad3ef87ade65a63364a7e63af4ffefabd39b7278'
             'SKIP')
 
 prepare() {

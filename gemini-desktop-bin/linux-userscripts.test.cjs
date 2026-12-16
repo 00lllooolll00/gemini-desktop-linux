@@ -937,6 +937,7 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
     assert.ok(filenames.includes('wide-chat.js'));
     assert.ok(filenames.includes('export-chat.js'));
     assert.ok(filenames.includes('auto-allow-actions.js'));
+    assert.ok(filenames.includes('default-tasks-mode.js'));
 
     const messages = mgr.getState().messages;
     assert.ok(messages.btn_wrap_on && messages.btn_wrap_on.length > 0, `${locale} should define btn_wrap_on`);
@@ -953,6 +954,9 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
       if (s.filename === 'auto-allow-actions.js') {
         assert.equal(s.target, 'all');
         assert.match(s.description, /bottom-left toolbar|左下角/);
+      }
+      if (s.filename === 'default-tasks-mode.js') {
+        assert.equal(s.target, 'all');
       }
       const source = fs.readFileSync(path.join(realBuiltinDir, s.filename), 'utf8');
       const wrapped = userscripts.buildScriptCode({...s, source}, 'main', locale);
@@ -2076,4 +2080,234 @@ test('built-in export-chat.js skips streaming chat mutations and debounces menu 
   assert.ok(dynMenu.querySelector('#gdu-export-menu-item'), 'export menu item should be injected after debounce');
 
   wc._window.__geminiUserscripts.cleanupAll();
+});
+
+test('built-in default-tasks-mode.js switches main and minichat to Tasks mode, respects manual override, resets on route/minichat reset, skips streaming mutations, and cleans up', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+
+  function makeToggle(h) {
+    const chatBtn = h('button', {'aria-pressed': 'true'}, ['对话']);
+    const chatSeg = h('gem-segmented-button', {
+      'data-value': '0',
+      class: 'gem-segmented-button gem-segmented-button-selected',
+    }, [chatBtn]);
+    const tasksBtn = h('button', {'aria-pressed': 'false'}, ['任务']);
+    const tasksSeg = h('gem-segmented-button', {
+      'data-value': '40',
+      class: 'gem-segmented-button',
+    }, [tasksBtn]);
+
+    const selectMode = isTasks => {
+      chatBtn.setAttribute('aria-pressed', isTasks ? 'false' : 'true');
+      tasksBtn.setAttribute('aria-pressed', isTasks ? 'true' : 'false');
+      if (isTasks) {
+        chatSeg.classList.remove('gem-segmented-button-selected');
+        tasksSeg.classList.add('gem-segmented-button-selected');
+      } else {
+        tasksSeg.classList.remove('gem-segmented-button-selected');
+        chatSeg.classList.add('gem-segmented-button-selected');
+      }
+    };
+
+    let tasksClicks = 0;
+    tasksBtn.onClickHook = () => {
+      tasksClicks++;
+      selectMode(true);
+    };
+    chatBtn.onClickHook = () => {
+      selectMode(false);
+    };
+
+    const toggle = h('chat-spark-toggle', {}, [
+      h('gem-segmented-button-row', {}, [
+        h('div', {class: 'gem-segmented-button-row-channel'}, [chatSeg, tasksSeg]),
+      ]),
+    ]);
+
+    return {toggle, chatBtn, tasksBtn, chatSeg, tasksSeg, selectMode, getTasksClicks: () => tasksClicks};
+  }
+
+  function setupDomAndTimers(url, extraWin = {}) {
+    const {document, MiniElement, MiniText} = createMiniDomStub();
+    const h = (tag, attrs = {}, children = []) => {
+      const el = new MiniElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'class') el.className = v;
+        else if (k === 'id') el.id = v;
+        else el.setAttribute(k, v);
+      }
+      for (const c of children) {
+        el.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+      }
+      return el;
+    };
+
+    let observer = null;
+    let observerDisconnected = false;
+    class FakeMutationObserver {
+      constructor(cb) { this.cb = cb; observer = this; }
+      observe() {}
+      disconnect() { observerDisconnected = true; }
+    }
+
+    const winListeners = new Map();
+    const locationObj = {href: url};
+    const origQs = document.querySelector.bind(document);
+    let qsCalls = 0;
+    document.querySelector = sel => {
+      qsCalls++;
+      return origQs(sel);
+    };
+
+    return {
+      document,
+      h,
+      locationObj,
+      winListeners,
+      getObserver: () => observer,
+      isObserverDisconnected: () => observerDisconnected,
+      getQsCalls: () => qsCalls,
+      resetQsCalls: () => { qsCalls = 0; },
+      simulateUserClick(btn) {
+        for (const fn of [...(document._listeners.get('click') || [])]) {
+          fn({target: btn});
+        }
+        btn.click();
+      },
+      ctxProps: {
+        document,
+        location: locationObj,
+        MutationObserver: FakeMutationObserver,
+        addEventListener(type, fn) {
+          if (!winListeners.has(type)) winListeners.set(type, new Set());
+          winListeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+          winListeners.get(type)?.delete(fn);
+        },
+        ...extraWin,
+      },
+    };
+  }
+
+  // 1. Main window (/app): auto-switch, fast streaming no-op, manual override, SPA route reset
+  {
+    const {env} = makeTempEnv(t);
+    const appEmitter = new EventEmitter();
+    appEmitter.getLocale = () => 'zh_CN';
+    const mgr = userscripts._createManagerForTests({
+      env,
+      builtinDir: realBuiltinDir,
+      electron: {app: appEmitter},
+      console: {log() {}, warn() {}, error() {}},
+    });
+    mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['default-tasks-mode.js']});
+
+    const wc = makeVmWebContents('https://gemini.google.com/app');
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+    const dom = setupDomAndTimers('https://gemini.google.com/app');
+    const first = makeToggle(dom.h);
+    dom.document.body.appendChild(first.toggle);
+    Object.assign(wc._ctx, dom.ctxProps);
+
+    await mgr.injectIntoWebContents(wc);
+    await new Promise(r => setTimeout(r, 120));
+
+    assert.equal(first.getTasksClicks(), 1);
+    assert.equal(first.tasksBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(first.chatBtn.getAttribute('aria-pressed'), 'false');
+
+    // Streaming DOM mutations while handled must perform zero querySelector scans
+    dom.resetQsCalls();
+    const streamSpan = dom.h('span', {}, ['streaming']);
+    dom.document.body.appendChild(streamSpan);
+    dom.getObserver().cb([{type: 'childList', target: dom.document.body, addedNodes: [streamSpan]}]);
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(dom.getQsCalls(), 0, 'streaming mutations must short-circuit without querySelector');
+    assert.equal(first.getTasksClicks(), 1);
+
+    // User manually switches back to Chat mode -> must not auto-revert
+    dom.simulateUserClick(first.chatBtn);
+    assert.equal(first.chatBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(first.tasksBtn.getAttribute('aria-pressed'), 'false');
+    dom.getObserver().cb([{type: 'childList', target: dom.document.body, addedNodes: []}]);
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(first.chatBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(first.getTasksClicks(), 1);
+
+    // SPA navigation to new conversation (/app/conv-1 -> /app) resets session and switches again
+    dom.locationObj.href = 'https://gemini.google.com/app/conv-1';
+    for (const fn of [...(dom.winListeners.get('popstate') || [])]) fn();
+    first.selectMode(false);
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(first.tasksBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(first.getTasksClicks(), 2);
+
+    wc._window.__geminiUserscripts.cleanupAll();
+    assert.equal(dom.isObserverDisconnected(), true);
+    assert.equal(dom.document._listeners.get('click')?.size || 0, 0);
+    assert.equal(dom.winListeners.get('popstate')?.size || 0, 0);
+  }
+
+  // 2. Mini Chat (/mini): auto-switch, keep manual override across onMiniChatShown, re-apply on onResetMiniChat
+  {
+    const {env} = makeTempEnv(t);
+    const appEmitter = new EventEmitter();
+    appEmitter.getLocale = () => 'zh_CN';
+    const mgr = userscripts._createManagerForTests({
+      env,
+      builtinDir: realBuiltinDir,
+      electron: {app: appEmitter},
+      console: {log() {}, warn() {}, error() {}},
+    });
+    mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['default-tasks-mode.js']});
+
+    const wc = makeVmWebContents('https://gemini.google.com/mini');
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+    let resetCb = null;
+    let shownCb = null;
+    let unsubResetCalled = 0;
+    let unsubShownCalled = 0;
+    const dom = setupDomAndTimers('https://gemini.google.com/mini', {
+      geminiNative: {
+        onResetMiniChat(cb) {
+          resetCb = cb;
+          return () => { unsubResetCalled++; };
+        },
+        onMiniChatShown(cb) {
+          shownCb = cb;
+          return () => { unsubShownCalled++; };
+        },
+      },
+    });
+    const mini = makeToggle(dom.h);
+    dom.document.body.appendChild(mini.toggle);
+    Object.assign(wc._ctx, dom.ctxProps);
+
+    await mgr.injectIntoWebContents(wc);
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(mini.getTasksClicks(), 1);
+    assert.equal(mini.tasksBtn.getAttribute('aria-pressed'), 'true');
+
+    // Manual switch back to Chat persists across hide/show without reset
+    dom.simulateUserClick(mini.chatBtn);
+    assert.equal(mini.chatBtn.getAttribute('aria-pressed'), 'true');
+    shownCb();
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(mini.chatBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(mini.getTasksClicks(), 1);
+
+    // onResetMiniChat resets reused toggle back to Chat -> script switches it back to Tasks
+    mini.selectMode(false);
+    resetCb();
+    await new Promise(r => setTimeout(r, 320));
+    assert.equal(mini.tasksBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(mini.getTasksClicks(), 2);
+
+    wc._window.__geminiUserscripts.cleanupAll();
+    assert.equal(unsubResetCalled, 1);
+    assert.equal(unsubShownCalled, 1);
+  }
 });

@@ -592,25 +592,41 @@ console.log("Dev N-API check OK:", ping, "electron=" + process.versions.electron
     )
     local tail_pid=""
     local app_pid=""
+    local cleaned_up=0
     tail -n 0 -F "${state_dir}/connector.log" "${state_dir}/logs/gemini.log" 2>/dev/null &
     tail_pid=$!
 
     _dev_cleanup() {
-      if [[ -n "$tail_pid" ]]; then
-        kill "$tail_pid" 2>/dev/null || true
+      if [[ "$cleaned_up" -eq 1 ]]; then
+        return 0
       fi
+      cleaned_up=1
       if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
         kill -TERM "$app_pid" 2>/dev/null || true
+        local _wait_i=0
+        while [[ "$_wait_i" -lt 30 ]] && kill -0 "$app_pid" 2>/dev/null; do
+          sleep 0.1
+          _wait_i=$((_wait_i + 1))
+        done
+        if kill -0 "$app_pid" 2>/dev/null; then
+          kill -KILL "$app_pid" 2>/dev/null || true
+        fi
+        wait "$app_pid" 2>/dev/null || true
+      fi
+      if [[ -n "$tail_pid" ]]; then
+        kill "$tail_pid" 2>/dev/null || true
+        wait "$tail_pid" 2>/dev/null || true
       fi
     }
-    trap '_dev_cleanup' EXIT INT TERM
+    trap '_dev_cleanup' EXIT
+    trap '_dev_cleanup; exit 130' INT
+    trap '_dev_cleanup; exit 143' TERM
 
     "$electron_bin" "${dev_dir}/app" "${user_data_args[@]}" "${dev_flags[@]}" "${flags[@]}" "${extra_args[@]}" "$@" &
     app_pid=$!
     local rc=0
     wait "$app_pid" || rc=$?
     _dev_cleanup
-    wait "$tail_pid" 2>/dev/null || true
     trap - EXIT INT TERM
     return "$rc"
   fi
