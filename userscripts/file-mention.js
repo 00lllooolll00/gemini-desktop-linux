@@ -1,9 +1,9 @@
 // @name @File Path Mentions
-// @name:zh-CN @文件 路径引用
-// @name:zh-TW @檔案 路徑引用
-// @description Type @ in the chat input to fuzzy-search files in connected folders and insert file path references (like AI coding agents).
-// @description:zh-CN 在输入框输入 @ 模糊搜索已连接目录中的文件并插入路径引用（类似 AI Agent 的 @file）。
-// @description:zh-TW 在輸入框輸入 @ 模糊搜尋已連線目錄中的檔案並插入路徑引用（類似 AI Agent 的 @file）。
+// @name:zh-CN @文件/文件夹 路径引用
+// @name:zh-TW @檔案/資料夾 路徑引用
+// @description Type @ in the chat input to fuzzy-search files and folders in connected directories and insert path references (like AI coding agents).
+// @description:zh-CN 在输入框输入 @ 模糊搜索当前会话已选目录中的文件和文件夹并插入路径引用（类似 AI Agent 的 @file）。
+// @description:zh-TW 在輸入框輸入 @ 模糊搜尋目前對話已選目錄中的檔案與資料夾並插入路徑引用（類似 AI Agent 的 @file）。
 // @target main
 
 const STYLE_ID = 'gdu-file-mention-style';
@@ -16,9 +16,14 @@ const TRIGGER_RE = /(?:^|[\s(\[{"'‘“，。！？：；、])@([^\s@]*)$/;
 
 const I18N = {
   title: {
-    zh_CN: '引用已连接目录文件',
-    zh_TW: '引用已連線目錄檔案',
-    en: 'Reference connected files',
+    zh_CN: '引用文件或文件夹',
+    zh_TW: '引用檔案或資料夾',
+    en: 'Reference files or folders',
+  },
+  kind_dir: {
+    zh_CN: '文件夹',
+    zh_TW: '資料夾',
+    en: 'Folder',
   },
   scope_chat: {
     zh_CN: '当前对话 · $1 个目录',
@@ -41,9 +46,9 @@ const I18N = {
     en: 'No local folder selected for this conversation. Select a folder from the toolbar below.',
   },
   empty_no_matches: {
-    zh_CN: '未找到匹配的文件',
-    zh_TW: '找不到符合的檔案',
-    en: 'No matching files found',
+    zh_CN: '未找到匹配的文件或文件夹',
+    zh_TW: '找不到符合的檔案或資料夾',
+    en: 'No matching files or folders found',
   },
   bridge_unavailable: {
     zh_CN: '当前应用构建未启用文件检索桥接（请重新构建并重启 Gemini Desktop）。',
@@ -191,12 +196,40 @@ const CSS = `
 }
 #${POPUP_ID} .gdu-fm-item {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 9px;
   padding: 7px 10px;
   border-radius: 8px;
   cursor: pointer;
+}
+#${POPUP_ID} .gdu-fm-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+#${POPUP_ID} .gdu-fm-icon-dir {
+  color: #1a73e8;
+  opacity: 0.92;
+}
+#${POPUP_ID}.gdu-dark .gdu-fm-icon-dir {
+  color: #8ab4f8;
+}
+#${POPUP_ID} .gdu-fm-kind {
+  font-size: 10.5px;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(26, 115, 232, 0.12);
+  color: #1a73e8;
+}
+#${POPUP_ID}.gdu-dark .gdu-fm-kind {
+  background: rgba(138, 180, 248, 0.16);
+  color: #a8c7fa;
 }
 #${POPUP_ID} .gdu-fm-item:hover,
 #${POPUP_ID} .gdu-fm-item.gdu-active {
@@ -396,6 +429,9 @@ function formatInsertion(item) {
   } else {
     chosen = state.folders.length > 1 ? item.absPath : item.relPath;
   }
+  if (item.isDir && typeof chosen === 'string' && chosen && !chosen.endsWith('/')) {
+    chosen += '/';
+  }
   return `@${chosen} `;
 }
 
@@ -516,6 +552,33 @@ function appendHighlightedText(el, text, query) {
   }
 }
 
+function createEntryIcon(isDir) {
+  const wrap = document.createElement('span');
+  wrap.className = 'gdu-fm-icon ' + (isDir ? 'gdu-fm-icon-dir' : 'gdu-fm-icon-file');
+  wrap.setAttribute('aria-hidden', 'true');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  if (isDir) {
+    pathEl.setAttribute('d', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z');
+  } else {
+    pathEl.setAttribute('d', 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z');
+    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    poly.setAttribute('points', '14 2 14 8 20 8');
+    svg.appendChild(poly);
+  }
+  svg.appendChild(pathEl);
+  wrap.appendChild(svg);
+  return wrap;
+}
+
 function renderPopup() {
   if (!state.open) {
     popupEl.style.display = 'none';
@@ -587,13 +650,16 @@ function renderPopup() {
       row.setAttribute('aria-selected', idx === state.activeIndex ? 'true' : 'false');
       row.dataset.index = String(idx);
 
+      const isDir = item.isDir === true || item.type === 'dir';
+      row.appendChild(createEntryIcon(isDir));
+
       const main = document.createElement('div');
       main.className = 'gdu-fm-main';
 
       const activeQuery = state.trigger?.query || '';
       const nameEl = document.createElement('div');
       nameEl.className = 'gdu-fm-name';
-      appendHighlightedText(nameEl, item.name, activeQuery);
+      appendHighlightedText(nameEl, isDir ? `${item.name}/` : item.name, activeQuery);
       main.appendChild(nameEl);
 
       const pathEl = document.createElement('div');
@@ -603,6 +669,13 @@ function renderPopup() {
       main.appendChild(pathEl);
 
       row.appendChild(main);
+
+      if (isDir) {
+        const kindTag = document.createElement('span');
+        kindTag.className = 'gdu-fm-kind';
+        kindTag.textContent = t('kind_dir');
+        row.appendChild(kindTag);
+      }
 
       if (state.folders.length > 1 && item.rootName) {
         const rootTag = document.createElement('span');
