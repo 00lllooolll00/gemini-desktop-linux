@@ -6,24 +6,39 @@ Google 官方 Gemini 桌面应用的非官方 Linux 移植版，面向 `x86_64`�
 
 ## 安装
 
-Arch Linux 用户可通过 AUR 安装（推荐直接使用 CI 预编译的 `-bin` 包，无需拉取上游包或本机编译）：
+本项目不再通过 AUR / `yay` 安装，而是直接从本仓库本地编译并安装（独立包名 `gemini-desktop-linux-custom`，避免被 AUR 助手误覆盖）。
+
+### Arch Linux（编译并本地安装）
+
+先安装构建与运行依赖（完整依赖见 [`gemini-desktop-bin/PKGBUILD`](gemini-desktop-bin/PKGBUILD)）：
 
 ```bash
-yay -S gemini-desktop-linux-bin   # 预编译版（推荐，拉取 GitHub Release 产物）
-yay -S gemini-desktop-linux       # 源码编译版（跟踪 Release tag）
-yay -S gemini-desktop-linux-git   # 开发版（跟踪最新 main 分支）
+sudo pacman -S --needed electron44 at-spi2-core glib2 xdg-utils hicolor-icon-theme 7zip asar ast-grep cargo git go nodejs
 ```
 
-也可从 [GitHub Releases](https://github.com/xxnuo/gemini-desktop-linux/releases) 选择对应发行版的构建产物。Arch 包使用系统 `electron44`，其余格式自带 Electron。
+克隆仓库、本地构建并安装生成的 `.pkg.tar.zst` 包：
 
-| 平台 | 包格式 | 安装或运行 |
-| --- | --- | --- |
-| Arch Linux | `.pkg.tar.zst` | `sudo pacman -U ./gemini-desktop-linux-*.pkg.tar.zst` |
-| Debian / Ubuntu | `.deb` | `sudo apt install ./gemini-desktop-linux_*.deb` |
-| Fedora | `.rpm` | `sudo dnf install ./gemini-desktop-linux-*.rpm` |
-| 支持 AppImage 的发行版 | `.AppImage` | `chmod +x ./Gemini-Desktop-*.AppImage` 后直接运行 |
+```bash
+git clone https://github.com/00lllooolll00/gemini-desktop-linux.git
+cd gemini-desktop-linux
+make build-arch
+sudo pacman -U dist/gemini-desktop-linux-custom-*.pkg.tar.zst
+```
 
-安装后从应用菜单打开 **Gemini**，或运行 `gemini-desktop`。上游内置更新已关闭，请通过原安装渠道更新。
+> 后续同步更新或修改代码后，在仓库根目录重新执行 `make build-arch` 并运行 `sudo pacman -U dist/gemini-desktop-linux-custom-*.pkg.tar.zst` 覆盖安装即可。
+
+### 其他发行版（本地构建产物）
+
+Arch 包使用系统 `electron44`，其余格式自带 Electron，构建产物均输出至 `dist/` 目录：
+
+| 平台 | 构建命令 | 包格式 | 本地安装或运行 |
+| --- | --- | --- | --- |
+| Arch Linux | `make build-arch` | `.pkg.tar.zst` | `sudo pacman -U dist/gemini-desktop-linux-custom-*.pkg.tar.zst` |
+| Debian / Ubuntu | `make build-deb` | `.deb` | `sudo apt install ./dist/gemini-desktop-linux-custom_*.deb` |
+| Fedora | `make build-rpm` | `.rpm` | `sudo dnf install ./dist/gemini-desktop-linux-custom-*.rpm` |
+| 支持 AppImage 的发行版 | `make build-appimage` | `.AppImage` | `chmod +x ./dist/Gemini-Desktop-*.AppImage` 后直接运行 |
+
+安装后从应用菜单打开 **Gemini**，或运行 `gemini-desktop`。上游内置更新已关闭，更新请拉取代码后重新本地编译安装。
 
 ## 桌面功能
 
