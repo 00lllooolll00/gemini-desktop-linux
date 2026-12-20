@@ -666,3 +666,136 @@ test('searchConnectedFiles respects .gitignore, excludes noise, and ranks with f
   assert.equal(none.ok, true);
   assert.equal(none.files.length, 0);
 });
+
+test('chat folders state persists virtual groups, aliases, chatIndex, and merges connected_folders.json', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-chat-folders-test-'));
+  const projA = path.join(tmpBase, 'proj-alpha');
+  const projB = path.join(tmpBase, 'proj-beta');
+  const dataRoot = path.join(tmpBase, 'data');
+  const cfgFile = path.join(tmpBase, 'config', 'chat-folders.json');
+  fs.mkdirSync(projA, {recursive: true});
+  fs.mkdirSync(projB, {recursive: true});
+  fs.mkdirSync(dataRoot, {recursive: true});
+
+  t.after(() => {
+    try { fs.rmSync(tmpBase, {recursive: true, force: true}); } catch {}
+  });
+
+  const realA = fs.realpathSync(projA);
+  const realB = fs.realpathSync(projB);
+  const linux = loadLinuxWithMockElectron(t);
+
+  fs.writeFileSync(path.join(dataRoot, 'connected_folders.json'), JSON.stringify({
+    version: 2,
+    accounts: {
+      acct_test: {
+        mounted: [realA, realB],
+        byChat: {
+          c_aaaa1111bbbb2222: [realA],
+          cccc3333dddd4444: [realA, realB],
+        },
+      },
+    },
+  }));
+
+  const initial = linux.getChatFoldersState({dataDir: dataRoot, configFile: cfgFile});
+  assert.equal(initial.ok, true);
+  assert.equal(initial.accountKey, 'acct_test');
+  assert.deepEqual(initial.mounted, [realA, realB]);
+  assert.deepEqual(initial.byChat.aaaa1111bbbb2222, [realA]);
+  assert.deepEqual(initial.byChat.cccc3333dddd4444, [realA, realB]);
+  assert.deepEqual(initial.prefs.virtualFolders, []);
+
+  // Save virtual folder, pinned/hidden local folders, and alias
+  const saved = linux.saveChatFoldersState({
+    pinnedLocal: [realB],
+    hiddenLocal: [realA],
+    aliases: {[realB]: 'Beta Workspace'},
+    collapsed: {[`local:${realA}`]: true},
+    virtualFolders: [
+      {id: 'vf_work', name: 'Backend Notes', pinned: true, chatIds: ['c_aaaa1111bbbb2222', 'eeee5555ffff6666']},
+    ],
+  }, {dataDir: dataRoot, configFile: cfgFile, silent: true});
+
+  assert.equal(saved.ok, true);
+  assert.deepEqual(saved.prefs.pinnedLocal, [realB]);
+  assert.deepEqual(saved.prefs.hiddenLocal, [realA]);
+  assert.equal(saved.prefs.aliases[realB], 'Beta Workspace');
+  assert.equal(saved.prefs.collapsed[`local:${realA}`], true);
+  assert.equal(saved.prefs.virtualFolders.length, 1);
+  assert.deepEqual(saved.prefs.virtualFolders[0].chatIds, ['aaaa1111bbbb2222', 'eeee5555ffff6666']);
+
+  // Incremental chat index sync (deduplicated + sanitized)
+  const sync1 = linux.syncChatFolderIndex([
+    {chatId: 'c_aaaa1111bbbb2222', title: 'Alpha Chat', href: '/app/aaaa1111bbbb2222'},
+    {chatId: 'bad id!', title: 'Should Ignore', href: '/app/bad'},
+  ], {dataDir: dataRoot, configFile: cfgFile});
+  assert.equal(sync1.ok, true);
+  assert.equal(sync1.updated, 1);
+
+  const sync2 = linux.syncChatFolderIndex([
+    {chatId: 'aaaa1111bbbb2222', title: 'Alpha Chat', href: '/app/aaaa1111bbbb2222'},
+  ], {dataDir: dataRoot, configFile: cfgFile});
+  assert.equal(sync2.ok, true);
+  assert.equal(sync2.updated, 0);
+
+  const reloaded = linux.getChatFoldersState({dataDir: dataRoot, configFile: cfgFile});
+  assert.equal(reloaded.prefs.chatIndex.aaaa1111bbbb2222?.title, 'Alpha Chat');
+  assert.equal(reloaded.prefs.chatIndex.aaaa1111bbbb2222?.href, '/app/aaaa1111bbbb2222');
+});
+
+test('prepareDraftFolderForWebContents overrides default /tmp immediately in draft or on next draft navigation', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-draft-folder-test-'));
+  const projDir = path.join(tmpBase, 'workspace-one');
+  fs.mkdirSync(projDir, {recursive: true});
+  const realProj = fs.realpathSync(projDir);
+  const realTmp = fs.realpathSync('/tmp');
+  const linux = loadLinuxWithMockElectron(t, {GEMINI_DEFAULT_TASK_FOLDER: undefined});
+
+  t.after(() => {
+    linux.resetAllDraftDefaultFolders();
+    try { fs.rmSync(tmpBase, {recursive: true, force: true}); } catch {}
+  });
+
+  const controllerCalls = [];
+  linux.registerDraftFolderController((wc, folderPath) => {
+    controllerCalls.push({id: wc.id, folderPath});
+    return true;
+  });
+
+  const mounted = [{path: realTmp}, {path: realProj}];
+
+  // Case 1: Already on a draft page (/app) -> applies immediately via controller
+  const draftWc = {id: 9001, isDestroyed: () => false, getURL: () => 'https://gemini.google.com/app'};
+  const r1 = linux.prepareDraftFolderForWebContents(draftWc, realProj);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.appliedImmediately, true);
+  assert.equal(controllerCalls.length, 1);
+  assert.equal(controllerCalls[0].folderPath, realProj);
+
+  // Case 2: Currently inside an existing chat -> queues pending draft folder for next draft resolution
+  const chatWc = {id: 9002, isDestroyed: () => false, getURL: () => 'https://gemini.google.com/app/1234abcd5678ef90'};
+  const r2 = linux.prepareDraftFolderForWebContents(chatWc, realProj);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.appliedImmediately, false);
+
+  // Calling resetDraftDefaultFolder(id, false) during existing chat transition must NOT wipe pending target
+  linux.resetDraftDefaultFolder(9002, false);
+  const resolved = linux.resolveDefaultDraftFolder(9002, mounted);
+  assert.equal(resolved, realProj);
+
+  // Consumed once: subsequent draft without pending falls back to default /tmp
+  const fallback = linux.resolveDefaultDraftFolder(9002, mounted);
+  assert.equal(fallback, realTmp);
+
+  // Manual customization cancels pending folder
+  linux.setPendingDraftFolder(9003, realProj);
+  linux.markDraftDefaultFolderCustomized(9003);
+  assert.equal(linux.resolveDefaultDraftFolder(9003, mounted), '');
+});

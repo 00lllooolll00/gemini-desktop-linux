@@ -25,6 +25,7 @@ const authFile = () => path.join(configDir(), 'connector-auth.json');
 const sandboxConfigFile = () => path.join(configDir(), 'sandbox.json');
 const uiZoomConfigFile = () => path.join(configDir(), 'ui-zoom.json');
 const defaultModelConfigFile = () => path.join(configDir(), 'default-model.json');
+const chatFoldersConfigFile = () => path.join(configDir(), 'chat-folders.json');
 const autostartFile = () => path.join((process.env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config'), 'autostart', desktopId);
 
 function configureUserData() {
@@ -4444,12 +4445,37 @@ async function saveMcpImage(fileName, customBaseDir) {
 
 const draftDefaultFolderCustomized = new Set();
 const draftNavLastChatId = new Map();
+const pendingDraftFolders = new Map();
+const PENDING_DRAFT_FOLDER_TTL_MS = 20_000;
+let draftFolderController = null;
+
+function registerDraftFolderController(fn) {
+  if (typeof fn === 'function') {
+    draftFolderController = fn;
+  }
+}
 
 function normalizeTrackedChatId(chatId) {
   if (typeof chatId !== 'string') return '';
   const clean = chatId.trim();
   if (!clean) return '';
   return clean.startsWith('c_') ? clean.slice(2) : clean;
+}
+
+function normalizeFolderDirPath(rawPath, {requireExists = false} = {}) {
+  if (typeof rawPath !== 'string') return '';
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return '';
+  try {
+    const resolved = fs.realpathSync(trimmed);
+    if (fs.statSync(resolved).isDirectory()) {
+      return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+    }
+    return '';
+  } catch {
+    if (requireExists) return '';
+    return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+  }
 }
 
 function defaultTaskFolder() {
@@ -4475,22 +4501,82 @@ function connectorWorkingDirArgs() {
   return dir ? [`--working_dir=${dir}`] : [];
 }
 
+function matchMountedEntry(mountedList, targetPath) {
+  if (!targetPath || !Array.isArray(mountedList)) return '';
+  const normTarget = targetPath.length > 1 ? targetPath.replace(/\/+$/, '') : targetPath;
+  const match = mountedList.find(entry => {
+    const p = typeof entry === 'string'
+      ? entry.trim()
+      : (typeof entry?.path === 'string' ? entry.path.trim() : '');
+    if (!p) return false;
+    const normEntry = p.length > 1 ? p.replace(/\/+$/, '') : p;
+    return normEntry === normTarget;
+  });
+  if (!match) return '';
+  return typeof match === 'string' ? match : match.path;
+}
+
+function setPendingDraftFolder(webContentsId, folderPath) {
+  if (webContentsId === undefined || webContentsId === null) {
+    return {ok: false, error: 'invalid_webcontents'};
+  }
+  const resolved = normalizeFolderDirPath(folderPath, {requireExists: true});
+  if (!resolved) {
+    return {ok: false, error: 'folder_not_found'};
+  }
+  pendingDraftFolders.set(webContentsId, {
+    path: resolved,
+    expiresAt: Date.now() + PENDING_DRAFT_FOLDER_TTL_MS,
+  });
+  draftDefaultFolderCustomized.delete(webContentsId);
+  return {ok: true, folderPath: resolved};
+}
+
+function prepareDraftFolderForWebContents(wc, folderPath) {
+  if (!wc || wc.isDestroyed?.()) {
+    return {ok: false, error: 'webcontents_unavailable'};
+  }
+  const res = setPendingDraftFolder(wc.id, folderPath);
+  if (!res.ok) return res;
+
+  let appliedImmediately = false;
+  try {
+    const url = typeof wc.getURL === 'function' ? wc.getURL() : '';
+    const curChat = extractChatIdFromUrl(url);
+    if (!curChat && typeof draftFolderController === 'function') {
+      appliedImmediately = draftFolderController(wc, res.folderPath) === true;
+      if (appliedImmediately) {
+        pendingDraftFolders.delete(wc.id);
+      }
+    }
+  } catch {}
+
+  return {ok: true, folderPath: res.folderPath, appliedImmediately};
+}
+
 function resolveDefaultDraftFolder(webContentsId, mountedList) {
+  const pending = pendingDraftFolders.get(webContentsId);
+  if (pending) {
+    if (Date.now() <= pending.expiresAt) {
+      const matchedPending = matchMountedEntry(mountedList, pending.path);
+      if (matchedPending) {
+        pendingDraftFolders.delete(webContentsId);
+        return matchedPending;
+      }
+    } else {
+      pendingDraftFolders.delete(webContentsId);
+    }
+  }
   if (draftDefaultFolderCustomized.has(webContentsId)) return '';
   const defDir = defaultTaskFolder();
   if (!defDir || !Array.isArray(mountedList)) return '';
-  const normDef = defDir.replace(/\/+$/, '') || '/';
-  const match = mountedList.find(entry => {
-    const p = typeof entry?.path === 'string' ? entry.path.trim() : '';
-    if (!p) return false;
-    return (p.replace(/\/+$/, '') || '/') === normDef;
-  });
-  return match ? match.path : '';
+  return matchMountedEntry(mountedList, defDir);
 }
 
 function markDraftDefaultFolderCustomized(webContentsId) {
   if (webContentsId !== undefined && webContentsId !== null) {
     draftDefaultFolderCustomized.add(webContentsId);
+    pendingDraftFolders.delete(webContentsId);
   }
 }
 
@@ -4499,6 +4585,7 @@ function resetDraftDefaultFolder(webContentsId, clearNav = false) {
     draftDefaultFolderCustomized.delete(webContentsId);
     if (clearNav) {
       draftNavLastChatId.delete(webContentsId);
+      pendingDraftFolders.delete(webContentsId);
     }
   }
 }
@@ -4535,6 +4622,366 @@ function handleDraftInPageNavigation(webContentsId, rawUrl) {
 function resetAllDraftDefaultFolders() {
   draftDefaultFolderCustomized.clear();
   draftNavLastChatId.clear();
+  pendingDraftFolders.clear();
+}
+
+const CHAT_FOLDERS_VERSION = 1;
+const MAX_VIRTUAL_FOLDERS = 100;
+const MAX_VIRTUAL_FOLDER_CHATS = 500;
+const MAX_CHAT_INDEX_ENTRIES = 1200;
+const MAX_FOLDER_ALIAS_LEN = 80;
+const MAX_CHAT_TITLE_LEN = 200;
+const SAFE_CHAT_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
+
+function sanitizeBareChatId(raw) {
+  const bare = normalizeTrackedChatId(raw);
+  return SAFE_CHAT_ID_RE.test(bare) ? bare : '';
+}
+
+function createEmptyFolderPrefs() {
+  return {
+    sectionCollapsed: false,
+    nativeSectionCollapsed: false,
+    pinnedLocal: [],
+    hiddenLocal: [],
+    collapsed: {},
+    aliases: {},
+    virtualFolders: [],
+    chatIndex: {},
+  };
+}
+
+function sanitizeAccountFolderPrefs(raw) {
+  const out = createEmptyFolderPrefs();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+
+  if (typeof raw.sectionCollapsed === 'boolean') out.sectionCollapsed = raw.sectionCollapsed;
+  if (typeof raw.nativeSectionCollapsed === 'boolean') out.nativeSectionCollapsed = raw.nativeSectionCollapsed;
+
+  const dedupPaths = (arr, max = 200) => {
+    const res = [];
+    const seen = new Set();
+    if (!Array.isArray(arr)) return res;
+    for (const item of arr) {
+      const p = normalizeFolderDirPath(item, {requireExists: false});
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      res.push(p);
+      if (res.length >= max) break;
+    }
+    return res;
+  };
+
+  out.pinnedLocal = dedupPaths(raw.pinnedLocal);
+  out.hiddenLocal = dedupPaths(raw.hiddenLocal);
+
+  if (raw.collapsed && typeof raw.collapsed === 'object' && !Array.isArray(raw.collapsed)) {
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.collapsed)) {
+      if (typeof k !== 'string' || !k || k.length > 512 || typeof v !== 'boolean') continue;
+      out.collapsed[k] = v;
+      if (++count >= 400) break;
+    }
+  }
+
+  if (raw.aliases && typeof raw.aliases === 'object' && !Array.isArray(raw.aliases)) {
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.aliases)) {
+      const p = normalizeFolderDirPath(k, {requireExists: false});
+      if (!p || typeof v !== 'string') continue;
+      const cleanAlias = v.trim().slice(0, MAX_FOLDER_ALIAS_LEN);
+      if (!cleanAlias) continue;
+      out.aliases[p] = cleanAlias;
+      if (++count >= 200) break;
+    }
+  }
+
+  if (Array.isArray(raw.virtualFolders)) {
+    const seenIds = new Set();
+    for (const vf of raw.virtualFolders) {
+      if (!vf || typeof vf !== 'object' || Array.isArray(vf)) continue;
+      const id = typeof vf.id === 'string' && /^[a-zA-Z0-9_-]{2,64}$/.test(vf.id.trim())
+        ? vf.id.trim()
+        : `vf_${crypto.randomBytes(4).toString('hex')}`;
+      if (seenIds.has(id)) continue;
+      const name = typeof vf.name === 'string' ? vf.name.trim().slice(0, MAX_FOLDER_ALIAS_LEN) : '';
+      if (!name) continue;
+      seenIds.add(id);
+      const chatIds = [];
+      const seenChats = new Set();
+      if (Array.isArray(vf.chatIds)) {
+        for (const cid of vf.chatIds) {
+          const cleanCid = sanitizeBareChatId(cid);
+          if (!cleanCid || seenChats.has(cleanCid)) continue;
+          seenChats.add(cleanCid);
+          chatIds.push(cleanCid);
+          if (chatIds.length >= MAX_VIRTUAL_FOLDER_CHATS) break;
+        }
+      }
+      out.virtualFolders.push({
+        id,
+        name,
+        pinned: vf.pinned === true,
+        chatIds,
+      });
+      if (out.virtualFolders.length >= MAX_VIRTUAL_FOLDERS) break;
+    }
+  }
+
+  if (raw.chatIndex && typeof raw.chatIndex === 'object' && !Array.isArray(raw.chatIndex)) {
+    const entries = [];
+    for (const [cid, info] of Object.entries(raw.chatIndex)) {
+      const cleanCid = sanitizeBareChatId(cid);
+      if (!cleanCid || !info || typeof info !== 'object' || Array.isArray(info)) continue;
+      const title = typeof info.title === 'string' ? info.title.trim().slice(0, MAX_CHAT_TITLE_LEN) : '';
+      if (!title) continue;
+      const href = typeof info.href === 'string' && /^\/(?:u\/\d+\/)?app\/[a-zA-Z0-9_-]+/.test(info.href.trim())
+        ? info.href.trim().slice(0, 256)
+        : `/app/${cleanCid}`;
+      const updatedAt = typeof info.updatedAt === 'number' && Number.isFinite(info.updatedAt)
+        ? Math.max(0, Math.floor(info.updatedAt))
+        : 0;
+      entries.push([cleanCid, {title, href, updatedAt}]);
+    }
+    if (entries.length > MAX_CHAT_INDEX_ENTRIES) {
+      entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+      entries.length = MAX_CHAT_INDEX_ENTRIES;
+    }
+    for (const [cid, val] of entries) {
+      out.chatIndex[cid] = val;
+    }
+  }
+
+  return out;
+}
+
+function readConnectedFoldersSnapshot(customDataDir = '') {
+  const baseDataDir = typeof customDataDir === 'string' && customDataDir.trim() ? customDataDir.trim() : dataDir();
+  const storePath = path.join(baseDataDir, 'connected_folders.json');
+  let parsed = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+  } catch {}
+
+  const preferredAcct = cachedAuth?.accountKey || '';
+  let accountKey = preferredAcct || '';
+  const mounted = [];
+  const mountedSeen = new Set();
+  const byChat = {};
+
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+      parsed.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts)) {
+    const entries = Object.entries(parsed.accounts).filter(([, entry]) => (
+      entry && typeof entry === 'object' && !Array.isArray(entry) && entry.pendingPurge !== true
+    ));
+
+    let chosen = null;
+    if (preferredAcct) {
+      chosen = entries.find(([k]) => k === preferredAcct) || null;
+    }
+    if (!chosen) {
+      // Pick first non-default account with mounted or byChat data, otherwise fall back to any entry
+      chosen = entries.find(([k, e]) => k !== 'default' && ((Array.isArray(e.mounted) && e.mounted.length > 0) || (e.byChat && Object.keys(e.byChat).length > 0)))
+        || entries.find(([k]) => k !== 'default')
+        || entries[0]
+        || null;
+    }
+
+    if (chosen) {
+      accountKey = chosen[0];
+      const entry = chosen[1];
+      if (Array.isArray(entry.mounted)) {
+        for (const dir of entry.mounted) {
+          const norm = normalizeFolderDirPath(dir, {requireExists: true});
+          if (!norm || mountedSeen.has(norm)) continue;
+          mountedSeen.add(norm);
+          mounted.push(norm);
+        }
+      }
+      if (entry.byChat && typeof entry.byChat === 'object' && !Array.isArray(entry.byChat)) {
+        for (const [rawCid, list] of Object.entries(entry.byChat)) {
+          const bareCid = sanitizeBareChatId(rawCid);
+          if (!bareCid || !Array.isArray(list)) continue;
+          const dirs = [];
+          const dirSeen = new Set();
+          for (const dir of list) {
+            const norm = normalizeFolderDirPath(dir, {requireExists: false});
+            if (!norm || dirSeen.has(norm)) continue;
+            dirSeen.add(norm);
+            dirs.push(norm);
+          }
+          if (dirs.length > 0) {
+            if (!byChat[bareCid]) {
+              byChat[bareCid] = dirs;
+            } else {
+              for (const d of dirs) {
+                if (!byChat[bareCid].includes(d)) byChat[bareCid].push(d);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    accountKey: accountKey || 'default',
+    mounted,
+    byChat,
+  };
+}
+
+function readChatFoldersStore(customConfigFile = '') {
+  const filePath = customConfigFile || chatFoldersConfigFile();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+        parsed.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts)) {
+      return {
+        version: CHAT_FOLDERS_VERSION,
+        accounts: parsed.accounts,
+      };
+    }
+  } catch {}
+  return {
+    version: CHAT_FOLDERS_VERSION,
+    accounts: {},
+  };
+}
+
+function writeChatFoldersStore(store, customConfigFile = '') {
+  const filePath = customConfigFile || chatFoldersConfigFile();
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const payload = JSON.stringify({
+    version: CHAT_FOLDERS_VERSION,
+    accounts: store.accounts || {},
+  }, null, 2) + '\n';
+  fs.writeFileSync(tmpPath, payload, {mode: 0o600});
+  fs.renameSync(tmpPath, filePath);
+}
+
+function broadcastChatFoldersChanged(excludeWebContentsId = null) {
+  try {
+    const list = typeof webContents?.getAllWebContents === 'function' ? webContents.getAllWebContents() : [];
+    for (const wc of list) {
+      if (!wc || wc.isDestroyed?.()) continue;
+      if (excludeWebContentsId !== null && wc.id === excludeWebContentsId) continue;
+      try {
+        const u = typeof wc.getURL === 'function' ? wc.getURL() : '';
+        if (u && u.includes('gemini.google.com')) {
+          wc.send('linux:folders-changed');
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function getChatFoldersState(opts = {}) {
+  const snap = readConnectedFoldersSnapshot(opts.dataDir || '');
+  const store = readChatFoldersStore(opts.configFile || '');
+  const prefs = sanitizeAccountFolderPrefs(store.accounts[snap.accountKey]);
+  return {
+    ok: true,
+    accountKey: snap.accountKey,
+    mounted: snap.mounted,
+    byChat: snap.byChat,
+    prefs,
+  };
+}
+
+function saveChatFoldersState(patch = {}, opts = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return {ok: false, error: 'invalid_patch'};
+  }
+  const snap = readConnectedFoldersSnapshot(opts.dataDir || '');
+  const store = readChatFoldersStore(opts.configFile || '');
+  const current = sanitizeAccountFolderPrefs(store.accounts[snap.accountKey]);
+
+  const mergedRaw = {...current};
+  const allowedKeys = [
+    'sectionCollapsed',
+    'nativeSectionCollapsed',
+    'pinnedLocal',
+    'hiddenLocal',
+    'collapsed',
+    'aliases',
+    'virtualFolders',
+    'chatIndex',
+  ];
+  for (const key of allowedKeys) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) {
+      mergedRaw[key] = patch[key];
+    }
+  }
+
+  const nextPrefs = sanitizeAccountFolderPrefs(mergedRaw);
+  store.accounts[snap.accountKey] = nextPrefs;
+  try {
+    writeChatFoldersStore(store, opts.configFile || '');
+  } catch (err) {
+    return {ok: false, error: err?.message || 'write_failed'};
+  }
+  if (!opts.silent) {
+    broadcastChatFoldersChanged(opts.senderId ?? null);
+  }
+  return {
+    ok: true,
+    accountKey: snap.accountKey,
+    mounted: snap.mounted,
+    byChat: snap.byChat,
+    prefs: nextPrefs,
+  };
+}
+
+function syncChatFolderIndex(items = [], opts = {}) {
+  if (!Array.isArray(items) || items.length === 0) return {ok: true, updated: 0};
+  const snap = readConnectedFoldersSnapshot(opts.dataDir || '');
+  const store = readChatFoldersStore(opts.configFile || '');
+  const current = sanitizeAccountFolderPrefs(store.accounts[snap.accountKey]);
+  const index = {...current.chatIndex};
+  const now = Date.now();
+  let updated = 0;
+
+  for (const raw of items.slice(0, 300)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const cid = sanitizeBareChatId(raw.chatId);
+    const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, MAX_CHAT_TITLE_LEN) : '';
+    if (!cid || !title) continue;
+    const href = typeof raw.href === 'string' && /^\/(?:u\/\d+\/)?app\/[a-zA-Z0-9_-]+/.test(raw.href.trim())
+      ? raw.href.trim().slice(0, 256)
+      : `/app/${cid}`;
+    const prev = index[cid];
+    if (!prev || prev.title !== title || prev.href !== href) {
+      index[cid] = {title, href, updatedAt: now};
+      updated += 1;
+    }
+  }
+
+  if (updated === 0) return {ok: true, updated: 0};
+  current.chatIndex = index;
+  store.accounts[snap.accountKey] = sanitizeAccountFolderPrefs(current);
+  try {
+    writeChatFoldersStore(store, opts.configFile || '');
+    return {ok: true, updated};
+  } catch (err) {
+    return {ok: false, error: err?.message || 'write_failed'};
+  }
+}
+
+async function openFolderInFileManager(folderPath) {
+  const resolved = normalizeFolderDirPath(folderPath, {requireExists: true});
+  if (!resolved) {
+    return {ok: false, error: 'folder_not_found'};
+  }
+  try {
+    const errText = await shell.openPath(resolved);
+    if (errText) return {ok: false, error: errText};
+    return {ok: true, path: resolved};
+  } catch (err) {
+    return {ok: false, error: err?.message || 'open_failed'};
+  }
 }
 
 module.exports = {
@@ -4558,12 +5005,19 @@ module.exports = {
   connectorPath,
   defaultTaskFolder,
   connectorWorkingDirArgs,
+  registerDraftFolderController,
+  setPendingDraftFolder,
+  prepareDraftFolderForWebContents,
   resolveDefaultDraftFolder,
   markDraftDefaultFolderCustomized,
   resetDraftDefaultFolder,
   noteConversationLoaded,
   handleDraftInPageNavigation,
   resetAllDraftDefaultFolders,
+  getChatFoldersState,
+  saveChatFoldersState,
+  syncChatFolderIndex,
+  openFolderInFileManager,
   extractChatIdFromUrl,
   normalizeConnectorChatId,
   autostartStatus,

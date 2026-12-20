@@ -20,6 +20,13 @@ import (
 )
 
 func TestLoadDotEnvAndExpandMcpValue(t *testing.T) {
+	for _, k := range []string{"DEEPSEEK_API_KEY", "QUOTED_VAL", "SINGLE_VAL", "INLINE_COMMENT", "OVERRIDE_KEY", "EXPLICIT_KEY", "PLAIN_VAR"} {
+		if prev, ok := os.LookupEnv(k); ok {
+			_ = os.Unsetenv(k)
+			key, val := k, prev
+			t.Cleanup(func() { _ = os.Setenv(key, val) })
+		}
+	}
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, "mcp.env")
 	content := strings.Join([]string{
