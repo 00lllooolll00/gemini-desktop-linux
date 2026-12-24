@@ -263,6 +263,121 @@ const I18N = {
     zh_TW: '對話 $1',
     en: 'Chat $1',
   },
+  menu_project_memory: {
+    zh_CN: '项目记忆',
+    zh_TW: '專案記憶',
+    en: 'Project memory',
+  },
+  menu_project_memory_count: {
+    zh_CN: '项目记忆 ($1)',
+    zh_TW: '專案記憶 ($1)',
+    en: 'Project memory ($1)',
+  },
+  memory_badge_title: {
+    zh_CN: '已配置项目共享记忆',
+    zh_TW: '已設定專案共享記憶',
+    en: 'Has shared project memory',
+  },
+  memory_modal_title: {
+    zh_CN: '项目共享记忆 · $1',
+    zh_TW: '專案共享記憶 · $1',
+    en: 'Project Memory · $1',
+  },
+  memory_modal_subtitle: {
+    zh_CN: '由开源 basic-memory 驱动（纯 Markdown）；模型可通过 basic-memory MCP 的 bm_read / bm_search / bm_write 读写目录 "$1"。',
+    zh_TW: '由開源 basic-memory 驅動（純 Markdown）；模型可透過 basic-memory MCP 的 bm_read / bm_search / bm_write 讀寫目錄 "$1"。',
+    en: 'Backed by basic-memory (plain Markdown). Gemini can read/write directory "$1" via basic-memory MCP (bm_read / bm_search / bm_write).',
+  },
+  memory_notes_label: {
+    zh_CN: '项目总览笔记（index.md）',
+    zh_TW: '專案總覽筆記（index.md）',
+    en: 'Project overview (index.md)',
+  },
+  memory_notes_placeholder: {
+    zh_CN: '记录项目架构、编码约定、常用构建命令、注意事项…（切勿保存密钥/密码）',
+    zh_TW: '記錄專案架構、開發約定、常用建置指令、注意事項…（請勿儲存金鑰/密碼）',
+    en: 'Write architecture notes, conventions, commands, or preferences… (never store secrets)',
+  },
+  memory_entries_label: {
+    zh_CN: 'Markdown 记忆笔记 ($1)',
+    zh_TW: 'Markdown 記憶筆記 ($1)',
+    en: 'Markdown notes ($1)',
+  },
+  memory_entries_empty: {
+    zh_CN: '暂无条目。可在下方新建 .md 笔记，或在对话中让 Gemini 用 basic-memory 的 bm_write 写入。',
+    zh_TW: '尚無條目。可在下方新建 .md 筆記，或在對話中讓 Gemini 用 basic-memory 的 bm_write 寫入。',
+    en: 'No notes yet. Add one below or ask Gemini to write via basic-memory bm_write.',
+  },
+  memory_entry_title_ph: {
+    zh_CN: '记忆标题（如：打包命令）',
+    zh_TW: '記憶標題（如：打包指令）',
+    en: 'Title (e.g. Build command)',
+  },
+  memory_entry_body_ph: {
+    zh_CN: '具体事实、约定或背景说明…',
+    zh_TW: '具體事實、約定或背景說明…',
+    en: 'Durable fact, rule, or decision…',
+  },
+  memory_btn_add_entry: {
+    zh_CN: '添加条目',
+    zh_TW: '新增條目',
+    en: 'Add entry',
+  },
+  memory_btn_save: {
+    zh_CN: '保存',
+    zh_TW: '儲存',
+    en: 'Save',
+  },
+  memory_btn_refresh: {
+    zh_CN: '刷新',
+    zh_TW: '重新整理',
+    en: 'Refresh',
+  },
+  memory_btn_open_dir: {
+    zh_CN: '打开目录',
+    zh_TW: '開啟目錄',
+    en: 'Open folder',
+  },
+  memory_btn_summarize: {
+    zh_CN: '填入总结写入指令',
+    zh_TW: '填入總結寫入指令',
+    en: 'Insert summarize prompt',
+  },
+  memory_auto_inject: {
+    zh_CN: '新对话首轮自动携带项目记忆',
+    zh_TW: '新對話首輪自動帶入專案記憶',
+    en: 'Auto-include project memory on first message of new chats',
+  },
+  memory_src_ai: {
+    zh_CN: 'AI',
+    zh_TW: 'AI',
+    en: 'AI',
+  },
+  memory_src_user: {
+    zh_CN: '手动',
+    zh_TW: '手動',
+    en: 'Manual',
+  },
+  memory_saved_toast: {
+    zh_CN: '已保存「$1」的项目记忆',
+    zh_TW: '已儲存「$1」的專案記憶',
+    en: 'Saved project memory for "$1"',
+  },
+  memory_prompt_inserted: {
+    zh_CN: '已将总结写入记忆指令填入输入框',
+    zh_TW: '已將總結寫入記憶指令填入輸入框',
+    en: 'Inserted memory-summary prompt into chat input',
+  },
+  memory_no_input: {
+    zh_CN: '未找到聊天输入框，请打开对话页后重试',
+    zh_TW: '找不到聊天輸入框，請開啟對話頁後重試',
+    en: 'Chat input box not found',
+  },
+  memory_injected_toast: {
+    zh_CN: '已自动带入项目记忆：$1',
+    zh_TW: '已自動帶入專案記憶：$1',
+    en: 'Included project memory: $1',
+  },
 };
 
 function t(key, ...args) {
@@ -337,6 +452,7 @@ const ICONS = {
   chat: 'M240-400h320v-80H240v80Zm0-120h480v-80H240v80Zm0-120h480v-80H240v80ZM80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z',
   close: 'm256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z',
   bookmarkAdd: 'M200-120v-640q0-33 23.5-56.5T280-840h240v80H280v518l200-86 200 86v-278h80v400L480-240 200-120Zm80-640h240-240Zm400 160v-80h-80v-80h80v-80h80v80h80v80h-80v80h-80Z',
+  memory: 'M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520ZM240-800v200-200 640-640Z',
 };
 
 const CSS = `
@@ -516,6 +632,17 @@ const CSS = `
   height: 18px;
   line-height: 18px;
   flex-shrink: 0;
+}
+#${ROOT_ID} .gcf-mem-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--gcf-accent);
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+#${ROOT_ID} .gcf-folder-row:hover .gcf-mem-dot {
+  display: none;
 }
 #${ROOT_ID} .gcf-row-actions {
   display: none;
@@ -780,6 +907,110 @@ const CSS = `
 #${MODAL_ID}:not(.gcf-dark) .gcf-btn.gcf-btn-primary {
   color: #ffffff;
 }
+#${MODAL_ID} .gcf-dialog.gcf-dialog-wide {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(680px, calc(100vh - 40px));
+}
+#${MODAL_ID} .gcf-dialog-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#${MODAL_ID} .gcf-mem-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gcf-muted);
+  margin-top: 2px;
+}
+#${MODAL_ID} .gcf-mem-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 96px;
+  max-height: 190px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--gcf-border);
+  background: var(--gcf-input-bg);
+  color: var(--gcf-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+}
+#${MODAL_ID} .gcf-mem-textarea:focus {
+  border-color: var(--gcf-accent);
+}
+#${MODAL_ID} .gcf-mem-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  max-height: 200px;
+  padding-right: 2px;
+}
+#${MODAL_ID} .gcf-mem-card {
+  border: 1px solid var(--gcf-border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--gcf-input-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+#${MODAL_ID} .gcf-mem-card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+#${MODAL_ID} .gcf-mem-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#${MODAL_ID} .gcf-mem-src {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  background: var(--gcf-hover);
+  color: var(--gcf-muted);
+  flex-shrink: 0;
+}
+#${MODAL_ID} .gcf-mem-card-body {
+  font-size: 12px;
+  color: var(--gcf-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  opacity: 0.92;
+}
+#${MODAL_ID} .gcf-mem-add-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--gcf-border);
+}
+#${MODAL_ID} .gcf-mem-footer-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--gcf-border);
+}
+#${MODAL_ID} .gcf-mem-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 `;
 
 let disposed = false;
@@ -820,6 +1051,14 @@ const state = {
   showHidden: false,
   toastText: '',
   confirmDeleteGroupId: '',
+  memory: {
+    autoInjectOnFirstMessage: true,
+    bmRoot: '',
+    bmProject: 'main',
+    scopes: {},
+    scopeMeta: {},
+  },
+  activeDraftFolders: [],
 };
 
 function trackTimeout(fn, delayMs) {
@@ -1041,6 +1280,42 @@ function scanDomChats() {
   }
 }
 
+async function refreshActiveDraftFolders() {
+  if (disposed || typeof window.geminiNative?.listConnectedFolders !== 'function') return;
+  try {
+    const cid = currentChatId();
+    if (cid) {
+      state.activeDraftFolders = [];
+      return;
+    }
+    const res = await window.geminiNative.listConnectedFolders('');
+    if (disposed) return;
+    if (res && Array.isArray(res.attached)) {
+      state.activeDraftFolders = res.attached.filter(p => typeof p === 'string' && p.trim());
+    }
+  } catch {}
+}
+
+async function refreshMemoryState() {
+  if (disposed || typeof window.geminiLinuxFolders?.getMemoryState !== 'function') return;
+  try {
+    const mres = await window.geminiLinuxFolders.getMemoryState();
+    if (disposed) return;
+    if (mres && mres.ok) {
+      state.memory = {
+        autoInjectOnFirstMessage: mres.autoInjectOnFirstMessage !== false,
+        bmRoot: typeof mres.bmRoot === 'string' ? mres.bmRoot : '',
+        bmProject: typeof mres.bmProject === 'string' && mres.bmProject ? mres.bmProject : 'main',
+        scopes: mres.scopes && typeof mres.scopes === 'object' ? mres.scopes : {},
+        scopeMeta: mres.scopeMeta && typeof mres.scopeMeta === 'object' ? mres.scopeMeta : {},
+      };
+      scheduleRender(20);
+    }
+  } catch (err) {
+    geminiUserscript.warn('failed to fetch project memory:', err?.message || err);
+  }
+}
+
 async function refreshState() {
   if (disposed || !state.bridgeAvailable) {
     state.loaded = true;
@@ -1048,7 +1323,11 @@ async function refreshState() {
     return;
   }
   try {
-    const res = await window.geminiLinuxFolders.getState();
+    const [res] = await Promise.all([
+      window.geminiLinuxFolders.getState(),
+      refreshMemoryState(),
+      refreshActiveDraftFolders(),
+    ]);
     if (disposed) return;
     if (res && res.ok) {
       state.mounted = Array.isArray(res.mounted) ? res.mounted : [];
@@ -1321,6 +1600,7 @@ async function startNewChatInLocalFolder(dirPath, displayName) {
     } else {
       ensureTasksModeSelected();
     }
+    state.activeDraftFolders = [res.folderPath || dirPath];
     showToast(t('toast_draft_ready', displayName || baseDirName(dirPath)));
   } catch (err) {
     showToast(t('toast_draft_failed', err?.message || err));
@@ -1691,6 +1971,449 @@ function openManageGroupChatsModal(groupId) {
   modalEl.style.display = 'flex';
 }
 
+function getMemoryScope(scopeKey) {
+  return state.memory?.scopes?.[scopeKey] || null;
+}
+
+function scopeMemoryCount(scopeKey) {
+  const sc = getMemoryScope(scopeKey);
+  if (!sc) return 0;
+  const entryCount = Array.isArray(sc.entries) ? sc.entries.length : 0;
+  const hasNotes = typeof sc.notes === 'string' && sc.notes.trim().length > 0;
+  return entryCount + (hasNotes ? 1 : 0);
+}
+
+function hasScopeMemory(scopeKey) {
+  return scopeMemoryCount(scopeKey) > 0;
+}
+
+function findMainChatEditor() {
+  const selectors = [
+    'rich-textarea .ql-editor[contenteditable="true"]',
+    '.input-area-container [contenteditable="true"]',
+    'input-container [contenteditable="true"]',
+    '.ql-editor[contenteditable="true"]',
+    '[role="textbox"][contenteditable="true"]',
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (el && el.isConnected) return el;
+  }
+  return null;
+}
+
+function setEditorText(editor, fullText) {
+  if (!editor) return false;
+  try {
+    editor.focus();
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, fullText)) {
+        return true;
+      }
+    }
+    editor.textContent = fullText;
+    editor.dispatchEvent(new InputEvent('input', {bubbles: true, data: fullText, inputType: 'insertText'}));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildMemoryPrefixForDraft() {
+  if (!state.memory?.autoInjectOnFirstMessage) return null;
+  if (currentChatId()) return null;
+  if (document.querySelector('user-query, .user-query-container, [data-test-id="user-query"]')) return null;
+
+  const folders = Array.isArray(state.activeDraftFolders) ? state.activeDraftFolders : [];
+  if (folders.length === 0) return null;
+
+  const nonTmp = folders.filter(p => !isTmpFolder(p));
+  const ordered = [...nonTmp, ...folders.filter(p => isTmpFolder(p))];
+  const matchedScopes = [];
+  for (const dirPath of ordered) {
+    const sc = getMemoryScope(`local:${dirPath}`);
+    if (!sc) continue;
+    const notes = typeof sc.notes === 'string' ? sc.notes.trim() : '';
+    const entries = Array.isArray(sc.entries) ? sc.entries : [];
+    if (!notes && entries.length === 0) continue;
+    matchedScopes.push({
+      label: state.prefs.aliases?.[dirPath] || sc.label || baseDirName(dirPath),
+      scopeKey: sc.scopeKey,
+      notes,
+      entries,
+    });
+  }
+  if (matchedScopes.length === 0) return null;
+
+  const MAX_CHARS = 2800;
+  const parts = [];
+  const labels = [];
+  const bmDirs = [];
+  let truncated = false;
+
+  for (const item of matchedScopes) {
+    labels.push(item.label);
+    const meta = state.memory?.scopeMeta?.[item.scopeKey];
+    const bmDir = meta?.bmDirectory || getMemoryScope(item.scopeKey)?.bmDirectory || '';
+    if (bmDir) bmDirs.push(bmDir);
+    const lines = [`[项目共享记忆: ${item.label}${bmDir ? ` · basic-memory: ${bmDir}` : ''}]`];
+    if (item.notes) {
+      lines.push(item.notes);
+    }
+    for (const e of item.entries) {
+      lines.push(`- ${e.title}: ${e.content}`);
+    }
+    parts.push(lines.join('\n'));
+  }
+
+  let body = parts.join('\n\n');
+  const dirHint = bmDirs.length > 0 ? `（目录：${bmDirs.join(', ')}）` : '';
+  if (body.length > MAX_CHARS) {
+    body = body.slice(0, MAX_CHARS) + `\n…（已截断，完整内容可调用 MCP \`basic-memory\` 的 \`bm_list\` / \`bm_search\` / \`bm_read\` 读取${dirHint}）`;
+    truncated = true;
+  }
+  const hint = truncated
+    ? ''
+    : `\n（提示：可通过 MCP \`basic-memory\` 的 \`bm_read\` / \`bm_search\` / \`bm_write\` 读写本项目持久化 Markdown 记忆${dirHint}）`;
+  return {
+    labels,
+    prefix: `${body}${hint}\n\n---\n`,
+  };
+}
+
+function maybeAutoInjectProjectMemory() {
+  if (disposed) return false;
+  const built = buildMemoryPrefixForDraft();
+  if (!built) return false;
+  const editor = findMainChatEditor();
+  if (!editor) return false;
+  const currentText = (editor.innerText || editor.textContent || '').trim();
+  if (!currentText) return false;
+  if (currentText.includes('[项目共享记忆:') || currentText.includes('[Project Shared Memory:')) {
+    return false;
+  }
+  const ok = setEditorText(editor, built.prefix + currentText);
+  if (ok) {
+    showToast(t('memory_injected_toast', built.labels.join(', ')), 2400);
+  }
+  return ok;
+}
+
+async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
+  closePopover();
+  ensureStyleAndOverlays();
+  syncThemeClasses();
+
+  // Pull latest state from disk in case the model recently wrote via MCP
+  await refreshMemoryState();
+  if (disposed) return;
+
+  const existing = getMemoryScope(scopeKey);
+  let draftNotes = existing?.notes || '';
+  let draftEntries = Array.isArray(existing?.entries) ? existing.entries.map(e => ({...e})) : [];
+  let newTitle = '';
+  let newBody = '';
+
+  const persist = async ({silent = false} = {}) => {
+    if (typeof window.geminiLinuxFolders?.saveMemoryScope !== 'function') {
+      showToast(t('bridge_unavailable'));
+      return false;
+    }
+    const res = await window.geminiLinuxFolders.saveMemoryScope({
+      scopeKey,
+      label,
+      folderPath,
+      notes: draftNotes,
+      entries: draftEntries,
+    });
+    if (res && res.ok) {
+      state.memory = {
+        autoInjectOnFirstMessage: res.autoInjectOnFirstMessage !== false,
+        bmRoot: typeof res.bmRoot === 'string' ? res.bmRoot : state.memory.bmRoot,
+        bmProject: typeof res.bmProject === 'string' && res.bmProject ? res.bmProject : state.memory.bmProject,
+        scopes: res.scopes && typeof res.scopes === 'object' ? res.scopes : {},
+        scopeMeta: res.scopeMeta && typeof res.scopeMeta === 'object' ? res.scopeMeta : state.memory.scopeMeta,
+      };
+      scheduleRender(0);
+      if (!silent) showToast(t('memory_saved_toast', label));
+      return true;
+    }
+    return false;
+  };
+
+  const renderMemDialog = () => {
+    modalEl.textContent = '';
+    const dialog = document.createElement('div');
+    dialog.className = 'gcf-dialog gcf-dialog-wide';
+
+    const scopeInfo = state.memory?.scopeMeta?.[scopeKey] || getMemoryScope(scopeKey) || {};
+    const bmDir = scopeInfo.bmDirectory || `projects/${baseDirName(folderPath || label)}`;
+    const diskMemDir = scopeInfo.memoryDir || '';
+
+    const hdrRow = document.createElement('div');
+    hdrRow.className = 'gcf-dialog-hdr';
+    const h = document.createElement('h3');
+    h.className = 'gcf-dialog-title';
+    h.textContent = t('memory_modal_title', label);
+    hdrRow.appendChild(h);
+
+    const hdrBtns = document.createElement('div');
+    hdrBtns.style.display = 'flex';
+    hdrBtns.style.gap = '6px';
+
+    if (window.geminiLinuxFolders?.openInFileManager && (diskMemDir || state.memory.bmRoot)) {
+      const openDirBtn = document.createElement('button');
+      openDirBtn.type = 'button';
+      openDirBtn.className = 'gcf-btn';
+      openDirBtn.textContent = t('memory_btn_open_dir');
+      openDirBtn.addEventListener('click', async () => {
+        const targetDir = diskMemDir || state.memory.bmRoot;
+        const r = await window.geminiLinuxFolders.openInFileManager(targetDir);
+        if (!r?.ok && state.memory.bmRoot && targetDir !== state.memory.bmRoot) {
+          await window.geminiLinuxFolders.openInFileManager(state.memory.bmRoot);
+        }
+      });
+      hdrBtns.appendChild(openDirBtn);
+    }
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'gcf-btn';
+    refreshBtn.textContent = t('memory_btn_refresh');
+    refreshBtn.addEventListener('click', async () => {
+      await refreshMemoryState();
+      const latest = getMemoryScope(scopeKey);
+      draftNotes = latest?.notes || '';
+      draftEntries = Array.isArray(latest?.entries) ? latest.entries.map(e => ({...e})) : [];
+      renderMemDialog();
+    });
+    hdrBtns.appendChild(refreshBtn);
+    hdrRow.appendChild(hdrBtns);
+    dialog.appendChild(hdrRow);
+
+    const sub = document.createElement('div');
+    sub.className = 'gcf-dialog-hint';
+    sub.textContent = t('memory_modal_subtitle', bmDir);
+    dialog.appendChild(sub);
+
+    // Free-form Markdown notes
+    const notesLbl = document.createElement('div');
+    notesLbl.className = 'gcf-mem-label';
+    notesLbl.textContent = t('memory_notes_label');
+    dialog.appendChild(notesLbl);
+
+    const notesArea = document.createElement('textarea');
+    notesArea.className = 'gcf-mem-textarea';
+    notesArea.placeholder = t('memory_notes_placeholder');
+    notesArea.value = draftNotes;
+    notesArea.addEventListener('input', () => {
+      draftNotes = notesArea.value;
+    });
+    dialog.appendChild(notesArea);
+
+    // Structured entries
+    const entriesLbl = document.createElement('div');
+    entriesLbl.className = 'gcf-mem-label';
+    entriesLbl.textContent = t('memory_entries_label', draftEntries.length);
+    dialog.appendChild(entriesLbl);
+
+    const listWrap = document.createElement('div');
+    listWrap.className = 'gcf-mem-list';
+    if (draftEntries.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'gcf-dialog-hint';
+      empty.textContent = t('memory_entries_empty');
+      listWrap.appendChild(empty);
+    } else {
+      draftEntries.forEach((item, idx) => {
+        const card = document.createElement('div');
+        card.className = 'gcf-mem-card';
+
+        const cardHdr = document.createElement('div');
+        cardHdr.className = 'gcf-mem-card-hdr';
+
+        const titleEl = document.createElement('span');
+        titleEl.className = 'gcf-mem-card-title';
+        titleEl.textContent = item.title;
+        titleEl.title = item.title;
+        cardHdr.appendChild(titleEl);
+
+        const srcBadge = document.createElement('span');
+        srcBadge.className = 'gcf-mem-src';
+        srcBadge.textContent = item.source === 'assistant' ? t('memory_src_ai') : t('memory_src_user');
+        cardHdr.appendChild(srcBadge);
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'gcf-icon-btn';
+        delBtn.title = t('btn_remove_from_group');
+        delBtn.appendChild(makeSvgIcon(ICONS.close, 13));
+        delBtn.addEventListener('click', async () => {
+          draftEntries.splice(idx, 1);
+          await persist({silent: true});
+          renderMemDialog();
+        });
+        cardHdr.appendChild(delBtn);
+
+        card.appendChild(cardHdr);
+
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'gcf-mem-card-body';
+        bodyEl.textContent = item.content;
+        card.appendChild(bodyEl);
+
+        listWrap.appendChild(card);
+      });
+    }
+    dialog.appendChild(listWrap);
+
+    // Quick add manual entry
+    const addBox = document.createElement('div');
+    addBox.className = 'gcf-mem-add-box';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'gcf-quick-row';
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.className = 'gcf-dialog-input';
+    titleInput.placeholder = t('memory_entry_title_ph');
+    titleInput.value = newTitle;
+    titleInput.addEventListener('input', () => {
+      newTitle = titleInput.value;
+    });
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'gcf-btn';
+    addBtn.textContent = t('memory_btn_add_entry');
+
+    const bodyInput = document.createElement('input');
+    bodyInput.type = 'text';
+    bodyInput.className = 'gcf-dialog-input';
+    bodyInput.placeholder = t('memory_entry_body_ph');
+    bodyInput.value = newBody;
+    bodyInput.addEventListener('input', () => {
+      newBody = bodyInput.value;
+    });
+
+    const doAddEntry = async () => {
+      const tt = newTitle.trim();
+      const bb = newBody.trim();
+      if (!tt || !bb) return;
+      const now = Date.now();
+      const lower = tt.toLowerCase();
+      const hitIdx = draftEntries.findIndex(e => String(e.title || '').trim().toLowerCase() === lower);
+      if (hitIdx >= 0) {
+        draftEntries[hitIdx] = {...draftEntries[hitIdx], title: tt, content: bb, source: 'user', updatedAt: now};
+      } else {
+        draftEntries.push({
+          id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          title: tt,
+          content: bb,
+          source: 'user',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      newTitle = '';
+      newBody = '';
+      await persist({silent: true});
+      renderMemDialog();
+    };
+    addBtn.addEventListener('click', doAddEntry);
+    bodyInput.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        doAddEntry();
+      }
+    });
+
+    titleRow.appendChild(titleInput);
+    titleRow.appendChild(addBtn);
+    addBox.appendChild(titleRow);
+    addBox.appendChild(bodyInput);
+    dialog.appendChild(addBox);
+
+    // Footer with auto-inject toggle, summarize prompt helper, and save
+    const footerWrap = document.createElement('div');
+    footerWrap.className = 'gcf-mem-footer-wrap';
+
+    const autoRow = document.createElement('label');
+    autoRow.className = 'gcf-check-row';
+    autoRow.style.padding = '2px 4px';
+    const autoChk = document.createElement('input');
+    autoChk.type = 'checkbox';
+    autoChk.checked = state.memory.autoInjectOnFirstMessage !== false;
+    autoChk.addEventListener('change', async () => {
+      state.memory.autoInjectOnFirstMessage = autoChk.checked;
+      try {
+        await window.geminiLinuxFolders?.setMemorySettings?.({autoInjectOnFirstMessage: autoChk.checked});
+      } catch {}
+    });
+    const autoSpan = document.createElement('span');
+    autoSpan.className = 'gcf-check-label';
+    autoSpan.textContent = t('memory_auto_inject');
+    autoRow.appendChild(autoChk);
+    autoRow.appendChild(autoSpan);
+    footerWrap.appendChild(autoRow);
+
+    const btnRow = document.createElement('div');
+    btnRow.className = 'gcf-mem-footer-row';
+
+    const summarizeBtn = document.createElement('button');
+    summarizeBtn.type = 'button';
+    summarizeBtn.className = 'gcf-btn';
+    summarizeBtn.textContent = t('memory_btn_summarize');
+    summarizeBtn.addEventListener('click', () => {
+      const editor = findMainChatEditor();
+      if (!editor) {
+        showToast(t('memory_no_input'));
+        return;
+      }
+      const promptText = `请提炼当前对话中值得长期保留的项目约定、架构结论或避坑要点（不要包含密钥或临时过程日志），调用 MCP 工具 \`basic-memory\` 的 \`bm_write\` 保存到目录 \`${bmDir}\` 下（project 使用默认项目 \`${state.memory.bmProject || 'main'}\`）。`;
+      closeModal();
+      setEditorText(editor, promptText);
+      showToast(t('memory_prompt_inserted'));
+    });
+
+    const rightBtns = document.createElement('div');
+    rightBtns.style.display = 'flex';
+    rightBtns.style.gap = '8px';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'gcf-btn';
+    cancelBtn.textContent = t('btn_cancel');
+    cancelBtn.addEventListener('click', () => closeModal());
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'gcf-btn gcf-btn-primary';
+    saveBtn.textContent = t('memory_btn_save');
+    saveBtn.addEventListener('click', async () => {
+      const ok = await persist();
+      if (ok) closeModal();
+    });
+
+    rightBtns.appendChild(cancelBtn);
+    rightBtns.appendChild(saveBtn);
+    btnRow.appendChild(summarizeBtn);
+    btnRow.appendChild(rightBtns);
+    footerWrap.appendChild(btnRow);
+    dialog.appendChild(footerWrap);
+
+    modalEl.appendChild(dialog);
+  };
+
+  renderMemDialog();
+  modalEl.style.display = 'flex';
+}
+
 function openLocalFolderMenu(anchorEl, entry) {
   ensureStyleAndOverlays();
   popoverEl.textContent = '';
@@ -1711,6 +2434,15 @@ function openLocalFolderMenu(anchorEl, entry) {
     });
     popoverEl.appendChild(btn);
   };
+
+  const memCnt = scopeMemoryCount(entry.key);
+  addItem(memCnt > 0 ? t('menu_project_memory_count', memCnt) : t('menu_project_memory'), () => {
+    openProjectMemoryModal({
+      scopeKey: entry.key,
+      label: entry.displayName,
+      folderPath: entry.dirPath,
+    });
+  });
 
   addItem(entry.pinned ? t('menu_unpin') : t('menu_pin'), () => {
     closePopover();
@@ -1770,6 +2502,14 @@ function openVirtualFolderMenu(anchorEl, entry) {
     popoverEl.appendChild(btn);
     return btn;
   };
+
+  const memCnt = scopeMemoryCount(entry.key);
+  addItem(memCnt > 0 ? t('menu_project_memory_count', memCnt) : t('menu_project_memory'), () => {
+    openProjectMemoryModal({
+      scopeKey: entry.key,
+      label: entry.name,
+    });
+  });
 
   addItem(entry.pinned ? t('menu_unpin') : t('menu_pin'), () => {
     closePopover();
@@ -2072,6 +2812,13 @@ function render() {
           nameEl.textContent = entry.displayName;
           row.appendChild(nameEl);
 
+          if (hasScopeMemory(entry.key)) {
+            const dot = document.createElement('span');
+            dot.className = 'gcf-mem-dot';
+            dot.title = t('memory_badge_title');
+            row.appendChild(dot);
+          }
+
           if (entry.chats.length > 0) {
             const cnt = document.createElement('span');
             cnt.className = 'gcf-count';
@@ -2081,6 +2828,22 @@ function render() {
 
           const rowActions = document.createElement('span');
           rowActions.className = 'gcf-row-actions';
+
+          const memBtn = document.createElement('button');
+          memBtn.type = 'button';
+          memBtn.className = 'gcf-icon-btn' + (hasScopeMemory(entry.key) ? ' gcf-accent' : '');
+          memBtn.title = t('menu_project_memory');
+          memBtn.appendChild(makeSvgIcon(ICONS.memory, 14));
+          memBtn.addEventListener('click', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openProjectMemoryModal({
+              scopeKey: entry.key,
+              label: entry.displayName,
+              folderPath: entry.dirPath,
+            });
+          });
+          rowActions.appendChild(memBtn);
 
           const newBtn = document.createElement('button');
           newBtn.type = 'button';
@@ -2160,6 +2923,13 @@ function render() {
           nameEl.textContent = entry.name;
           row.appendChild(nameEl);
 
+          if (hasScopeMemory(entry.key)) {
+            const dot = document.createElement('span');
+            dot.className = 'gcf-mem-dot';
+            dot.title = t('memory_badge_title');
+            row.appendChild(dot);
+          }
+
           if (entry.chats.length > 0) {
             const cnt = document.createElement('span');
             cnt.className = 'gcf-count';
@@ -2169,6 +2939,21 @@ function render() {
 
           const rowActions = document.createElement('span');
           rowActions.className = 'gcf-row-actions';
+
+          const memBtn = document.createElement('button');
+          memBtn.type = 'button';
+          memBtn.className = 'gcf-icon-btn' + (hasScopeMemory(entry.key) ? ' gcf-accent' : '');
+          memBtn.title = t('menu_project_memory');
+          memBtn.appendChild(makeSvgIcon(ICONS.memory, 14));
+          memBtn.addEventListener('click', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openProjectMemoryModal({
+              scopeKey: entry.key,
+              label: entry.name,
+            });
+          });
+          rowActions.appendChild(memBtn);
 
           const addCurBtn = document.createElement('button');
           addCurBtn.type = 'button';
@@ -2287,6 +3072,31 @@ function onDocKeyDown(ev) {
   if (ev.key === 'Escape') {
     closePopover();
     closeModal();
+    return;
+  }
+  if (
+    ev.key === 'Enter' &&
+    !ev.shiftKey &&
+    !ev.ctrlKey &&
+    !ev.altKey &&
+    !ev.metaKey &&
+    !ev.isComposing
+  ) {
+    const editor = findMainChatEditor();
+    if (editor && (ev.target === editor || editor.contains(ev.target))) {
+      maybeAutoInjectProjectMemory();
+    }
+  }
+}
+
+function onDocPointerDown(ev) {
+  const target = ev?.target;
+  if (!target || typeof target.closest !== 'function') return;
+  const sendBtn = target.closest(
+    'button.send-button, [data-test-id="send-button"], button[aria-label*="Send"], button[aria-label*="发送"], button[aria-label*="傳送"]'
+  );
+  if (sendBtn && !(rootEl && rootEl.contains(sendBtn))) {
+    maybeAutoInjectProjectMemory();
   }
 }
 
@@ -2296,6 +3106,7 @@ function checkHrefChange() {
   if (href !== lastHref) {
     lastHref = href;
     scanDomChats();
+    refreshActiveDraftFolders();
     scheduleRender(30);
   }
 }
@@ -2349,6 +3160,7 @@ function startObservers() {
 lastHref = location.href || '';
 document.addEventListener('click', onDocClick, true);
 document.addEventListener('keydown', onDocKeyDown, true);
+document.addEventListener('pointerdown', onDocPointerDown, true);
 window.addEventListener('popstate', checkHrefChange);
 
 if (typeof window.geminiNative?.onConnectedFoldersChanged === 'function') {
@@ -2392,6 +3204,7 @@ geminiUserscript.onCleanup(() => {
   }
   document.removeEventListener('click', onDocClick, true);
   document.removeEventListener('keydown', onDocKeyDown, true);
+  document.removeEventListener('pointerdown', onDocPointerDown, true);
   window.removeEventListener('popstate', checkHrefChange);
   for (const off of unsubscribers) {
     try { off(); } catch {}

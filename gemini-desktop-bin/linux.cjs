@@ -4673,6 +4673,7 @@ function createEmptyFolderPrefs() {
   return {
     sectionCollapsed: false,
     nativeSectionCollapsed: false,
+    autoInjectMemory: true,
     pinnedLocal: [],
     hiddenLocal: [],
     collapsed: {},
@@ -4688,6 +4689,7 @@ function sanitizeAccountFolderPrefs(raw) {
 
   if (typeof raw.sectionCollapsed === 'boolean') out.sectionCollapsed = raw.sectionCollapsed;
   if (typeof raw.nativeSectionCollapsed === 'boolean') out.nativeSectionCollapsed = raw.nativeSectionCollapsed;
+  if (typeof raw.autoInjectMemory === 'boolean') out.autoInjectMemory = raw.autoInjectMemory;
 
   const dedupPaths = (arr, max = 200) => {
     const res = [];
@@ -4934,6 +4936,7 @@ function saveChatFoldersState(patch = {}, opts = {}) {
   const allowedKeys = [
     'sectionCollapsed',
     'nativeSectionCollapsed',
+    'autoInjectMemory',
     'pinnedLocal',
     'hiddenLocal',
     'collapsed',
@@ -5015,6 +5018,422 @@ async function openFolderInFileManager(folderPath) {
   }
 }
 
+const MAX_PROJECT_MEMORY_ENTRIES = 100;
+const MAX_PROJECT_MEMORY_TITLE_LEN = 120;
+const MAX_PROJECT_MEMORY_BODY_LEN = 8000;
+const MAX_PROJECT_MEMORY_NOTES_LEN = 24000;
+
+function normalizeMemoryScopeKey(rawKey) {
+  if (typeof rawKey !== 'string') return '';
+  const trimmed = rawKey.trim();
+  if (trimmed.startsWith('local:')) {
+    const p = normalizeFolderDirPath(trimmed.slice(6), {requireExists: false});
+    return p ? `local:${p}` : '';
+  }
+  if (trimmed.startsWith('virtual:')) {
+    const id = trimmed.slice(8).trim();
+    return /^[a-zA-Z0-9_-]{2,64}$/.test(id) ? `virtual:${id}` : '';
+  }
+  return '';
+}
+
+function resolveBasicMemoryRoot(opts = {}) {
+  if (typeof opts.basicMemoryRoot === 'string' && opts.basicMemoryRoot.trim()) {
+    return {
+      rootDir: path.resolve(opts.basicMemoryRoot.trim()),
+      defaultProject: 'main',
+    };
+  }
+  const envRoot = (process.env.GEMINI_BASIC_MEMORY_ROOT || '').trim();
+  if (envRoot) {
+    return {rootDir: path.resolve(envRoot), defaultProject: 'main'};
+  }
+  const cfgPath = path.join(os.homedir(), '.basic-memory', 'config.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const defName = typeof parsed?.default_project === 'string' && parsed.default_project.trim()
+      ? parsed.default_project.trim()
+      : 'main';
+    const projCfg = parsed?.projects?.[defName];
+    const projPath = typeof projCfg === 'string'
+      ? projCfg
+      : (typeof projCfg?.path === 'string' ? projCfg.path : '');
+    if (projPath && projPath.trim()) {
+      return {
+        rootDir: path.resolve(projPath.trim()),
+        defaultProject: defName,
+      };
+    }
+  } catch {}
+  return {
+    rootDir: path.join(os.homedir(), 'basic-memory'),
+    defaultProject: 'main',
+  };
+}
+
+function sanitizeSlugSegment(raw, fallback = 'note') {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[\/\\:*?"<>|\x00-\x1f]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned;
+}
+
+function resolveBasicMemoryScopeDir(scopeKey, rootDir) {
+  const normKey = normalizeMemoryScopeKey(scopeKey);
+  if (!normKey) return null;
+  if (normKey.startsWith('local:')) {
+    const folderPath = normKey.slice(6);
+    const base = folderPath === '/' ? 'root' : path.basename(folderPath);
+    const slug = sanitizeSlugSegment(base, 'workspace');
+    const bmDirectory = `projects/${slug}`;
+    return {
+      scopeKey: normKey,
+      kind: 'local',
+      folderPath,
+      bmDirectory,
+      dirPath: path.join(rootDir, 'projects', slug),
+    };
+  }
+  const id = normKey.slice(8);
+  const slug = sanitizeSlugSegment(id, 'group');
+  const bmDirectory = `groups/${slug}`;
+  return {
+    scopeKey: normKey,
+    kind: 'virtual',
+    folderPath: '',
+    bmDirectory,
+    dirPath: path.join(rootDir, 'groups', slug),
+  };
+}
+
+function parseMarkdownNote(rawText, fallbackTitle = '') {
+  const text = String(rawText || '').replace(/\r\n/g, '\n');
+  let title = fallbackTitle;
+  let source = 'assistant';
+  let body = text;
+
+  const fmMatch = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  if (fmMatch) {
+    const fmBlock = fmMatch[1];
+    body = fmMatch[2] || '';
+    for (const line of fmBlock.split('\n')) {
+      const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+      if (!m) continue;
+      const k = m[1].trim().toLowerCase();
+      let v = m[2].trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      if (k === 'title' && v) title = v;
+      if (k === 'source' && (v === 'user' || v === 'assistant')) source = v;
+    }
+  } else {
+    const h1 = text.match(/^\s*#\s+(.+)\n?/);
+    if (h1 && h1[1].trim()) {
+      title = h1[1].trim();
+    }
+  }
+
+  return {
+    title: String(title || fallbackTitle || 'Untitled').trim().slice(0, MAX_PROJECT_MEMORY_TITLE_LEN),
+    source,
+    content: body.trim().slice(0, MAX_PROJECT_MEMORY_BODY_LEN),
+  };
+}
+
+function formatMarkdownNote({title, content, type = 'note', source = 'user', extraMeta = {}}) {
+  const safeVal = v => JSON.stringify(String(v || '').replace(/[\r\n]+/g, ' ').trim());
+  const lines = [
+    '---',
+    `title: ${safeVal(title)}`,
+    `type: ${type}`,
+    `source: ${source === 'assistant' ? 'assistant' : 'user'}`,
+  ];
+  for (const [k, v] of Object.entries(extraMeta || {})) {
+    if (v) lines.push(`${k}: ${safeVal(v)}`);
+  }
+  lines.push('---', '');
+  const trimmedBody = String(content || '').trim();
+  if (trimmedBody) lines.push(trimmedBody, '');
+  return lines.join('\n');
+}
+
+function listMarkdownFilesShallow(dirPath, maxDepth = 2) {
+  const out = [];
+  const walk = (cur, relPrefix, depth) => {
+    let dirents;
+    try {
+      dirents = fs.readdirSync(cur, {withFileTypes: true});
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (d.name.startsWith('.')) continue;
+      const abs = path.join(cur, d.name);
+      const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      if (d.isDirectory()) {
+        if (depth < maxDepth) walk(abs, rel, depth + 1);
+      } else if (d.isFile() && d.name.toLowerCase().endsWith('.md')) {
+        out.push({abs, rel, name: d.name});
+      }
+    }
+  };
+  walk(dirPath, '', 0);
+  return out;
+}
+
+function readBasicMemoryScopeFromDisk(scopeInfo, fallbackLabel = '') {
+  if (!scopeInfo) return null;
+  const {scopeKey, kind, folderPath, bmDirectory, dirPath} = scopeInfo;
+  const defaultLabel = fallbackLabel || (kind === 'local'
+    ? (folderPath === '/' ? '/' : path.basename(folderPath))
+    : scopeKey.slice(8));
+
+  const mdFiles = listMarkdownFilesShallow(dirPath, 2);
+  if (mdFiles.length === 0) return null;
+
+  let notes = '';
+  let latestMtime = 0;
+  const entries = [];
+
+  for (const f of mdFiles) {
+    let stat;
+    let raw;
+    try {
+      stat = fs.statSync(f.abs);
+      if (stat.size > 256 * 1024) continue;
+      raw = fs.readFileSync(f.abs, 'utf8');
+    } catch {
+      continue;
+    }
+    const mtime = Math.floor(stat.mtimeMs || 0);
+    if (mtime > latestMtime) latestMtime = mtime;
+
+    if (f.rel.toLowerCase() === 'index.md') {
+      const parsed = parseMarkdownNote(raw, defaultLabel);
+      notes = parsed.content.slice(0, MAX_PROJECT_MEMORY_NOTES_LEN);
+      continue;
+    }
+
+    const baseNoExt = f.name.replace(/\.md$/i, '');
+    const parsed = parseMarkdownNote(raw, baseNoExt);
+    if (!parsed.content && !parsed.title) continue;
+    entries.push({
+      id: f.rel,
+      fileName: f.rel,
+      title: parsed.title,
+      content: parsed.content,
+      source: parsed.source,
+      createdAt: Math.floor(stat.birthtimeMs || mtime),
+      updatedAt: mtime,
+    });
+    if (entries.length >= MAX_PROJECT_MEMORY_ENTRIES) break;
+  }
+
+  entries.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (!notes && entries.length === 0) return null;
+
+  return {
+    scopeKey,
+    kind,
+    label: defaultLabel,
+    ...(kind === 'local' ? {folderPath} : {}),
+    bmDirectory,
+    memoryDir: dirPath,
+    notes,
+    entries,
+    updatedAt: latestMtime,
+  };
+}
+
+function getProjectMemoryState(opts = {}) {
+  const snap = readConnectedFoldersSnapshot(opts.dataDir || '');
+  const folderStore = readChatFoldersStore(opts.configFile || '');
+  const prefs = sanitizeAccountFolderPrefs(folderStore.accounts[snap.accountKey]);
+  const {rootDir, defaultProject} = resolveBasicMemoryRoot(opts);
+
+  const scopes = {};
+  const scopeMeta = {};
+
+  const inspectScope = (scopeKey, label) => {
+    const info = resolveBasicMemoryScopeDir(scopeKey, rootDir);
+    if (!info) return;
+    scopeMeta[scopeKey] = {
+      bmDirectory: info.bmDirectory,
+      memoryDir: info.dirPath,
+    };
+    const loaded = readBasicMemoryScopeFromDisk(info, label);
+    if (loaded) {
+      scopes[scopeKey] = loaded;
+    }
+  };
+
+  for (const dir of snap.mounted) {
+    const label = prefs.aliases[dir] || (dir === '/' ? '/' : path.basename(dir));
+    inspectScope(`local:${dir}`, label);
+  }
+  for (const vf of prefs.virtualFolders) {
+    inspectScope(`virtual:${vf.id}`, vf.name);
+  }
+
+  return {
+    ok: true,
+    accountKey: snap.accountKey,
+    backend: 'basic-memory',
+    bmRoot: rootDir,
+    bmProject: defaultProject,
+    autoInjectOnFirstMessage: prefs.autoInjectMemory !== false,
+    scopes,
+    scopeMeta,
+  };
+}
+
+function safeResolveNoteFile(scopeDir, rawRel) {
+  const rel = String(rawRel || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!rel || rel.includes('..') || rel.includes('\0') || !rel.toLowerCase().endsWith('.md')) {
+    return '';
+  }
+  const abs = path.resolve(scopeDir, rel);
+  const baseWithSep = scopeDir.endsWith(path.sep) ? scopeDir : scopeDir + path.sep;
+  if (!abs.startsWith(baseWithSep)) return '';
+  return abs;
+}
+
+function saveProjectMemoryScope(payload = {}, opts = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {ok: false, error: 'invalid_payload'};
+  }
+  const scopeKey = normalizeMemoryScopeKey(payload.scopeKey || '');
+  if (!scopeKey) {
+    return {ok: false, error: 'invalid_scope_key'};
+  }
+  const {rootDir} = resolveBasicMemoryRoot(opts);
+  const info = resolveBasicMemoryScopeDir(scopeKey, rootDir);
+  if (!info) return {ok: false, error: 'invalid_scope'};
+
+  const label = typeof payload.label === 'string' && payload.label.trim()
+    ? payload.label.trim().slice(0, MAX_FOLDER_ALIAS_LEN)
+    : (info.kind === 'local' ? path.basename(info.folderPath) : scopeKey.slice(8));
+
+  try {
+    // 1. Update index.md (free-form project notes)
+    if (typeof payload.notes === 'string') {
+      const notesClean = payload.notes.trim().slice(0, MAX_PROJECT_MEMORY_NOTES_LEN);
+      const indexPath = path.join(info.dirPath, 'index.md');
+      if (notesClean) {
+        fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
+        const md = formatMarkdownNote({
+          title: label,
+          content: notesClean,
+          type: 'project-memory',
+          source: 'user',
+          extraMeta: info.folderPath ? {folder_path: info.folderPath} : {},
+        });
+        const tmp = `${indexPath}.tmp.${process.pid}.${Date.now()}`;
+        fs.writeFileSync(tmp, md, {mode: 0o600});
+        fs.renameSync(tmp, indexPath);
+      } else if (fs.existsSync(indexPath)) {
+        fs.unlinkSync(indexPath);
+      }
+    }
+
+    // 2. Sync structured entry notes (.md files inside scope dir) when provided
+    if (Array.isArray(payload.entries)) {
+      const existingFiles = new Set(
+        listMarkdownFilesShallow(info.dirPath, 2)
+          .filter(f => f.rel.toLowerCase() !== 'index.md')
+          .map(f => f.rel)
+      );
+      const keptFiles = new Set();
+
+      if (payload.entries.length > 0) {
+        fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
+      }
+
+      for (const item of payload.entries.slice(0, MAX_PROJECT_MEMORY_ENTRIES)) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const title = typeof item.title === 'string' ? item.title.trim().slice(0, MAX_PROJECT_MEMORY_TITLE_LEN) : '';
+        const content = typeof item.content === 'string' ? item.content.trim().slice(0, MAX_PROJECT_MEMORY_BODY_LEN) : '';
+        if (!title || !content) continue;
+
+        let relFile = typeof item.fileName === 'string' && item.fileName.trim() ? item.fileName.trim() : '';
+        if (!relFile || relFile.toLowerCase() === 'index.md' || !safeResolveNoteFile(info.dirPath, relFile)) {
+          let baseSlug = sanitizeSlugSegment(title, `note-${crypto.randomBytes(2).toString('hex')}`);
+          if (baseSlug.toLowerCase() === 'index') baseSlug = 'index-note';
+          relFile = `${baseSlug}.md`;
+          let suffix = 2;
+          while (keptFiles.has(relFile)) {
+            relFile = `${baseSlug}-${suffix++}.md`;
+          }
+        }
+        const targetAbs = safeResolveNoteFile(info.dirPath, relFile);
+        if (!targetAbs) continue;
+        keptFiles.add(relFile);
+
+        // Only rewrite if file doesn't exist or content/title changed
+        let shouldWrite = true;
+        if (fs.existsSync(targetAbs)) {
+          try {
+            const cur = parseMarkdownNote(fs.readFileSync(targetAbs, 'utf8'), title);
+            if (cur.title === title && cur.content === content) shouldWrite = false;
+          } catch {}
+        }
+        if (shouldWrite) {
+          fs.mkdirSync(path.dirname(targetAbs), {recursive: true, mode: 0o700});
+          const md = formatMarkdownNote({
+            title,
+            content,
+            type: 'memory',
+            source: item.source === 'assistant' ? 'assistant' : 'user',
+          });
+          const tmp = `${targetAbs}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, md, {mode: 0o600});
+          fs.renameSync(tmp, targetAbs);
+        }
+      }
+
+      // Remove deleted entry .md files
+      for (const oldRel of existingFiles) {
+        if (keptFiles.has(oldRel)) continue;
+        const oldAbs = safeResolveNoteFile(info.dirPath, oldRel);
+        if (oldAbs) {
+          try { fs.unlinkSync(oldAbs); } catch {}
+        }
+      }
+    }
+  } catch (err) {
+    return {ok: false, error: err?.message || 'write_failed'};
+  }
+
+  if (!opts.silent) {
+    broadcastChatFoldersChanged(opts.senderId ?? null);
+  }
+  return getProjectMemoryState(opts);
+}
+
+function setProjectMemorySettings(patch = {}, opts = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return {ok: false, error: 'invalid_patch'};
+  }
+  if (typeof patch.autoInjectOnFirstMessage === 'boolean') {
+    const res = saveChatFoldersState(
+      {autoInjectMemory: patch.autoInjectOnFirstMessage},
+      {
+        dataDir: opts.dataDir || '',
+        configFile: opts.configFile || '',
+        senderId: opts.senderId ?? null,
+        silent: opts.silent === true,
+      }
+    );
+    if (!res.ok) return res;
+  }
+  return getProjectMemoryState(opts);
+}
+
 module.exports = {
   start,
   send,
@@ -5049,6 +5468,9 @@ module.exports = {
   saveChatFoldersState,
   syncChatFolderIndex,
   openFolderInFileManager,
+  getProjectMemoryState,
+  saveProjectMemoryScope,
+  setProjectMemorySettings,
   extractChatIdFromUrl,
   normalizeConnectorChatId,
   autostartStatus,

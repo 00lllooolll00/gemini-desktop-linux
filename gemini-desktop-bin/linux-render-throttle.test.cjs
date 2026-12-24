@@ -799,3 +799,81 @@ test('prepareDraftFolderForWebContents overrides default /tmp immediately in dra
   linux.markDraftDefaultFolderCustomized(9003);
   assert.equal(linux.resolveDefaultDraftFolder(9003, mounted), '');
 });
+
+test('project memory integrates directly with basic-memory Markdown directories and settings', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-bm-mem-test-'));
+  const projDir = path.join(tmpBase, 'my-repo');
+  const dataRoot = path.join(tmpBase, 'data');
+  const cfgFile = path.join(tmpBase, 'config', 'chat-folders.json');
+  const bmRoot = path.join(tmpBase, 'basic-memory');
+  fs.mkdirSync(projDir, {recursive: true});
+  fs.mkdirSync(dataRoot, {recursive: true});
+  fs.mkdirSync(bmRoot, {recursive: true});
+
+  t.after(() => {
+    try { fs.rmSync(tmpBase, {recursive: true, force: true}); } catch {}
+  });
+
+  const realProj = fs.realpathSync(projDir);
+  fs.writeFileSync(path.join(dataRoot, 'connected_folders.json'), JSON.stringify({
+    version: 2,
+    accounts: {
+      acct_mem: {mounted: [realProj], byChat: {}},
+    },
+  }));
+
+  const opts = {dataDir: dataRoot, configFile: cfgFile, basicMemoryRoot: bmRoot, silent: true};
+  const linux = loadLinuxWithMockElectron(t);
+  const init = linux.getProjectMemoryState(opts);
+  assert.equal(init.ok, true);
+  assert.equal(init.backend, 'basic-memory');
+  assert.equal(init.accountKey, 'acct_mem');
+  assert.equal(init.autoInjectOnFirstMessage, true);
+  assert.deepEqual(init.scopes, {});
+  const scopeKey = `local:${realProj}`;
+  assert.equal(init.scopeMeta[scopeKey]?.bmDirectory, 'projects/my-repo');
+
+  // Simulate an external basic-memory bm_write creating a Markdown note directly on disk
+  const diskProjMemDir = path.join(bmRoot, 'projects', 'my-repo');
+  fs.mkdirSync(diskProjMemDir, {recursive: true});
+  fs.writeFileSync(path.join(diskProjMemDir, 'architecture.md'), '---\ntitle: Architecture\n---\n\nUses Electron + Go connector.\n');
+
+  const afterBmWrite = linux.getProjectMemoryState(opts);
+  assert.equal(afterBmWrite.scopes[scopeKey]?.entries?.length, 1);
+  assert.equal(afterBmWrite.scopes[scopeKey]?.entries?.[0]?.title, 'Architecture');
+  assert.match(afterBmWrite.scopes[scopeKey]?.entries?.[0]?.content || '', /Electron \+ Go connector/);
+
+  // Save overview notes (index.md) + keep existing entry + add a user entry
+  const saved = linux.saveProjectMemoryScope({
+    scopeKey,
+    label: 'my-repo',
+    notes: 'Use strict semver.',
+    entries: [
+      ...afterBmWrite.scopes[scopeKey].entries,
+      {title: 'Build', content: 'make build-arch', source: 'user'},
+    ],
+  }, opts);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.scopes[scopeKey]?.notes, 'Use strict semver.');
+  assert.equal(saved.scopes[scopeKey]?.entries?.length, 2);
+  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'index.md')), true);
+  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'Build.md')), true);
+
+  const toggled = linux.setProjectMemorySettings({autoInjectOnFirstMessage: false}, opts);
+  assert.equal(toggled.ok, true);
+  assert.equal(toggled.autoInjectOnFirstMessage, false);
+
+  // Clearing notes & entries removes the corresponding Markdown files cleanly
+  const cleared = linux.saveProjectMemoryScope({
+    scopeKey,
+    notes: '',
+    entries: [],
+  }, opts);
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.scopes[scopeKey], undefined);
+  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'index.md')), false);
+  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'architecture.md')), false);
+});
