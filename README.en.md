@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-Unofficial Linux port of the official Google Gemini desktop app for `x86_64`. Built on top of Windows Teamfood `1.25.4`, it runs the official application resources via Electron while using a Rust native module and a Go connector for Linux desktop integration and local Tasks.
+Unofficial Linux port of the official Google Gemini desktop app for `x86_64`. Built on top of Windows Teamfood `1.28.7`, it runs the official application resources via Electron while using a Rust native module and a Go connector for Linux desktop integration and local Tasks.
 
 ## Installation
 
@@ -24,6 +24,19 @@ You can also download builds for your distribution from [GitHub Releases](https:
 | AppImage-capable distros | `.AppImage` | `chmod +x ./Gemini-Desktop-*.AppImage` then run directly |
 
 After installation, launch **Gemini** from your application menu or run `gemini-desktop`. The upstream built-in updater is disabled; please update through your original installation channel.
+
+## Features & Where to Find Them
+
+| Feature | Location | Default |
+| --- | --- | --- |
+| Desktop Settings | Bottom-left Settings → Desktop settings / Tray menu / `--open-settings` | Always available |
+| What's New & Feature Guide | Auto-opens once after upgrade / Settings → About / Tray menu | Once per version |
+| Local Tasks & Connected Folders | Settings → Tasks | After sign-in |
+| Built-in Scripts | Settings → Scripts → Built-in scripts (wide-chat, export, auto-allow, default Tasks, task thinking level, continue in new task, chat folders, @file mention, etc.) | Individually toggleable |
+| Custom Userscripts | Settings → Scripts → Custom scripts (`~/.config/gemini-desktop/userscripts/*.js`) | Off by default |
+| Mini Chat & Global Shortcuts | Settings → General (main toggle defaults to `Alt+G`) | `Alt+G` enabled |
+| Window Capture Permission | Settings → Privacy → Window capture | Ask on use |
+| DevTools Menu & Local CDP | Settings → Scripts → Developer tools | Off by default |
 
 ## Desktop Features
 

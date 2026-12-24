@@ -202,7 +202,7 @@ function isGeminiMainPageUrl(rawUrl) {
 
 function isInternalOverlayUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return false;
-  return /\/(?:settings|top_bar|back_bar|find_bar|permission_dialog|display_capture_dialog|crash_reporting_dialog|update_banner)\.html(?:[?#]|$)/.test(rawUrl);
+  return /\/(?:settings|top_bar|back_bar|find_bar|permission_dialog|display_capture_dialog|crash_reporting_dialog|update_banner|whats_new)\.html(?:[?#]|$)/.test(rawUrl);
 }
 
 function findMainWebContents() {
@@ -677,6 +677,7 @@ function trackMainWindowBounds(win, onBoundsChange) {
   win.on('resize', handleBoundsEvent);
   win.on('closed', () => clearRestoreTimer(state));
   attachWindowRenderThrottle(win);
+  try { require('./linux-whats-new.cjs').trackMainWindow(win); } catch {}
 }
 
 function hideMainWindow(win) {
@@ -962,6 +963,7 @@ function refreshTrayMenu() {
     {label: translate('reload_gemini'), click: () => reloadMainWindow()},
     {type: 'separator'},
     {label: translate('tray_settings'), click: () => emit({cmd: 'OPEN_SETTINGS'})},
+    {label: trayWhatsNewLabel(), click: () => openWhatsNewFromTray()},
     ...(isDevToolsMenuEnabled() ? [{label: trayDevToolsLabel(), click: () => openDevTools()}] : []),
     ...(hasAnyEnabledUserscripts() ? [{label: trayDisableAllScriptsLabel(), click: () => disableAllUserscriptsFromTray()}] : []),
     {label: translate('switch_account'), click: () => emit({cmd: 'SWITCH_ACCOUNT'})},
@@ -987,6 +989,15 @@ function start(callback, getSetting, getTranslation) {
   refreshTrayMenu();
   try {
     require('./linux-userscripts.cjs').onStateChanged(() => refreshTrayMenu());
+  } catch {}
+  try {
+    require('./linux-whats-new.cjs').init({
+      emit,
+      resolveLocale,
+      mainWindow,
+      findMainWebContents,
+      isGeminiMainPageUrl,
+    });
   } catch {}
   tray.on('click', () => emit({cmd: 'SHOW'}));
   registerMainShortcut();
@@ -1025,6 +1036,7 @@ function stop() {
     clearTimeout(proactiveRefreshTimer);
     proactiveRefreshTimer = null;
   }
+  try { require('./linux-whats-new.cjs').stop(); } catch {}
   globalShortcut.unregisterAll();
   mainShortcut = null;
   stcShortcut = null;
@@ -1384,6 +1396,7 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_oauth_failed_title: 'Authorization Failed',
     linux_oauth_failed_detail: 'Unable to authorize local tasks. Please try again from Gemini.',
     linux_desktop_settings_menu_item: 'Desktop settings',
+    linux_tray_whats_new: "What's New & Guide",
     linux_tray_devtools: 'Open DevTools',
     linux_tray_disable_all_scripts: 'Disable all scripts',
     linux_capture_entire_screen: 'Entire screen (live)',
@@ -1422,6 +1435,7 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_oauth_failed_title: '授权失败',
     linux_oauth_failed_detail: '无法授权本地任务，请返回 Gemini 重试。',
     linux_desktop_settings_menu_item: '桌面版设置',
+    linux_tray_whats_new: '更新内容与功能指南',
     linux_tray_devtools: '打开开发者工具',
     linux_tray_disable_all_scripts: '禁用全部脚本',
     linux_capture_entire_screen: '整个屏幕（实时）',
@@ -1460,6 +1474,7 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_oauth_failed_title: '授權失敗',
     linux_oauth_failed_detail: '無法授權本機任務，請返回 Gemini 重試。',
     linux_desktop_settings_menu_item: '桌面版設定',
+    linux_tray_whats_new: '更新內容與功能指南',
     linux_tray_devtools: '開啟開發人員工具',
     linux_tray_disable_all_scripts: '停用全部腳本',
     linux_capture_entire_screen: '整個螢幕（即時）',
@@ -1498,6 +1513,7 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_oauth_failed_title: '認証に失敗しました',
     linux_oauth_failed_detail: 'ローカル タスクを認証できませんでした。Gemini からもう一度お試しください。',
     linux_desktop_settings_menu_item: 'デスクトップ設定',
+    linux_tray_whats_new: '新機能とガイド',
     linux_tray_devtools: '開発者ツールを開く',
     linux_tray_disable_all_scripts: 'すべてのスクリプトを無効化',
     linux_capture_entire_screen: '画面全体（ライブ）',
@@ -1536,6 +1552,7 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_oauth_failed_title: '인증 실패',
     linux_oauth_failed_detail: '로컬 작업을 인증할 수 없습니다. Gemini에서 다시 시도하세요.',
     linux_desktop_settings_menu_item: '데스크톱 설정',
+    linux_tray_whats_new: '새 기능 및 가이드',
     linux_tray_devtools: '개발자 도구 열기',
     linux_tray_disable_all_scripts: '모든 스크립트 비활성화',
     linux_capture_entire_screen: '전체 화면(실시간)',
@@ -1583,6 +1600,20 @@ function trayDisableAllScriptsLabel() {
   return dict.linux_tray_disable_all_scripts;
 }
 
+function trayWhatsNewLabel() {
+  const dict = LINUX_SETTINGS_MESSAGES[resolveLocale()] || LINUX_SETTINGS_MESSAGES.en;
+  return dict.linux_tray_whats_new || LINUX_SETTINGS_MESSAGES.en.linux_tray_whats_new;
+}
+
+function openWhatsNewFromTray() {
+  try {
+    emit?.({cmd: 'SHOW'});
+    const win = mainWindow();
+    if (win) require('./linux-whats-new.cjs').open(win, {mode: 'manual', source: 'tray'});
+  } catch (err) {
+    console.warn('[linux] Failed to open What\'s New:', err?.message || err);
+  }
+}
 function settingsMessages() {
   const dict = LINUX_SETTINGS_MESSAGES[resolveLocale()] || LINUX_SETTINGS_MESSAGES.en;
   return {
