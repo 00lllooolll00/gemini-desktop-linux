@@ -8,6 +8,7 @@ const path = require('node:path');
 const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
 const METADATA_SCAN_LINES = 40;
 const VALID_TARGETS = new Set(['all', 'main', 'minichat']);
+const VALID_RUN_AT = new Set(['document-idle', 'document-start']);
 
 const MESSAGES = {
   en: {
@@ -315,11 +316,12 @@ function parseScriptMetadata(source, filename, locale = 'en') {
   let defaultName = null;
   let defaultDescription = null;
   let target = 'all';
+  let runAt = 'document-idle';
 
   if (typeof source === 'string' && source) {
     const lines = source.split(/\r?\n/, METADATA_SCAN_LINES);
     for (const line of lines) {
-      const match = /^\s*\/\/\s*@(name|description|target)(?::([A-Za-z0-9_-]+))?\s+(.+?)\s*$/.exec(line);
+      const match = /^\s*\/\/\s*@(name|description|target|run-at)(?::([A-Za-z0-9_-]+))?\s+(.+?)\s*$/.exec(line);
       if (!match) continue;
       const key = match[1];
       const langRaw = match[2] || '';
@@ -329,6 +331,12 @@ function parseScriptMetadata(source, filename, locale = 'en') {
       if (key === 'target' && !langRaw) {
         const normalized = value.toLowerCase();
         target = VALID_TARGETS.has(normalized) ? normalized : 'all';
+        continue;
+      }
+
+      if (key === 'run-at' && !langRaw) {
+        const normalized = value.toLowerCase();
+        runAt = VALID_RUN_AT.has(normalized) ? normalized : 'document-idle';
         continue;
       }
 
@@ -354,6 +362,7 @@ function parseScriptMetadata(source, filename, locale = 'en') {
     name: lookupLocalizedValue(names, defaultName, locale, filename),
     description: lookupLocalizedValue(descriptions, defaultDescription, locale, ''),
     target,
+    runAt,
   };
 }
 
@@ -567,11 +576,13 @@ function createUserscriptsManager(deps = {}) {
   const trackedContents = new Set();
   const injectSeq = new WeakMap();
   const wcInjectedScripts = new WeakMap();
+  const wcEarlyScripts = new WeakMap();
   const lastErrors = new Map();
   const devToolsMenuListeners = new Set();
   const stateListeners = new Set();
   let initialized = false;
   let ipcRegistered = false;
+  let earlyIpcRegistered = false;
   let dirWatcher = null;
   let watchTimer = null;
   const WATCH_DEBOUNCE_MS = 300;
@@ -840,6 +851,7 @@ function createUserscriptsManager(deps = {}) {
         name: meta.name,
         description: meta.description,
         target: meta.target,
+        runAt: meta.runAt,
         enabled,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
@@ -994,6 +1006,61 @@ function createUserscriptsManager(deps = {}) {
     }
   }
 
+  function getEarlyScriptsPayload(wc, rawUrl) {
+    if (!isAllowedTargetUrl(rawUrl)) return null;
+    if (isSafeMode() || crashGuard.paused) {
+      if (wc) wcEarlyScripts.delete(wc);
+      return {bootstrap: '', scripts: []};
+    }
+    const cfg = getConfig();
+    const locale = resolveLocale();
+    const surface = detectSurface(rawUrl);
+    const allScripts = readScriptsInternal(cfg, true, locale);
+    const earlyScripts = allScripts.filter(
+      s => s.runAt === 'document-start' && isScriptEligible(s, cfg) && (s.target === 'all' || s.target === surface)
+    );
+    if (earlyScripts.length === 0) {
+      if (wc) wcEarlyScripts.delete(wc);
+      return {bootstrap: '', scripts: []};
+    }
+    const ids = earlyScripts.map(s => s.id || s.filename);
+    if (wc) {
+      wcEarlyScripts.set(wc, {url: rawUrl, ids: new Set(ids)});
+      wcInjectedScripts.set(wc, {ids, at: Date.now()});
+    }
+    return {
+      bootstrap: BOOTSTRAP_CODE,
+      scripts: earlyScripts.map(s => ({
+        id: s.id || s.filename,
+        code: buildScriptCode(s, surface, locale),
+      })),
+    };
+  }
+
+  function getEligibleEarlyScriptIds(scripts, cfg) {
+    const ids = new Set();
+    if (isSafeMode() || crashGuard.paused) return ids;
+    for (const s of scripts) {
+      if (s.runAt === 'document-start' && isScriptEligible(s, cfg)) {
+        ids.add(s.id || s.filename);
+      }
+    }
+    return ids;
+  }
+
+  function reloadViewsMatchingTargets(targetSet) {
+    const reloaded = new Set();
+    for (const wc of [...trackedContents].filter(isLiveAllowedWebContents)) {
+      const surface = detectSurface(wc.getURL());
+      if (targetSet.has('all') || targetSet.has(surface) || wcEarlyScripts.has(wc)) {
+        wcEarlyScripts.delete(wc);
+        try { wc.reload?.(); } catch {}
+        reloaded.add(wc);
+      }
+    }
+    return reloaded;
+  }
+
   async function injectIntoWebContents(wc, options = {}) {
     const forceReload = options.forceReload === true;
     const cleanupWhenDisabled = options.cleanupWhenDisabled === true;
@@ -1073,10 +1140,15 @@ function createUserscriptsManager(deps = {}) {
     if (activeScripts.length > 0) {
       wcInjectedScripts.set(wc, {ids: activeScripts.map(s => s.id || s.filename), at: Date.now()});
     }
+    const earlyEntry = wcEarlyScripts.get(wc);
     let injected = 0;
     for (const script of activeScripts) {
       if (isStale()) break;
       const errKey = script.id || script.filename;
+      if (!forceReload && script.runAt === 'document-start' && earlyEntry?.ids?.has(errKey)) {
+        injected++;
+        continue;
+      }
       const code = buildScriptCode(script, surface, locale, options.pageLoad);
       try {
         const res = await wc.executeJavaScript(code);
@@ -1107,7 +1179,8 @@ function createUserscriptsManager(deps = {}) {
       forceReload: options.forceReload !== false,
       cleanupWhenDisabled: options.cleanupWhenDisabled !== false,
     };
-    const targets = [...trackedContents].filter(isLiveAllowedWebContents);
+    const excludeWcs = options.excludeWcs || null;
+    const targets = [...trackedContents].filter(wc => isLiveAllowedWebContents(wc) && !(excludeWcs && excludeWcs.has(wc)));
     let injectedViews = 0;
     await Promise.all(targets.map(async wc => {
       const res = await injectIntoWebContents(wc, opts);
@@ -1125,9 +1198,15 @@ function createUserscriptsManager(deps = {}) {
       wc.once('destroyed', () => {
         trackedContents.delete(wc);
         wcInjectedScripts.delete(wc);
+        wcEarlyScripts.delete(wc);
       });
     }
     if (typeof wc.on === 'function') {
+      wc.on('did-start-navigation', (_ev, _url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) {
+          wcEarlyScripts.delete(wc);
+        }
+      });
       wc.on('dom-ready', () => {
         injectIntoWebContents(wc, {forceReload: false, cleanupWhenDisabled: false, pageLoad: true}).catch(err => {
           logger.warn('[userscripts] dom-ready injection error:', err?.message || err);
@@ -1174,6 +1253,24 @@ function createUserscriptsManager(deps = {}) {
       watchTimer = null;
       const cfg = getConfig();
       if (!cfg.enabled || !cfg.autoReload || isSafeMode() || crashGuard.paused) return;
+      const scripts = listScripts(cfg);
+      const earlyIds = getEligibleEarlyScriptIds(scripts, cfg);
+      const hasLoadedEarly = [...trackedContents].some(wc => wcEarlyScripts.has(wc));
+      if (earlyIds.size > 0 || hasLoadedEarly) {
+        const targets = new Set();
+        if (hasLoadedEarly) {
+          targets.add('all');
+        } else {
+          for (const s of scripts) {
+            if (earlyIds.has(s.id || s.filename)) targets.add(s.target || 'all');
+          }
+        }
+        const reloaded = reloadViewsMatchingTargets(targets);
+        reloadAll({forceReload: true, cleanupWhenDisabled: true, excludeWcs: reloaded}).catch(err => {
+          logger.warn('[userscripts] Auto-reload error:', err?.message || err);
+        });
+        return;
+      }
       reloadAll({forceReload: true, cleanupWhenDisabled: true}).catch(err => {
         logger.warn('[userscripts] Auto-reload error:', err?.message || err);
       });
@@ -1209,6 +1306,40 @@ function createUserscriptsManager(deps = {}) {
     }
   }
 
+  function registerEarlyIpc(electron) {
+    if (earlyIpcRegistered) return;
+    const ipcMain = electron?.ipcMain;
+    if (!ipcMain || typeof ipcMain.on !== 'function') return;
+    earlyIpcRegistered = true;
+
+    ipcMain.on('linux:get-early-userscripts', (ev, rawUrl) => {
+      if (ev.senderFrame && ev.sender?.mainFrame && ev.senderFrame !== ev.sender.mainFrame) {
+        ev.returnValue = null;
+        return;
+      }
+      const frameUrl = ev.senderFrame?.url || ev.sender?.getURL?.() || (typeof rawUrl === 'string' ? rawUrl : '');
+      if (!isAllowedTargetUrl(frameUrl)) {
+        ev.returnValue = null;
+        return;
+      }
+      if (ev.sender) attachWebContents(ev.sender);
+      ev.returnValue = getEarlyScriptsPayload(ev.sender, frameUrl);
+    });
+
+    ipcMain.on('linux:early-userscript-result', (ev, payload) => {
+      if (ev.senderFrame && ev.sender?.mainFrame && ev.senderFrame !== ev.sender.mainFrame) return;
+      const frameUrl = ev.senderFrame?.url || ev.sender?.getURL?.() || '';
+      if (!isAllowedTargetUrl(frameUrl)) return;
+      if (!payload || typeof payload.id !== 'string') return;
+      if (!wcEarlyScripts.get(ev.sender)?.ids?.has(payload.id)) return;
+      if (payload.ok === false) {
+        lastErrors.set(payload.id, String(payload.error || 'Unknown script error'));
+      } else {
+        lastErrors.delete(payload.id);
+      }
+    });
+  }
+
   function init(electronMod) {
     if (electronMod) cachedElectron = electronMod;
     if (initialized) return;
@@ -1216,6 +1347,7 @@ function createUserscriptsManager(deps = {}) {
     const app = electron?.app;
     if (!app || typeof app.on !== 'function') return;
     initialized = true;
+    registerEarlyIpc(electron);
     app.on('web-contents-created', (_ev, wc) => {
       attachWebContents(wc);
     });
@@ -1270,19 +1402,28 @@ function createUserscriptsManager(deps = {}) {
   }
 
   async function disableAllScripts(options = {}) {
+    const beforeCfg = getConfig();
+    const hadEarly =
+      getEligibleEarlyScriptIds(listScripts(beforeCfg), beforeCfg).size > 0 ||
+      [...trackedContents].some(wc => wcEarlyScripts.has(wc));
     applyConfigPatch({disableAll: true});
     lastErrors.clear();
     syncWatcher();
     await reloadAll({forceReload: true, cleanupWhenDisabled: true});
+    let reloaded = new Set();
     if (options.reloadPages === true) {
       for (const wc of [...trackedContents].filter(isLiveAllowedWebContents)) {
+        wcEarlyScripts.delete(wc);
         try {
           wc.reload?.();
+          reloaded.add(wc);
         } catch {}
       }
+    } else if (hadEarly) {
+      reloaded = reloadViewsMatchingTargets(new Set(['all']));
     }
     notifyStateChanged();
-    return getLiveState();
+    return {...(await getLiveState()), reloadedViews: reloaded.size};
   }
 
   function registerSettingsIpc(ipcHelper, isAuthorized) {
@@ -1303,8 +1444,36 @@ function createUserscriptsManager(deps = {}) {
         if (patch && typeof patch === 'object' && patch.disableAll === true) {
           return await disableAllScripts({reloadPages: patch.reloadPages === true});
         }
+        const beforeCfg = getConfig();
+        const beforeScripts = listScripts(beforeCfg);
+        const beforeEarly = getEligibleEarlyScriptIds(beforeScripts, beforeCfg);
+        const scriptTargetMap = new Map(beforeScripts.map(s => [s.id || s.filename, s.target || 'all']));
+
         applyConfigPatch(patch);
         syncWatcher();
+
+        const afterCfg = getConfig();
+        const afterScripts = listScripts(afterCfg);
+        const afterEarly = getEligibleEarlyScriptIds(afterScripts, afterCfg);
+        for (const s of afterScripts) scriptTargetMap.set(s.id || s.filename, s.target || 'all');
+
+        const changedTargets = new Set();
+        for (const id of beforeEarly) {
+          if (!afterEarly.has(id)) changedTargets.add(scriptTargetMap.get(id) || 'all');
+        }
+        for (const id of afterEarly) {
+          if (!beforeEarly.has(id)) changedTargets.add(scriptTargetMap.get(id) || 'all');
+        }
+        if (patch && patch.resumeCrashGuard === true && afterEarly.size > 0) {
+          for (const id of afterEarly) changedTargets.add(scriptTargetMap.get(id) || 'all');
+        }
+
+        if (changedTargets.size > 0) {
+          const reloaded = reloadViewsMatchingTargets(changedTargets);
+          await reloadAll({forceReload: true, cleanupWhenDisabled: true, excludeWcs: reloaded});
+          return {...(await getLiveState()), reloadedViews: reloaded.size};
+        }
+
         await reloadAll({forceReload: true, cleanupWhenDisabled: true});
         return getLiveState();
       } catch (err) {
@@ -1315,6 +1484,23 @@ function createUserscriptsManager(deps = {}) {
     ipcHelper.handleIpc('settings:reload-userscripts', async ev => {
       if (!guard(ev)) return {ok: false, error: 'Unauthorized.'};
       syncWatcher();
+      const cfg = getConfig();
+      const scripts = listScripts(cfg);
+      const earlyIds = getEligibleEarlyScriptIds(scripts, cfg);
+      const hasLoadedEarly = [...trackedContents].some(wc => wcEarlyScripts.has(wc));
+      if (earlyIds.size > 0 || hasLoadedEarly) {
+        const targets = new Set();
+        if (hasLoadedEarly) {
+          targets.add('all');
+        } else {
+          for (const s of scripts) {
+            if (earlyIds.has(s.id || s.filename)) targets.add(s.target || 'all');
+          }
+        }
+        const reloaded = reloadViewsMatchingTargets(targets);
+        const res = await reloadAll({forceReload: true, cleanupWhenDisabled: true, excludeWcs: reloaded});
+        return {...(await getLiveState()), injectedViews: res.injectedViews, reloadedViews: reloaded.size};
+      }
       const res = await reloadAll({forceReload: true, cleanupWhenDisabled: true});
       return {...(await getLiveState()), injectedViews: res.injectedViews};
     });
@@ -1375,12 +1561,31 @@ function createUserscriptsManager(deps = {}) {
       if (!target) return {ok: false, error: 'Invalid script identifier.'};
       if (target.builtin) return {ok: false, error: 'Built-in scripts cannot be modified or deleted.'};
       try {
+        let deletedEarlyTarget = null;
+        try {
+          const existing = fs.readFileSync(target.fullPath, 'utf8');
+          const meta = parseScriptMetadata(existing, target.filename);
+          if (meta.runAt === 'document-start') deletedEarlyTarget = meta.target || 'all';
+        } catch {}
+        if (!deletedEarlyTarget) {
+          for (const wc of trackedContents) {
+            if (wcEarlyScripts.get(wc)?.ids?.has(target.id)) {
+              deletedEarlyTarget = 'all';
+              break;
+            }
+          }
+        }
         fs.rmSync(target.fullPath, {force: true});
         lastErrors.delete(target.id);
         const cfg = loadRawConfig();
         if (cfg.disabledScripts.includes(target.filename)) {
           cfg.disabledScripts = cfg.disabledScripts.filter(f => f !== target.filename);
           saveConfig(cfg);
+        }
+        if (deletedEarlyTarget) {
+          const reloaded = reloadViewsMatchingTargets(new Set([deletedEarlyTarget]));
+          await reloadAll({forceReload: true, cleanupWhenDisabled: true, excludeWcs: reloaded});
+          return {...(await getLiveState()), reloadedViews: reloaded.size};
         }
         await reloadAll({forceReload: true, cleanupWhenDisabled: true});
         return getLiveState();
@@ -1421,6 +1626,7 @@ function createUserscriptsManager(deps = {}) {
     syncWatcher,
     stopWatcher,
     attachWebContents,
+    getEarlyScriptsPayload,
     injectIntoWebContents,
     reloadAll,
     registerSettingsIpc,
