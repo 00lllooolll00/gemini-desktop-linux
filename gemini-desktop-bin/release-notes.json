@@ -6,7 +6,7 @@
       "tag": "v1.28.7-1",
       "version": "1.28.7",
       "pkgrel": 1,
-      "previousTag": "v1.27.8-1",
+      "previousTag": "v1.27.2-1",
       "date": "2026-12-24",
       "title": {
         "zh_CN": "应用内更新指南、任务思考程度与带记录新开任务",
@@ -334,14 +334,14 @@
       "items": [
         {
           "title": {
-            "zh_CN": "6 个内置增强脚本（独立开关）",
-            "zh_TW": "6 個內建增強腳本（獨立開關）",
-            "en": "6 Built-in Enhancement Scripts"
+            "zh_CN": "14 个内置增强脚本（独立开关）",
+            "zh_TW": "14 個內建增強腳本（獨立開關）",
+            "en": "14 Built-in Enhancement Scripts"
           },
           "desc": {
-            "zh_CN": "包含全宽聊天（wide-chat.js）、导出对话（export-chat.js，位于对话右上角 ⋮ 菜单）、自动允许操作（auto-allow-actions.js，位于输入框左下角工具栏，内置远程计算机防误触）、默认 Tasks 模式（default-tasks-mode.js）、任务模式思考程度（task-thinking-level.js，@run-at document-start）与带记录新开任务（continue-in-new-task.js，位于对话右上角 ⋮ 菜单）。",
-            "zh_TW": "包含全寬聊天（wide-chat.js）、匯出對話（export-chat.js，位於對話右上角 ⋮ 選單）、自動允許操作（auto-allow-actions.js，位於輸入框左下角工具列，內建遠端電腦防誤觸）、預設 Tasks 模式（default-tasks-mode.js）、任務模式思考程度（task-thinking-level.js，@run-at document-start）與帶紀錄新開任務（continue-in-new-task.js，位於對話右上角 ⋮ 選單）。",
-            "en": "Includes wide-chat.js (full-width layout), export-chat.js (conversation top-right ⋮ menu), auto-allow-actions.js (input bottom-left toolbar with remote computer guard), default-tasks-mode.js (auto-switch to Tasks), task-thinking-level.js (@run-at document-start), and continue-in-new-task.js (conversation top-right ⋮ menu)."
+            "zh_CN": "除全宽聊天（wide-chat.js）、导出对话（export-chat.js）、自动允许操作（auto-allow-actions.js，含远程计算机防误触）、默认 Tasks 模式（default-tasks-mode.js）、任务模式思考程度（task-thinking-level.js，@run-at document-start）与带记录新开任务（continue-in-new-task.js）外，本 fork 还内置项目文件夹与 basic-memory 项目记忆（chat-folders.js）、@文件路径模糊引用（file-mention.js）、默认模型（default-model.js）、用量条（usage-bar.js）、MCP 图片预览（mcp-image-preview.js）、对话轮次导航（turn-navigator.js）、自动滚动底部（auto-scroll-bottom.js）与长对话性能优化（perf-long-chat.js）。",
+            "zh_TW": "除全寬聊天（wide-chat.js）、匯出對話（export-chat.js）、自動允許操作（auto-allow-actions.js，含遠端電腦防誤觸）、預設 Tasks 模式（default-tasks-mode.js）、任務模式思考程度（task-thinking-level.js，@run-at document-start）與帶紀錄新開任務（continue-in-new-task.js）外，本 fork 亦內建專案資料夾與 basic-memory 專案記憶（chat-folders.js）、@檔案路徑模糊引用（file-mention.js）、預設模型（default-model.js）、用量列（usage-bar.js）、MCP 圖片預覽（mcp-image-preview.js）、對話輪次導覽（turn-navigator.js）、自動捲動底部（auto-scroll-bottom.js）與長對話效能最佳化（perf-long-chat.js）。",
+            "en": "Includes wide-chat.js, export-chat.js, auto-allow-actions.js (with remote computer guard), default-tasks-mode.js, task-thinking-level.js (@run-at document-start), and continue-in-new-task.js, plus fork-specific scripts: chat-folders.js (sidebar project folders & basic-memory project memory), file-mention.js (@ fuzzy file/folder mention), default-model.js, usage-bar.js, mcp-image-preview.js, turn-navigator.js, auto-scroll-bottom.js, and perf-long-chat.js."
           },
           "location": {
             "zh_CN": "设置 → 脚本 → 内置脚本",

@@ -840,40 +840,112 @@ test('project memory integrates directly with basic-memory Markdown directories 
   const diskProjMemDir = path.join(bmRoot, 'projects', 'my-repo');
   fs.mkdirSync(diskProjMemDir, {recursive: true});
   fs.writeFileSync(path.join(diskProjMemDir, 'architecture.md'), '---\ntitle: Architecture\n---\n\nUses Electron + Go connector.\n');
+  // Also place a >256KB file that readBasicMemoryScopeFromDisk skips; saving must never delete it
+  const bigNotePath = path.join(diskProjMemDir, 'large-reference.md');
+  fs.writeFileSync(bigNotePath, 'x'.repeat(260 * 1024));
 
   const afterBmWrite = linux.getProjectMemoryState(opts);
   assert.equal(afterBmWrite.scopes[scopeKey]?.entries?.length, 1);
   assert.equal(afterBmWrite.scopes[scopeKey]?.entries?.[0]?.title, 'Architecture');
   assert.match(afterBmWrite.scopes[scopeKey]?.entries?.[0]?.content || '', /Electron \+ Go connector/);
 
-  // Save overview notes (index.md) + keep existing entry + add a user entry
+  // Simulate another concurrent MCP write before saving the stale modal snapshot
+  const concurrentNotePath = path.join(diskProjMemDir, 'concurrent-mcp.md');
+  fs.writeFileSync(concurrentNotePath, '---\ntitle: Concurrent\n---\n\nWritten while modal open.\n');
+
+  // Save overview notes > 8000 chars (up to 24000) + keep existing entry + add a user entry
+  const longNotes = 'Use strict semver.\n' + 'A'.repeat(10000);
   const saved = linux.saveProjectMemoryScope({
     scopeKey,
     label: 'my-repo',
-    notes: 'Use strict semver.',
+    notes: longNotes,
     entries: [
       ...afterBmWrite.scopes[scopeKey].entries,
       {title: 'Build', content: 'make build-arch', source: 'user'},
     ],
   }, opts);
   assert.equal(saved.ok, true);
-  assert.equal(saved.scopes[scopeKey]?.notes, 'Use strict semver.');
-  assert.equal(saved.scopes[scopeKey]?.entries?.length, 2);
+  assert.equal(saved.scopes[scopeKey]?.notes.length, longNotes.length);
+  assert.equal(saved.scopes[scopeKey]?.entries?.length, 3);
   assert.equal(fs.existsSync(path.join(diskProjMemDir, 'index.md')), true);
   assert.equal(fs.existsSync(path.join(diskProjMemDir, 'Build.md')), true);
+  assert.equal(fs.existsSync(concurrentNotePath), true);
+  assert.equal(fs.existsSync(bigNotePath), true);
 
   const toggled = linux.setProjectMemorySettings({autoInjectOnFirstMessage: false}, opts);
   assert.equal(toggled.ok, true);
   assert.equal(toggled.autoInjectOnFirstMessage, false);
 
-  // Clearing notes & entries removes the corresponding Markdown files cleanly
+  // Explicit deletion removes only the named files and leaves unseen/concurrent files intact
   const cleared = linux.saveProjectMemoryScope({
     scopeKey,
     notes: '',
     entries: [],
+    deletedFiles: ['architecture.md', 'Build.md'],
   }, opts);
   assert.equal(cleared.ok, true);
-  assert.equal(cleared.scopes[scopeKey], undefined);
   assert.equal(fs.existsSync(path.join(diskProjMemDir, 'index.md')), false);
   assert.equal(fs.existsSync(path.join(diskProjMemDir, 'architecture.md')), false);
+  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'Build.md')), false);
+  assert.equal(fs.existsSync(concurrentNotePath), true);
+  assert.equal(fs.existsSync(bigNotePath), true);
+});
+
+test('project memory isolates mounted folders sharing the same basename', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-bm-dup-test-'));
+  const dirA = path.join(tmpBase, 'work', 'frontend');
+  const dirB = path.join(tmpBase, 'personal', 'frontend');
+  const dataRoot = path.join(tmpBase, 'data');
+  const cfgFile = path.join(tmpBase, 'config', 'chat-folders.json');
+  const bmRoot = path.join(tmpBase, 'basic-memory');
+  fs.mkdirSync(dirA, {recursive: true});
+  fs.mkdirSync(dirB, {recursive: true});
+  fs.mkdirSync(dataRoot, {recursive: true});
+  fs.mkdirSync(bmRoot, {recursive: true});
+
+  t.after(() => {
+    try { fs.rmSync(tmpBase, {recursive: true, force: true}); } catch {}
+  });
+
+  const realA = fs.realpathSync(dirA);
+  const realB = fs.realpathSync(dirB);
+  fs.writeFileSync(path.join(dataRoot, 'connected_folders.json'), JSON.stringify({
+    version: 2,
+    accounts: {acct_dup: {mounted: [realA, realB], byChat: {}}},
+  }));
+
+  const opts = {dataDir: dataRoot, configFile: cfgFile, basicMemoryRoot: bmRoot, silent: true};
+  const linux = loadLinuxWithMockElectron(t);
+  const init = linux.getProjectMemoryState(opts);
+  const bmDirA = init.scopeMeta[`local:${realA}`]?.bmDirectory;
+  const bmDirB = init.scopeMeta[`local:${realB}`]?.bmDirectory;
+  assert.ok(bmDirA && bmDirB);
+  assert.notEqual(bmDirA, bmDirB);
+
+  linux.saveProjectMemoryScope({scopeKey: `local:${realA}`, label: 'work-fe', notes: 'Work notes'}, opts);
+  const after = linux.saveProjectMemoryScope({scopeKey: `local:${realB}`, label: 'personal-fe', notes: 'Personal notes'}, opts);
+  assert.equal(after.scopes[`local:${realA}`]?.notes, 'Work notes');
+  assert.equal(after.scopes[`local:${realB}`]?.notes, 'Personal notes');
+});
+
+test('preload patch exposes project memory methods on geminiLinuxFolders (not geminiLinuxModel)', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const rules = JSON.parse(fs.readFileSync(path.join(__dirname, 'linux-patches.json'), 'utf8'));
+  const rule = rules.find(r => r.id === 'linux-preload-early-userscripts');
+  assert.ok(rule, 'linux-preload-early-userscripts rule must exist');
+
+  const modelIdx = rule.fix.indexOf('exposeInMainWorld("geminiLinuxModel"');
+  const foldersIdx = rule.fix.indexOf('exposeInMainWorld("geminiLinuxFolders"');
+  assert.ok(modelIdx >= 0 && foldersIdx > modelIdx);
+  const modelChunk = rule.fix.slice(modelIdx, foldersIdx);
+  const foldersChunk = rule.fix.slice(foldersIdx);
+
+  for (const method of ['getMemoryState', 'saveMemoryScope', 'setMemorySettings']) {
+    assert.equal(modelChunk.includes(method), false, `${method} must not be on geminiLinuxModel`);
+    assert.equal(foldersChunk.includes(method), true, `${method} must be on geminiLinuxFolders`);
+  }
 });

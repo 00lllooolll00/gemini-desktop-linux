@@ -71,7 +71,7 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertIn("Built-in Script: Task Thinking Level (task-thinking-level.js)", md)
         self.assertIn("功能位置：`设置 → 脚本 → 内置脚本`", md)
         self.assertIn("Where to find: `Settings → Scripts → Built-in scripts`", md)
-        self.assertIn("https://github.com/00lllooolll00/gemini-desktop-linux/compare/v1.27.8-1...v1.28.7-1", md)
+        self.assertIn("https://github.com/00lllooolll00/gemini-desktop-linux/compare/v1.27.2-1...v1.28.7-1", md)
         self.assertNotIn("电脑控制", md)
 
     def test_missing_tag_returns_exit_code_2(self):

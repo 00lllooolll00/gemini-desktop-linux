@@ -5082,13 +5082,45 @@ function sanitizeSlugSegment(raw, fallback = 'note') {
   return cleaned;
 }
 
-function resolveBasicMemoryScopeDir(scopeKey, rootDir) {
+function readScopeOwnerFolderPath(dirPath) {
+  try {
+    const raw = fs.readFileSync(path.join(dirPath, 'index.md'), 'utf8');
+    const fmMatch = raw.replace(/\r\n/g, '\n').match(/^---\n([\s\S]*?)\n---/);
+    if (!fmMatch) return '';
+    for (const line of fmMatch[1].split('\n')) {
+      const m = line.match(/^folder_path\s*:\s*(.*)$/i);
+      if (!m) continue;
+      let v = m[1].trim();
+      if (v.startsWith('"') && v.endsWith('"')) {
+        try { v = JSON.parse(v); } catch { v = v.slice(1, -1); }
+      } else if (v.startsWith("'") && v.endsWith("'")) {
+        v = v.slice(1, -1);
+      }
+      return normalizeFolderDirPath(v, {requireExists: false}) || '';
+    }
+  } catch {}
+  return '';
+}
+
+function resolveBasicMemoryScopeDir(scopeKey, rootDir, mountedDirs = []) {
   const normKey = normalizeMemoryScopeKey(scopeKey);
   if (!normKey) return null;
   if (normKey.startsWith('local:')) {
     const folderPath = normKey.slice(6);
     const base = folderPath === '/' ? 'root' : path.basename(folderPath);
-    const slug = sanitizeSlugSegment(base, 'workspace');
+    const baseSlug = sanitizeSlugSegment(base, 'workspace');
+    const plainDir = path.join(rootDir, 'projects', baseSlug);
+    const ownerPath = readScopeOwnerFolderPath(plainDir);
+    const hasMountedCollision = Array.isArray(mountedDirs) && mountedDirs.some(d => {
+      if (typeof d !== 'string' || d === folderPath) return false;
+      const otherBase = d === '/' ? 'root' : path.basename(d);
+      return sanitizeSlugSegment(otherBase, 'workspace') === baseSlug;
+    });
+    let slug = baseSlug;
+    if ((ownerPath && ownerPath !== folderPath) || (hasMountedCollision && ownerPath !== folderPath)) {
+      const hash = crypto.createHash('sha1').update(folderPath).digest('hex').slice(0, 6);
+      slug = `${baseSlug.slice(0, 57)}-${hash}`;
+    }
     const bmDirectory = `projects/${slug}`;
     return {
       scopeKey: normKey,
@@ -5110,7 +5142,7 @@ function resolveBasicMemoryScopeDir(scopeKey, rootDir) {
   };
 }
 
-function parseMarkdownNote(rawText, fallbackTitle = '') {
+function parseMarkdownNote(rawText, fallbackTitle = '', maxLen = MAX_PROJECT_MEMORY_BODY_LEN) {
   const text = String(rawText || '').replace(/\r\n/g, '\n');
   let title = fallbackTitle;
   let source = 'assistant';
@@ -5141,7 +5173,7 @@ function parseMarkdownNote(rawText, fallbackTitle = '') {
   return {
     title: String(title || fallbackTitle || 'Untitled').trim().slice(0, MAX_PROJECT_MEMORY_TITLE_LEN),
     source,
-    content: body.trim().slice(0, MAX_PROJECT_MEMORY_BODY_LEN),
+    content: body.trim().slice(0, maxLen),
   };
 }
 
@@ -5214,8 +5246,8 @@ function readBasicMemoryScopeFromDisk(scopeInfo, fallbackLabel = '') {
     if (mtime > latestMtime) latestMtime = mtime;
 
     if (f.rel.toLowerCase() === 'index.md') {
-      const parsed = parseMarkdownNote(raw, defaultLabel);
-      notes = parsed.content.slice(0, MAX_PROJECT_MEMORY_NOTES_LEN);
+      const parsed = parseMarkdownNote(raw, defaultLabel, MAX_PROJECT_MEMORY_NOTES_LEN);
+      notes = parsed.content;
       continue;
     }
 
@@ -5260,7 +5292,7 @@ function getProjectMemoryState(opts = {}) {
   const scopeMeta = {};
 
   const inspectScope = (scopeKey, label) => {
-    const info = resolveBasicMemoryScopeDir(scopeKey, rootDir);
+    const info = resolveBasicMemoryScopeDir(scopeKey, rootDir, snap.mounted);
     if (!info) return;
     scopeMeta[scopeKey] = {
       bmDirectory: info.bmDirectory,
@@ -5311,8 +5343,9 @@ function saveProjectMemoryScope(payload = {}, opts = {}) {
   if (!scopeKey) {
     return {ok: false, error: 'invalid_scope_key'};
   }
+  const snap = readConnectedFoldersSnapshot(opts.dataDir || '');
   const {rootDir} = resolveBasicMemoryRoot(opts);
-  const info = resolveBasicMemoryScopeDir(scopeKey, rootDir);
+  const info = resolveBasicMemoryScopeDir(scopeKey, rootDir, snap.mounted);
   if (!info) return {ok: false, error: 'invalid_scope'};
 
   const label = typeof payload.label === 'string' && payload.label.trim()
@@ -5325,30 +5358,38 @@ function saveProjectMemoryScope(payload = {}, opts = {}) {
       const notesClean = payload.notes.trim().slice(0, MAX_PROJECT_MEMORY_NOTES_LEN);
       const indexPath = path.join(info.dirPath, 'index.md');
       if (notesClean) {
-        fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
-        const md = formatMarkdownNote({
-          title: label,
-          content: notesClean,
-          type: 'project-memory',
-          source: 'user',
-          extraMeta: info.folderPath ? {folder_path: info.folderPath} : {},
-        });
-        const tmp = `${indexPath}.tmp.${process.pid}.${Date.now()}`;
-        fs.writeFileSync(tmp, md, {mode: 0o600});
-        fs.renameSync(tmp, indexPath);
+        let shouldWriteNotes = true;
+        if (fs.existsSync(indexPath)) {
+          try {
+            const cur = parseMarkdownNote(fs.readFileSync(indexPath, 'utf8'), label, MAX_PROJECT_MEMORY_NOTES_LEN);
+            const curOwner = readScopeOwnerFolderPath(info.dirPath);
+            if (cur.title === label && cur.content === notesClean && (!info.folderPath || curOwner === info.folderPath)) {
+              shouldWriteNotes = false;
+            }
+          } catch {}
+        }
+        if (shouldWriteNotes) {
+          fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
+          const md = formatMarkdownNote({
+            title: label,
+            content: notesClean,
+            type: 'project-memory',
+            source: 'user',
+            extraMeta: info.folderPath ? {folder_path: info.folderPath} : {},
+          });
+          const tmp = `${indexPath}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, md, {mode: 0o600});
+          fs.renameSync(tmp, indexPath);
+        }
       } else if (fs.existsSync(indexPath)) {
         fs.unlinkSync(indexPath);
       }
     }
 
     // 2. Sync structured entry notes (.md files inside scope dir) when provided
+    const keptAbs = new Set();
     if (Array.isArray(payload.entries)) {
-      const existingFiles = new Set(
-        listMarkdownFilesShallow(info.dirPath, 2)
-          .filter(f => f.rel.toLowerCase() !== 'index.md')
-          .map(f => f.rel)
-      );
-      const keptFiles = new Set();
+      const usedRel = new Set();
 
       if (payload.entries.length > 0) {
         fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
@@ -5361,18 +5402,23 @@ function saveProjectMemoryScope(payload = {}, opts = {}) {
         if (!title || !content) continue;
 
         let relFile = typeof item.fileName === 'string' && item.fileName.trim() ? item.fileName.trim() : '';
-        if (!relFile || relFile.toLowerCase() === 'index.md' || !safeResolveNoteFile(info.dirPath, relFile)) {
+        let targetAbs = (relFile && relFile.toLowerCase() !== 'index.md')
+          ? safeResolveNoteFile(info.dirPath, relFile)
+          : '';
+        if (!targetAbs) {
           let baseSlug = sanitizeSlugSegment(title, `note-${crypto.randomBytes(2).toString('hex')}`);
           if (baseSlug.toLowerCase() === 'index') baseSlug = 'index-note';
           relFile = `${baseSlug}.md`;
           let suffix = 2;
-          while (keptFiles.has(relFile)) {
+          while (usedRel.has(relFile) || fs.existsSync(path.join(info.dirPath, relFile))) {
             relFile = `${baseSlug}-${suffix++}.md`;
           }
+          targetAbs = safeResolveNoteFile(info.dirPath, relFile);
         }
-        const targetAbs = safeResolveNoteFile(info.dirPath, relFile);
         if (!targetAbs) continue;
-        keptFiles.add(relFile);
+        const normRel = path.relative(info.dirPath, targetAbs).replace(/\\/g, '/');
+        usedRel.add(normRel);
+        keptAbs.add(targetAbs);
 
         // Only rewrite if file doesn't exist or content/title changed
         let shouldWrite = true;
@@ -5395,14 +5441,16 @@ function saveProjectMemoryScope(payload = {}, opts = {}) {
           fs.renameSync(tmp, targetAbs);
         }
       }
+    }
 
-      // Remove deleted entry .md files
-      for (const oldRel of existingFiles) {
-        if (keptFiles.has(oldRel)) continue;
-        const oldAbs = safeResolveNoteFile(info.dirPath, oldRel);
-        if (oldAbs) {
-          try { fs.unlinkSync(oldAbs); } catch {}
-        }
+    // 3. Remove only explicitly deleted entry .md files (never touch unseen/external MCP notes)
+    if (Array.isArray(payload.deletedFiles)) {
+      for (const rawRel of payload.deletedFiles.slice(0, MAX_PROJECT_MEMORY_ENTRIES)) {
+        if (typeof rawRel !== 'string') continue;
+        const delAbs = safeResolveNoteFile(info.dirPath, rawRel);
+        if (!delAbs || keptAbs.has(delAbs)) continue;
+        if (path.relative(info.dirPath, delAbs).replace(/\\/g, '/').toLowerCase() === 'index.md') continue;
+        try { fs.unlinkSync(delAbs); } catch {}
       }
     }
   } catch (err) {

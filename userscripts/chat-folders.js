@@ -363,6 +363,11 @@ const I18N = {
     zh_TW: '已儲存「$1」的專案記憶',
     en: 'Saved project memory for "$1"',
   },
+  memory_save_failed: {
+    zh_CN: '保存项目记忆失败：$1',
+    zh_TW: '儲存專案記憶失敗：$1',
+    en: 'Failed to save project memory: $1',
+  },
   memory_prompt_inserted: {
     zh_CN: '已将总结写入记忆指令填入输入框',
     zh_TW: '已將總結寫入記憶指令填入輸入框',
@@ -2116,6 +2121,7 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
   const existing = getMemoryScope(scopeKey);
   let draftNotes = existing?.notes || '';
   let draftEntries = Array.isArray(existing?.entries) ? existing.entries.map(e => ({...e})) : [];
+  const deletedFiles = new Set();
   let newTitle = '';
   let newBody = '';
 
@@ -2124,26 +2130,34 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
       showToast(t('bridge_unavailable'));
       return false;
     }
-    const res = await window.geminiLinuxFolders.saveMemoryScope({
-      scopeKey,
-      label,
-      folderPath,
-      notes: draftNotes,
-      entries: draftEntries,
-    });
-    if (res && res.ok) {
-      state.memory = {
-        autoInjectOnFirstMessage: res.autoInjectOnFirstMessage !== false,
-        bmRoot: typeof res.bmRoot === 'string' ? res.bmRoot : state.memory.bmRoot,
-        bmProject: typeof res.bmProject === 'string' && res.bmProject ? res.bmProject : state.memory.bmProject,
-        scopes: res.scopes && typeof res.scopes === 'object' ? res.scopes : {},
-        scopeMeta: res.scopeMeta && typeof res.scopeMeta === 'object' ? res.scopeMeta : state.memory.scopeMeta,
-      };
-      scheduleRender(0);
-      if (!silent) showToast(t('memory_saved_toast', label));
-      return true;
+    try {
+      const res = await window.geminiLinuxFolders.saveMemoryScope({
+        scopeKey,
+        label,
+        folderPath,
+        notes: draftNotes,
+        entries: draftEntries,
+        deletedFiles: [...deletedFiles],
+      });
+      if (res && res.ok) {
+        deletedFiles.clear();
+        state.memory = {
+          autoInjectOnFirstMessage: res.autoInjectOnFirstMessage !== false,
+          bmRoot: typeof res.bmRoot === 'string' ? res.bmRoot : state.memory.bmRoot,
+          bmProject: typeof res.bmProject === 'string' && res.bmProject ? res.bmProject : state.memory.bmProject,
+          scopes: res.scopes && typeof res.scopes === 'object' ? res.scopes : {},
+          scopeMeta: res.scopeMeta && typeof res.scopeMeta === 'object' ? res.scopeMeta : state.memory.scopeMeta,
+        };
+        scheduleRender(0);
+        if (!silent) showToast(t('memory_saved_toast', label));
+        return true;
+      }
+      showToast(t('memory_save_failed', res?.error || 'unknown'));
+      return false;
+    } catch (err) {
+      showToast(t('memory_save_failed', err?.message || err));
+      return false;
     }
-    return false;
   };
 
   const renderMemDialog = () => {
@@ -2190,6 +2204,7 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
       const latest = getMemoryScope(scopeKey);
       draftNotes = latest?.notes || '';
       draftEntries = Array.isArray(latest?.entries) ? latest.entries.map(e => ({...e})) : [];
+      deletedFiles.clear();
       renderMemDialog();
     });
     hdrBtns.appendChild(refreshBtn);
@@ -2253,9 +2268,9 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
         delBtn.className = 'gcf-icon-btn';
         delBtn.title = t('btn_remove_from_group');
         delBtn.appendChild(makeSvgIcon(ICONS.close, 13));
-        delBtn.addEventListener('click', async () => {
-          draftEntries.splice(idx, 1);
-          await persist({silent: true});
+        delBtn.addEventListener('click', () => {
+          const [removed] = draftEntries.splice(idx, 1);
+          if (removed?.fileName) deletedFiles.add(removed.fileName);
           renderMemDialog();
         });
         cardHdr.appendChild(delBtn);
@@ -2301,7 +2316,7 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
       newBody = bodyInput.value;
     });
 
-    const doAddEntry = async () => {
+    const doAddEntry = () => {
       const tt = newTitle.trim();
       const bb = newBody.trim();
       if (!tt || !bb) return;
@@ -2309,6 +2324,7 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
       const lower = tt.toLowerCase();
       const hitIdx = draftEntries.findIndex(e => String(e.title || '').trim().toLowerCase() === lower);
       if (hitIdx >= 0) {
+        if (draftEntries[hitIdx]?.fileName) deletedFiles.delete(draftEntries[hitIdx].fileName);
         draftEntries[hitIdx] = {...draftEntries[hitIdx], title: tt, content: bb, source: 'user', updatedAt: now};
       } else {
         draftEntries.push({
@@ -2322,7 +2338,6 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
       }
       newTitle = '';
       newBody = '';
-      await persist({silent: true});
       renderMemDialog();
     };
     addBtn.addEventListener('click', doAddEntry);
@@ -2343,24 +2358,26 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
     const footerWrap = document.createElement('div');
     footerWrap.className = 'gcf-mem-footer-wrap';
 
-    const autoRow = document.createElement('label');
-    autoRow.className = 'gcf-check-row';
-    autoRow.style.padding = '2px 4px';
-    const autoChk = document.createElement('input');
-    autoChk.type = 'checkbox';
-    autoChk.checked = state.memory.autoInjectOnFirstMessage !== false;
-    autoChk.addEventListener('change', async () => {
-      state.memory.autoInjectOnFirstMessage = autoChk.checked;
-      try {
-        await window.geminiLinuxFolders?.setMemorySettings?.({autoInjectOnFirstMessage: autoChk.checked});
-      } catch {}
-    });
-    const autoSpan = document.createElement('span');
-    autoSpan.className = 'gcf-check-label';
-    autoSpan.textContent = t('memory_auto_inject');
-    autoRow.appendChild(autoChk);
-    autoRow.appendChild(autoSpan);
-    footerWrap.appendChild(autoRow);
+    if (folderPath) {
+      const autoRow = document.createElement('label');
+      autoRow.className = 'gcf-check-row';
+      autoRow.style.padding = '2px 4px';
+      const autoChk = document.createElement('input');
+      autoChk.type = 'checkbox';
+      autoChk.checked = state.memory.autoInjectOnFirstMessage !== false;
+      autoChk.addEventListener('change', async () => {
+        state.memory.autoInjectOnFirstMessage = autoChk.checked;
+        try {
+          await window.geminiLinuxFolders?.setMemorySettings?.({autoInjectOnFirstMessage: autoChk.checked});
+        } catch {}
+      });
+      const autoSpan = document.createElement('span');
+      autoSpan.className = 'gcf-check-label';
+      autoSpan.textContent = t('memory_auto_inject');
+      autoRow.appendChild(autoChk);
+      autoRow.appendChild(autoSpan);
+      footerWrap.appendChild(autoRow);
+    }
 
     const btnRow = document.createElement('div');
     btnRow.className = 'gcf-mem-footer-row';
@@ -3107,6 +3124,9 @@ function checkHrefChange() {
     lastHref = href;
     scanDomChats();
     refreshActiveDraftFolders();
+    if (!currentChatId()) {
+      refreshMemoryState();
+    }
     scheduleRender(30);
   }
 }
