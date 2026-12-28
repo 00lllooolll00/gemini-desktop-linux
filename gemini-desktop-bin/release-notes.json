@@ -3,6 +3,102 @@
   "repoUrl": "https://github.com/00lllooolll00/gemini-desktop-linux",
   "releases": [
     {
+      "tag": "v1.30.5-1",
+      "version": "1.30.5",
+      "pkgrel": 1,
+      "previousTag": "v1.28.7-4",
+      "date": "2026-12-29",
+      "title": {
+        "zh_CN": "合并上游 1.30.5：纯 Go Linux 电脑控制（AT-SPI2 / SoM）、Wayland 持久抓屏融合与多项稳定性修复",
+        "zh_TW": "合併上游 1.30.5：純 Go Linux 電腦控制（AT-SPI2 / SoM）、Wayland 持久擷取融合與多項穩定性修復",
+        "en": "Upstream 1.30.5 Merge: Pure-Go Linux Computer Use (AT-SPI2 / SoM), Wayland Capture & Stability Fixes"
+      },
+      "summary": {
+        "zh_CN": "同步上游 Gemini Desktop 1.30.5 并重适配全部 122 条主进程与设置页补丁（完整保留 Kettu 跨会话记忆、侧边栏项目文件夹、@文件引用、MCP OAuth/图片预览等全部本地定制）；合入纯 Go Linux 电脑控制（X11/Wayland、AT-SPI2 无障碍树、Set-of-Mark、mouse_down/up、剪贴板与 open_file）、上游 linux-capture.cjs/py 持久化 Portal 流（保留 KDE Spectacle 零弹窗优先路径）、关闭窗口最小化到托盘开关、系统代理自动同步、focus-input-after-voice.js 内置脚本以及多项 Wayland / 下载 / NgZone 动画 / 多账号切号修复。",
+        "zh_TW": "同步上游 Gemini Desktop 1.30.5 並重適配全部 122 條主程序與設定頁補丁（完整保留 Kettu 跨對話記憶、側邊欄專案資料夾、@檔案引用、MCP OAuth/圖片預覽等全部本機客製）；合入純 Go Linux 電腦控制（X11/Wayland、AT-SPI2 無障礙樹、Set-of-Mark、mouse_down/up、剪貼簿與 open_file）、上游 linux-capture.cjs/py 持久化 Portal 串流（保留 KDE Spectacle 零彈窗優先路徑）、關閉視窗最小化到系統匣開關、系統代理自動同步、focus-input-after-voice.js 內建腳本以及多項 Wayland / 下載 / NgZone 動畫 / 多帳號切號修復。",
+        "en": "Upgrades the base to upstream Gemini Desktop 1.30.5 with all 122 ast-grep patches re-targeted while preserving every local customization (Kettu-style cross-session memory, sidebar project folders, @file mentions, MCP OAuth/image preview, fast file search, etc.); merges pure-Go Linux Computer Use (X11/Wayland, AT-SPI2, Set-of-Mark, mouse_down/up, clipboard, open_file), upstream linux-capture.cjs/py persistent Portal streams (keeping the zero-popup KDE Spectacle priority path), close-to-tray toggle, system proxy propagation, focus-input-after-voice.js, and Wayland/download/NgZone/multi-account fixes."
+      },
+      "highlights": [
+        {
+          "title": {
+            "zh_CN": "纯 Go Linux 电脑控制与 AT-SPI2 / Set-of-Mark（read_screen / read_som / click_element）",
+            "zh_TW": "純 Go Linux 電腦控制與 AT-SPI2 / Set-of-Mark（read_screen / read_som / click_element）",
+            "en": "Pure-Go Linux Computer Use with AT-SPI2 & Set-of-Mark"
+          },
+          "desc": {
+            "zh_CN": "完整合入 X11/Wayland 电脑控制后端与 AT-SPI2 无障碍树 / Set-of-Mark 角标截图、type 像素稳定化等待、mouse_down/mouse_up、get_clipboard/set_clipboard、open_file 安全校验以及托盘/全局快捷键急停（默认 Ctrl+Shift+Esc）。",
+            "zh_TW": "完整合入 X11/Wayland 電腦控制後端與 AT-SPI2 無障礙樹 / Set-of-Mark 角標截圖、type 像素穩定化等待、mouse_down/mouse_up、get_clipboard/set_clipboard、open_file 安全檢查以及系統匣/全域快捷鍵急停（預設 Ctrl+Shift+Esc）。",
+            "en": "Integrates pure-Go X11/Wayland Computer Use backends, AT-SPI2 accessibility tree & Set-of-Mark annotated screenshots, post-type pixel settling, mouse_down/up, clipboard and open_file safety guards, and tray/global emergency-stop hotkey (Ctrl+Shift+Esc)."
+          },
+          "location": {
+            "zh_CN": "设置 → Tasks → 控制电脑",
+            "zh_TW": "設定 → Tasks → 控制電腦",
+            "en": "Settings → Tasks → Control computer"
+          },
+          "target": {
+            "tab": "tasks",
+            "elementId": "computer-use-setting-item"
+          }
+        },
+        {
+          "title": {
+            "zh_CN": "Wayland 持久化屏幕共享（linux-capture）+ KDE Spectacle 零弹窗优先",
+            "zh_TW": "Wayland 持久化螢幕共用（linux-capture）+ KDE Spectacle 零彈窗優先",
+            "en": "Persistent Wayland Capture (linux-capture) + KDE Spectacle Zero-Popup Priority"
+          },
+          "desc": {
+            "zh_CN": "迁移至上游 linux-capture.cjs/py 持久化 PipeWire 流并在缺依赖时自动回退；在 KDE 环境下继续优先使用 Spectacle 零弹窗实时抓屏与区域截图（支持 GEMINI_USE_PORTAL_CAPTURE=1 强制切换 Portal）。",
+            "zh_TW": "遷移至上游 linux-capture.cjs/py 持久化 PipeWire 串流並在缺相依時自動回退；在 KDE 環境下繼續優先使用 Spectacle 零彈窗即時擷取與區域截圖（支援 GEMINI_USE_PORTAL_CAPTURE=1 強制切換 Portal）。",
+            "en": "Migrates to upstream linux-capture.cjs/py persistent PipeWire streams with automatic fallback while retaining the zero-popup KDE Spectacle priority path (set GEMINI_USE_PORTAL_CAPTURE=1 to force Portal capture)."
+          },
+          "location": {
+            "zh_CN": "设置 → 隐私 → 窗口捕获",
+            "zh_TW": "設定 → 隱私權 → 視窗擷取",
+            "en": "Settings → Privacy → Window capture"
+          },
+          "target": {
+            "tab": "privacy",
+            "elementId": "toggle-window-capture"
+          }
+        },
+        {
+          "title": {
+            "zh_CN": "桌面、代理、下载、关闭到托盘开关与语音自动聚焦脚本",
+            "zh_TW": "桌面、代理、下載、關閉到系統匣開關與語音自動聚焦腳本",
+            "en": "Desktop, Proxy, Download, Close-to-Tray Toggle & Focus-After-Voice Script"
+          },
+          "desc": {
+            "zh_CN": "移除破坏 Angular NgZone/动画的失焦限速；修复 Wayland 下载静默取消、MiniChat 紧凑窗口形状、窄屏设置侧栏、多账号 Cookie 重试与 What's New 重复弹出；新增「关闭窗口时最小化到托盘」开关、系统代理自动同步连接器、Fedora/NixOS 沙箱兼容与内置脚本 focus-input-after-voice.js。",
+            "zh_TW": "移除破壞 Angular NgZone/動畫的失焦限速；修復 Wayland 下載靜默取消、MiniChat 緊湊視窗形狀、窄螢幕設定側欄、多帳號 Cookie 重試與 What's New 重複彈出；新增「關閉視窗時最小化到系統匣」開關、系統代理自動同步連接器、Fedora/NixOS 沙盒相容與內建腳本 focus-input-after-voice.js。",
+            "en": "Removes broken blur render throttling; fixes Wayland download cancellations, MiniChat plain shape, narrow Settings sidebar, multi-account cookie retries, and What's New re-opening; adds the close-to-tray toggle, system proxy propagation to gemini-connector, Fedora/NixOS sandbox binds, and focus-input-after-voice.js."
+          },
+          "location": {
+            "zh_CN": "设置 → 常规 / 设置 → 脚本 → 内置脚本",
+            "zh_TW": "設定 → 一般 / 設定 → 腳本 → 內建腳本",
+            "en": "Settings → General / Settings → Scripts → Built-in scripts"
+          },
+          "target": {
+            "tab": "general",
+            "elementId": "close-to-tray-setting-item"
+          }
+        }
+      ],
+      "notes": {
+        "zh_CN": [
+          "原生插件 native.rs 新增 getForegroundWindowBounds 导出，对齐上游 1.30.5 全部 56 项 N-API 符号。",
+          "完整保留本 fork 独有的 Kettu 跨会话记忆、侧边栏项目文件夹、@文件模糊引用、MCP OAuth 2.1/图片预览、用量条、对话刻度导航、默认模型与缩放快捷键。"
+        ],
+        "zh_TW": [
+          "原生外掛 native.rs 新增 getForegroundWindowBounds 匯出，對齊上游 1.30.5 全部 56 項 N-API 符號。",
+          "完整保留本 fork 獨有的 Kettu 跨對話記憶、側邊欄專案資料夾、@檔案模糊引用、MCP OAuth 2.1/圖片預覽、用量列、對話刻度導覽、預設模型與縮放快捷鍵。"
+        ],
+        "en": [
+          "native.rs exports getForegroundWindowBounds for full 56-symbol N-API parity with upstream 1.30.5.",
+          "Preserves all fork-specific features: Kettu-style memory MCP, sidebar project folders, @file fuzzy mentions, MCP OAuth 2.1 & image previews, usage bar, turn navigator, default model, and zoom shortcuts."
+        ]
+      }
+    },
+    {
       "tag": "v1.28.7-4",
       "version": "1.28.7",
       "pkgrel": 4,
@@ -413,14 +509,14 @@
       "items": [
         {
           "title": {
-            "zh_CN": "14 个内置增强脚本（独立开关）",
-            "zh_TW": "14 個內建增強腳本（獨立開關）",
-            "en": "14 Built-in Enhancement Scripts"
+            "zh_CN": "15 个内置增强脚本（独立开关）",
+            "zh_TW": "15 個內建增強腳本（獨立開關）",
+            "en": "15 Built-in Enhancement Scripts"
           },
           "desc": {
-            "zh_CN": "除全宽聊天（wide-chat.js）、导出对话（export-chat.js）、自动允许操作（auto-allow-actions.js，含远程计算机防误触）、默认 Tasks 模式（default-tasks-mode.js）、任务模式思考程度（task-thinking-level.js，@run-at document-start）与带记录新开任务（continue-in-new-task.js）外，本 fork 还内置项目文件夹与 Kettu 风格跨会话记忆（chat-folders.js，配 Go 内置 memory MCP）、@文件路径模糊引用（file-mention.js）、默认模型（default-model.js）、用量条（usage-bar.js）、MCP 图片预览（mcp-image-preview.js）、对话轮次导航（turn-navigator.js）、自动滚动底部（auto-scroll-bottom.js）与长对话性能优化（perf-long-chat.js）。",
-            "zh_TW": "除全寬聊天（wide-chat.js）、匯出對話（export-chat.js）、自動允許操作（auto-allow-actions.js，含遠端電腦防誤觸）、預設 Tasks 模式（default-tasks-mode.js）、任務模式思考程度（task-thinking-level.js，@run-at document-start）與帶紀錄新開任務（continue-in-new-task.js）外，本 fork 亦內建專案資料夾與 Kettu 風格跨對話記憶（chat-folders.js，配 Go 內建 memory MCP）、@檔案路徑模糊引用（file-mention.js）、預設模型（default-model.js）、用量列（usage-bar.js）、MCP 圖片預覽（mcp-image-preview.js）、對話輪次導覽（turn-navigator.js）、自動捲動底部（auto-scroll-bottom.js）與長對話效能最佳化（perf-long-chat.js）。",
-            "en": "Includes wide-chat.js, export-chat.js, auto-allow-actions.js (with remote computer guard), default-tasks-mode.js, task-thinking-level.js (@run-at document-start), and continue-in-new-task.js, plus fork-specific scripts: chat-folders.js (sidebar project folders & built-in Kettu-style cross-session memory), file-mention.js (@ fuzzy file/folder mention), default-model.js, usage-bar.js, mcp-image-preview.js, turn-navigator.js, auto-scroll-bottom.js, and perf-long-chat.js."
+            "zh_CN": "除全宽聊天（wide-chat.js）、导出对话（export-chat.js）、自动允许操作（auto-allow-actions.js，含远程计算机防误触）、默认 Tasks 模式（default-tasks-mode.js）、任务模式思考程度（task-thinking-level.js，@run-at document-start）、带记录新开任务（continue-in-new-task.js）与语音后自动聚焦（focus-input-after-voice.js）外，本 fork 还内置项目文件夹与 Kettu 风格跨会话记忆（chat-folders.js，配 Go 内置 memory MCP）、@文件路径模糊引用（file-mention.js）、默认模型（default-model.js）、用量条（usage-bar.js）、MCP 图片预览（mcp-image-preview.js）、对话轮次导航（turn-navigator.js）、自动滚动底部（auto-scroll-bottom.js）与长对话性能优化（perf-long-chat.js）。",
+            "zh_TW": "除全寬聊天（wide-chat.js）、匯出對話（export-chat.js）、自動允許操作（auto-allow-actions.js，含遠端電腦防誤觸）、預設 Tasks 模式（default-tasks-mode.js）、任務模式思考程度（task-thinking-level.js，@run-at document-start）、帶紀錄新開任務（continue-in-new-task.js）與語音後自動聚焦（focus-input-after-voice.js）外，本 fork 亦內建專案資料夾與 Kettu 風格跨對話記憶（chat-folders.js，配 Go 內建 memory MCP）、@檔案路徑模糊引用（file-mention.js）、預設模型（default-model.js）、用量列（usage-bar.js）、MCP 圖片預覽（mcp-image-preview.js）、對話輪次導覽（turn-navigator.js）、自動捲動底部（auto-scroll-bottom.js）與長對話效能最佳化（perf-long-chat.js）。",
+            "en": "Includes wide-chat.js, export-chat.js, auto-allow-actions.js (with remote computer guard), default-tasks-mode.js, task-thinking-level.js (@run-at document-start), continue-in-new-task.js, and focus-input-after-voice.js, plus fork-specific scripts: chat-folders.js (sidebar project folders & built-in Kettu-style cross-session memory), file-mention.js (@ fuzzy file/folder mention), default-model.js, usage-bar.js, mcp-image-preview.js, turn-navigator.js, auto-scroll-bottom.js, and perf-long-chat.js."
           },
           "location": {
             "zh_CN": "设置 → 脚本 → 内置脚本",

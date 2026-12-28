@@ -64,6 +64,19 @@ class ReleaseNotesTest(unittest.TestCase):
                     if "elementId" in target:
                         self.assertRegex(target["elementId"], r"^[a-zA-Z0-9_-]{1,80}$")
 
+    def test_render_v1_30_5_1(self):
+        md = render_release_notes.render_release_notes(self.data, "v1.30.5-1")
+        self.assertIsNotNone(md)
+        self.assertIn("1.30.5", md)
+        self.assertIn("AT-SPI2", md)
+        self.assertIn("read_screen", md)
+        self.assertIn("read_som", md)
+        self.assertIn("click_element", md)
+        self.assertIn("mouse_down", md)
+        self.assertIn("getForegroundWindowBounds", md)
+        self.assertIn("focus-input-after-voice.js", md)
+        self.assertIn("https://github.com/00lllooolll00/gemini-desktop-linux/compare/v1.28.7-4...v1.30.5-1", md)
+
     def test_render_v1_28_7_1(self):
         md = render_release_notes.render_release_notes(self.data, "v1.28.7-1")
         self.assertIsNotNone(md)

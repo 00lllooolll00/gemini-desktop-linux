@@ -35,6 +35,25 @@ test('readState and writeState persist atomically in isolated directory', () => 
   }
 });
 
+test('readState defaults to defaultStateFile so seen versions do not auto-show again', () => {
+  const xdg = path.join(path.resolve(__dirname, '..'), '.tmp', `wn-xdg-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(xdg, {recursive: true});
+  const savedXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = xdg;
+  try {
+    assert.deepEqual(wn.readState(), {});
+    assert.equal(wn.writeState(wn.defaultStateFile(), {lastSeenVersion: 'v1.28.7-3', dismissedAt: '2026-12-28T00:00:00Z'}), true);
+    const state = wn.readState();
+    assert.equal(state.lastSeenVersion, 'v1.28.7-3');
+    assert.equal(wn.shouldAutoShow({currentVersion: 'v1.28.7-3', state, env: {}, argv: []}), null);
+    assert.equal(wn.shouldAutoShow({currentVersion: 'v1.28.7-4', state, env: {}, argv: []}), 'upgrade');
+  } finally {
+    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedXdg;
+    fs.rmSync(xdg, {recursive: true, force: true});
+  }
+});
+
 test('isAllowedExternalUrl restricts links to the project repository over https', () => {
   assert.equal(wn.isAllowedExternalUrl('https://github.com/00lllooolll00/gemini-desktop-linux'), true);
   assert.equal(wn.isAllowedExternalUrl('https://github.com/00lllooolll00/gemini-desktop-linux/releases'), true);
@@ -56,14 +75,14 @@ test('sanitizeNavTarget allows only known tabs and safe element IDs', () => {
 
 test('buildLocalizedPayload localizes release-notes.json for zh_CN, zh_TW, and en', () => {
   const data = wn.loadReleaseNotes();
-  const zh = wn.buildLocalizedPayload({notesData: data, currentVersion: '1.28.7', locale: 'zh_CN', mode: 'upgrade'});
-  const tw = wn.buildLocalizedPayload({notesData: data, currentVersion: '1.28.7', locale: 'zh_TW', mode: 'welcome'});
-  const en = wn.buildLocalizedPayload({notesData: data, currentVersion: '1.28.7', locale: 'en_US', mode: 'manual'});
+  const zh = wn.buildLocalizedPayload({notesData: data, currentVersion: '1.30.5', locale: 'zh_CN', mode: 'upgrade'});
+  const tw = wn.buildLocalizedPayload({notesData: data, currentVersion: '1.30.5', locale: 'zh_TW', mode: 'welcome'});
+  const en = wn.buildLocalizedPayload({notesData: data, currentVersion: '1.30.5', locale: 'en_US', mode: 'manual'});
 
   assert.equal(zh.locale, 'zh_CN');
   assert.equal(zh.mode, 'upgrade');
-  assert.equal(zh.currentRelease.tag, 'v1.28.7-4');
-  assert.equal(wn.resolveCurrentReleaseKey(data, '1.28.7'), 'v1.28.7-4');
+  assert.equal(zh.currentRelease.tag, 'v1.30.5-1');
+  assert.equal(wn.resolveCurrentReleaseKey(data, '1.30.5'), 'v1.30.5-1');
   assert.match(zh.labels.dialog_title_upgrade, /已更新/);
   assert.equal(zh.labels.tab_whats_new, '本次更新');
   assert.equal(zh.labels.tab_guide, 'Linux 专属功能');
