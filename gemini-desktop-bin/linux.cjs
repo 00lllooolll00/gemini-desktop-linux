@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 'use strict';
 
-const {app, BaseWindow, BrowserWindow, Menu, Tray, desktopCapturer, globalShortcut, nativeImage, screen, shell, dialog, webContents} = require('electron');
+const {app, BaseWindow, BrowserWindow, Menu, Notification, Tray, clipboard, desktopCapturer, globalShortcut, nativeImage, screen, session, shell, dialog, webContents} = require('electron');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -54,6 +54,67 @@ function connectorSocketPath() {
   return path.join(dir, 'google-gemini-connector.sock');
 }
 
+const CONNECTOR_PROXY_PROBE_URL = 'https://robinfrontend-pa.googleapis.com';
+const DEFAULT_NO_PROXY = 'localhost,127.0.0.1,::1';
+const PROXY_ENV_KEYS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'];
+
+function hasProxyEnv(env = process.env) {
+  if (!env) return false;
+  return PROXY_ENV_KEYS.some(key => typeof env[key] === 'string' && env[key].trim() !== '');
+}
+
+function parseChromiumProxyString(raw) {
+  if (typeof raw !== 'string') return null;
+  for (const part of raw.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (/^DIRECT$/i.test(trimmed)) return null;
+    const match = trimmed.match(/^(PROXY|HTTP|HTTPS|SOCKS5|SOCKS)\s+(.+)$/i);
+    if (!match) continue;
+    const kind = match[1].toUpperCase();
+    const authority = match[2].trim();
+    if (!authority || /\s/.test(authority)) continue;
+    const scheme = kind === 'HTTPS'
+      ? 'https'
+      : (kind === 'SOCKS5' || kind === 'SOCKS') ? 'socks5' : 'http';
+    const candidate = `${scheme}://${authority}`;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.hostname) return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+async function syncProxyEnvFromSystem({
+  env = process.env,
+  targetUrl = CONNECTOR_PROXY_PROBE_URL,
+  resolveProxyFn = null,
+} = {}) {
+  if (!env || hasProxyEnv(env)) return null;
+  const resolver = typeof resolveProxyFn === 'function'
+    ? resolveProxyFn
+    : (url => session?.defaultSession?.resolveProxy?.(url));
+  let resolved;
+  try {
+    resolved = await resolver(targetUrl);
+  } catch {
+    return null;
+  }
+  const proxyUrl = parseChromiumProxyString(resolved);
+  if (!proxyUrl || hasProxyEnv(env)) return null;
+  env.HTTPS_PROXY = proxyUrl;
+  env.https_proxy = proxyUrl;
+  env.HTTP_PROXY = proxyUrl;
+  env.http_proxy = proxyUrl;
+  const hasNoProxy = ['NO_PROXY', 'no_proxy'].some(k => typeof env[k] === 'string' && env[k].trim() !== '');
+  if (!hasNoProxy) {
+    env.NO_PROXY = DEFAULT_NO_PROXY;
+    env.no_proxy = DEFAULT_NO_PROXY;
+  }
+  return proxyUrl;
+}
+
 function connectorPath() {
   const candidates = [
     path.join(__dirname, '..', 'gemini-connector'),
@@ -90,6 +151,53 @@ let shortcutState = {main: null, stc: null, minichat: null};
 let quitting = false;
 let quitCompleted = false;
 let quitWatchdogTimer = null;
+let cuaActive = false;
+let cuaControlHooks = null;
+let cuaStopShortcut = null;
+
+function resolveCuaStopAccelerator() {
+  const raw = String(process.env.GEMINI_CUA_STOP_SHORTCUT ?? 'Control+Shift+Escape').trim();
+  if (!raw || /^(none|off|0|false)$/i.test(raw)) return null;
+  return accelerator(raw);
+}
+
+function syncCuaStopShortcut(active) {
+  if (active) {
+    if (cuaStopShortcut) return;
+    const accel = resolveCuaStopAccelerator();
+    if (!accel) return;
+    try {
+      if (globalShortcut.register(accel, () => stopCuaFromTray())) {
+        cuaStopShortcut = accel;
+      }
+    } catch {}
+    return;
+  }
+  if (!cuaStopShortcut) return;
+  const accel = cuaStopShortcut;
+  cuaStopShortcut = null;
+  try { globalShortcut.unregister(accel); } catch {}
+}
+
+function initCuaControl(hooks) {
+  cuaControlHooks = hooks || null;
+}
+
+function onCuaStatus(msg) {
+  const next = Boolean(msg && msg.active === true);
+  if (cuaActive !== next) {
+    cuaActive = next;
+    syncCuaStopShortcut(cuaActive);
+    refreshTrayMenu();
+  }
+}
+
+function stopCuaFromTray() {
+  try {
+    const res = cuaControlHooks?.stopCua?.();
+    if (res && typeof res.catch === 'function') res.catch(() => {});
+  } catch {}
+}
 
 function clearQuitWatchdog() {
   if (quitWatchdogTimer !== null) {
@@ -158,14 +266,28 @@ function autostartStatus() {
   }
 }
 
+function resolveAutostartExec(envExec = process.env.GEMINI_DESKTOP_EXEC, existsSync = fs.existsSync) {
+  const trimmed = String(envExec ?? '').trim();
+  if (trimmed && !/[\r\n]/.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    if (existsSync('/usr/bin/gemini-desktop')) {
+      return '/usr/bin/gemini-desktop';
+    }
+  } catch {}
+  return 'gemini-desktop';
+}
+
 function setAutostart(enabled) {
   const filename = autostartFile();
   try {
     if (enabled) {
       fs.mkdirSync(path.dirname(filename), {recursive: true});
       const temporary = `${filename}.${process.pid}.tmp`;
+      const execBin = resolveAutostartExec();
       fs.writeFileSync(temporary, '[Desktop Entry]\nType=Application\nName=Gemini\n' +
-        'Exec=/usr/bin/gemini-desktop --hide\nTryExec=/usr/bin/gemini-desktop\n' +
+        `Exec=${execBin} --hide\nTryExec=${execBin}\n` +
         'Icon=com.google.Gemini\nTerminal=false\nX-GNOME-Autostart-enabled=true\n', {mode: 0o600});
       fs.renameSync(temporary, filename);
     } else {
@@ -332,8 +454,15 @@ function attachMinichatContextMenu(win, buildItems, onPopupChange) {
 }
 
 function closeToTray(event) {
-  if (quitting || !emit || !tray || tray.isDestroyed()) return false;
-  event.preventDefault();
+  if (quitting || !emit) return false;
+  const minimizeToTray = typeof setting === 'function' ? setting('closeToTray', true) !== false : true;
+  if (!minimizeToTray) {
+    event?.preventDefault?.();
+    emit({cmd: 'QUIT'});
+    return true;
+  }
+  if (!tray || tray.isDestroyed()) return false;
+  event?.preventDefault?.();
   emit({cmd: 'HIDE'});
   return true;
 }
@@ -355,236 +484,181 @@ function computeLayoutBounds(contentBounds, topBarHeight = 36, extraTopOffset = 
 const windowBoundsState = new WeakMap();
 const mainBoundsTracked = new WeakSet();
 const minichatBoundsTracked = new WeakSet();
-const renderThrottleTracked = new WeakSet();
-const renderThrottleWcs = new WeakSet();
-const BLUR_THROTTLE_GRACE_MS = 400;
-const UNFOCUSED_RAF_INTERVAL_MS = 250;
 
-function isBlurThrottleDisabled() {
-  return /^(1|true)$/i.test(String(process.env.GEMINI_DISABLE_BLUR_THROTTLE || '').trim());
+// Chromium's native backgroundThrottling handles hidden/occluded windows safely;
+// custom rAF/CSS blur throttling broke Angular NgZone and foreground animations.
+function attachWindowRenderThrottle() {
+  return false;
 }
 
-function buildRenderThrottleBootstrap(unfocusedRafIntervalMs = UNFOCUSED_RAF_INTERVAL_MS) {
-  const intervalMs = Math.max(16, Math.round(Number(unfocusedRafIntervalMs) || UNFOCUSED_RAF_INTERVAL_MS));
-  return `(() => {
-  if (window.__geminiLinuxRenderThrottle) return window.__geminiLinuxRenderThrottle;
-  const STYLE_ID = 'gemini-linux-perf-throttle-style';
-  const UNFOCUSED_CLASS = 'gemini-linux-unfocused';
-  const INTERVAL_MS = ${intervalMs};
-  const CSS_TEXT = [
-    'thinking-dots-animation, .thinking-dots-animation { contain: layout paint; will-change: transform; }',
-    'gem-icon.spinning, .badge-icon.in-progress.spinning { will-change: transform; }',
-    'html.' + UNFOCUSED_CLASS + ' *, html.' + UNFOCUSED_CLASS + ' *::before, html.' + UNFOCUSED_CLASS + ' *::after { animation-play-state: paused !important; }',
-  ].join('\\n');
+const DOWNLOAD_DEDUP_LIMIT = 100;
+const DOWNLOAD_MAX_NAME_BYTES = 240;
 
-  function ensureStyle() {
-    if (typeof document === 'undefined' || !document.getElementById) return;
-    if (document.getElementById(STYLE_ID)) return;
-    const parent = document.head || document.documentElement;
-    if (!parent || typeof document.createElement !== 'function') return;
-    const style = document.createElement('style');
-    style.id = STYLE_ID;
-    style.textContent = CSS_TEXT;
-    parent.appendChild(style);
+function truncateUtf8Bytes(value, maxBytes) {
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  let out = '';
+  let bytes = 0;
+  for (const ch of value) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+function sanitizeDownloadFilename(rawName) {
+  const raw = String(rawName ?? '').replace(/[\x00-\x1f\x7f]/g, '');
+  const base = path.win32.basename(raw);
+  let cleaned = base
+    .replace(/[/\\]/g, '_')
+    .replace(/[<>:"|?*]/g, '_')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'download';
+  }
+  if (Buffer.byteLength(cleaned, 'utf8') > DOWNLOAD_MAX_NAME_BYTES) {
+    const rawExt = path.extname(cleaned);
+    const ext = rawExt && Buffer.byteLength(rawExt, 'utf8') <= 32 ? rawExt : '';
+    const stem = ext ? cleaned.slice(0, -ext.length) : cleaned;
+    const maxStemBytes = Math.max(1, DOWNLOAD_MAX_NAME_BYTES - Buffer.byteLength(ext, 'utf8'));
+    const truncatedStem = truncateUtf8Bytes(stem, maxStemBytes).replace(/[.\s]+$/g, '');
+    cleaned = `${truncatedStem || 'download'}${ext}`;
+  }
+  return cleaned;
+}
+
+function pathExistsSync(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    return err?.code !== 'ENOENT';
+  }
+}
+
+function resolveUniqueDownloadPath(downloadsDir, filename) {
+  const safeName = sanitizeDownloadFilename(filename);
+  const first = path.join(downloadsDir, safeName);
+  if (!pathExistsSync(first)) return first;
+  const ext = path.extname(safeName);
+  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+  for (let i = 1; i <= DOWNLOAD_DEDUP_LIMIT; i++) {
+    const candidate = path.join(downloadsDir, `${stem}_${i}${ext}`);
+    if (!pathExistsSync(candidate)) return candidate;
+  }
+  const ts = Date.now();
+  const stamped = path.join(downloadsDir, `${stem}_${ts}${ext}`);
+  if (!pathExistsSync(stamped)) return stamped;
+  return path.join(downloadsDir, `${stem}_${ts}_${crypto.randomBytes(3).toString('hex')}${ext}`);
+}
+
+function resolveDownloadsDir() {
+  let dir = '';
+  try {
+    dir = String(app.getPath('downloads') || '').trim();
+  } catch {}
+  if (!dir) {
+    dir = path.join(os.homedir(), 'Downloads');
+  }
+  fs.mkdirSync(dir, {recursive: true});
+  return dir;
+}
+
+function formatDownloadPathForLog(targetPath) {
+  const home = os.homedir();
+  const raw = String(targetPath || '');
+  if (home && raw.startsWith(home)) {
+    return `~${raw.slice(home.length)}`;
+  }
+  return raw;
+}
+
+function notifyDownloadFailed(filename, state) {
+  try {
+    if (!Notification || (typeof Notification.isSupported === 'function' && !Notification.isSupported())) {
+      return false;
+    }
+    const dict = LINUX_SETTINGS_MESSAGES[resolveLocale()] || LINUX_SETTINGS_MESSAGES.en;
+    const title = dict.linux_download_failed_title || 'Download failed';
+    const body = (dict.linux_download_failed_body || 'Could not save "$1" ($2).')
+      .replace('$1', filename)
+      .replace('$2', String(state || 'failed'));
+    const notification = new Notification({title, body});
+    notification.show();
+    return true;
+  } catch (err) {
+    console.warn('[linux] Failed to show download failure notification:', err?.message || err);
+    return false;
+  }
+}
+
+function handleWillDownload(_event, item, opts = {}) {
+  const log = opts.log || console;
+  const logInfo = typeof log.info === 'function'
+    ? (...args) => log.info('downloads', ...args)
+    : (...args) => console.info('[downloads]', ...args);
+  const logWarn = typeof log.warn === 'function'
+    ? (...args) => log.warn('downloads', ...args)
+    : (...args) => console.warn('[downloads]', ...args);
+  const rawUrl = typeof opts.url === 'string'
+    ? opts.url
+    : (typeof item?.getURL === 'function' ? item.getURL() : '');
+  const formattedUrl = typeof opts.formatUrl === 'function' ? opts.formatUrl(rawUrl) : rawUrl;
+  const filename = sanitizeDownloadFilename(typeof item?.getFilename === 'function' ? item.getFilename() : '');
+
+  let savePath = '';
+  try {
+    const downloadsDir = resolveDownloadsDir();
+    savePath = resolveUniqueDownloadPath(downloadsDir, filename);
+    item.setSavePath(savePath);
+  } catch (err) {
+    logWarn('Failed to prepare download save path:', err?.message || err, 'filename=', filename);
+    notifyDownloadFailed(filename, 'save_path_error');
+    try { item?.cancel?.(); } catch {}
+    return null;
   }
 
-  ensureStyle();
+  logInfo('Download started: url=', formattedUrl, 'filename=', filename, 'path=', formatDownloadPathForLog(savePath));
 
-  const origRAF = typeof window.requestAnimationFrame === 'function'
-    ? window.requestAnimationFrame.bind(window)
-    : (cb => setTimeout(() => cb(typeof performance !== 'undefined' ? performance.now() : Date.now()), 16));
-  const origCAF = typeof window.cancelAnimationFrame === 'function'
-    ? window.cancelAnimationFrame.bind(window)
-    : (id => clearTimeout(id));
-
-  let seq = 0;
-  const entries = new Map();
-  const queuedIds = new Set();
-  let unfocused = false;
-  let throttleTimer = null;
-  let flushRafId = null;
-
-  function flushQueued(ts) {
-    flushRafId = null;
-    if (queuedIds.size === 0) return;
-    const ids = Array.from(queuedIds);
-    queuedIds.clear();
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
-      const entry = entries.get(id);
-      if (!entry) continue;
-      entries.delete(id);
-      try {
-        entry.cb(ts);
-      } catch (err) {
-        try { console?.error?.('[linux-render-throttle]', err); } catch {}
-      }
-    }
-  }
-
-  function scheduleThrottledFlush() {
-    if (queuedIds.size === 0 || flushRafId !== null || throttleTimer !== null) return;
-    if (typeof document !== 'undefined' && document.hidden) {
-      flushRafId = origRAF(flushQueued);
-      return;
-    }
-    throttleTimer = setTimeout(() => {
-      throttleTimer = null;
-      if (queuedIds.size > 0 && flushRafId === null) {
-        flushRafId = origRAF(flushQueued);
-      }
-    }, INTERVAL_MS);
-  }
-
-  window.requestAnimationFrame = function throttledRequestAnimationFrame(cb) {
-    if (typeof cb !== 'function') {
-      return origRAF(cb);
-    }
-    const id = ++seq;
-    if (!unfocused || (typeof document !== 'undefined' && document.hidden)) {
-      const entry = {kind: 'native', nativeId: 0, cb};
-      entries.set(id, entry);
-      entry.nativeId = origRAF(ts => {
-        const cur = entries.get(id);
-        if (!cur) return;
-        entries.delete(id);
-        cur.cb(ts);
-      });
-      return id;
-    }
-    entries.set(id, {kind: 'queued', nativeId: 0, cb});
-    queuedIds.add(id);
-    scheduleThrottledFlush();
-    return id;
-  };
-
-  window.cancelAnimationFrame = function throttledCancelAnimationFrame(id) {
-    const entry = entries.get(id);
-    if (!entry) {
-      try { return origCAF(id); } catch { return; }
-    }
-    entries.delete(id);
-    if (entry.kind === 'native') {
-      origCAF(entry.nativeId);
-      return;
-    }
-    queuedIds.delete(id);
-    if (queuedIds.size === 0 && throttleTimer !== null) {
-      clearTimeout(throttleTimer);
-      throttleTimer = null;
-    }
-  };
-
-  function setUnfocused(next) {
-    const flag = Boolean(next);
-    ensureStyle();
-    if (unfocused !== flag) {
-      unfocused = flag;
-      document?.documentElement?.classList?.toggle?.(UNFOCUSED_CLASS, flag);
-    }
-    if (!flag) {
-      if (throttleTimer !== null) {
-        clearTimeout(throttleTimer);
-        throttleTimer = null;
-      }
-      if (queuedIds.size > 0 && flushRafId === null) {
-        flushRafId = origRAF(flushQueued);
-      }
-    }
-  }
-
-  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden && throttleTimer !== null) {
-        clearTimeout(throttleTimer);
-        throttleTimer = null;
-        if (queuedIds.size > 0 && flushRafId === null) {
-          flushRafId = origRAF(flushQueued);
-        }
+  if (typeof item?.on === 'function') {
+    item.on('done', (_doneEvent, state) => {
+      const finalPath = (typeof item.getSavePath === 'function' && item.getSavePath()) || savePath;
+      if (state === 'completed') {
+        logInfo('Download completed: state=', state, 'path=', formatDownloadPathForLog(finalPath));
+      } else if (state === 'cancelled') {
+        logInfo('Download cancelled: state=', state, 'filename=', filename);
+      } else {
+        logWarn('Download failed: state=', state, 'filename=', filename, 'path=', formatDownloadPathForLog(finalPath));
+        notifyDownloadFailed(filename, state);
       }
     });
   }
 
-  window.__geminiLinuxRenderThrottle = {
-    setUnfocused,
-    isUnfocused: () => unfocused,
-  };
-  return window.__geminiLinuxRenderThrottle;
-})();`;
+  return savePath;
 }
 
-function attachWindowRenderThrottle(win) {
-  if (isBlurThrottleDisabled() || !win || win.isDestroyed?.() || renderThrottleTracked.has(win)) {
-    return false;
-  }
-  renderThrottleTracked.add(win);
-
-  let currentUnfocused = typeof win.isFocused === 'function' ? !win.isFocused() : false;
-  let blurTimer = null;
-
-  const clearBlurTimer = () => {
-    if (blurTimer !== null) {
-      clearTimeout(blurTimer);
-      blurTimer = null;
-    }
-  };
-
-  const syncTargetWc = (wc, nextUnfocused) => {
-    if (!wc || wc.isDestroyed?.() || typeof wc.executeJavaScript !== 'function') return;
-    if (!isGeminiMainPageUrl(wc.getURL?.())) return;
-    const code = `${buildRenderThrottleBootstrap()}\n;window.__geminiLinuxRenderThrottle?.setUnfocused(${JSON.stringify(Boolean(nextUnfocused))});`;
+async function writeStcFallbackClipboard(text, fallbackClipboard = clipboard) {
+  const value = String(text ?? '');
+  if (isWaylandSession()) {
     try {
-      Promise.resolve(wc.executeJavaScript(code, true)).catch(() => {});
-    } catch {}
-  };
-
-  const bindWc = wc => {
-    if (!wc || wc.isDestroyed?.() || wc.getType?.() === 'devtools') return;
-    if (!renderThrottleWcs.has(wc)) {
-      renderThrottleWcs.add(wc);
-      wc.on?.('dom-ready', () => {
-        syncTargetWc(wc, currentUnfocused);
-      });
-    }
-    syncTargetWc(wc, currentUnfocused);
-  };
-
-  const collectAndSync = nextUnfocused => {
-    currentUnfocused = Boolean(nextUnfocused);
-    const children = win.isDestroyed?.() ? [] : (win.contentView?.children || []);
-    for (const view of children) {
-      const wc = view?.webContents;
-      if (wc && !wc.isDestroyed?.() && !isInternalOverlayUrl(wc.getURL?.())) {
-        bindWc(wc);
+      const nativeAddon = addon();
+      if (nativeAddon && typeof nativeAddon.writeClipboardTextExcluded === 'function') {
+        const res = nativeAddon.writeClipboardTextExcluded(value);
+        if (res && res.status === 'ok') {
+          return true;
+        }
       }
+    } catch (err) {
+      console.warn('[linux] Wayland data-control clipboard write failed, falling back to Electron clipboard:', err?.message || err);
     }
-  };
-
-  collectAndSync(currentUnfocused);
-
-  win.on?.('blur', () => {
-    clearBlurTimer();
-    blurTimer = setTimeout(() => {
-      blurTimer = null;
-      if (win.isDestroyed?.() || win.isFocused?.()) return;
-      collectAndSync(true);
-    }, BLUR_THROTTLE_GRACE_MS);
-    blurTimer.unref?.();
-  });
-
-  win.on?.('focus', () => {
-    clearBlurTimer();
-    collectAndSync(false);
-  });
-
-  win.on?.('show', () => {
-    if (typeof win.isFocused !== 'function' || win.isFocused()) {
-      clearBlurTimer();
-      collectAndSync(false);
-    }
-  });
-
-  win.on?.('closed', clearBlurTimer);
+  }
+  const targetClipboard = fallbackClipboard || clipboard;
+  if (!targetClipboard || typeof targetClipboard.writeText !== 'function') {
+    throw new Error('Clipboard API unavailable');
+  }
+  await targetClipboard.writeText(value);
   return true;
 }
 
@@ -683,7 +757,6 @@ function trackMainWindowBounds(win, onBoundsChange) {
   win.on('blur', () => { state.lastBlurAt = Date.now(); });
   win.on('focus', () => { state.lastBlurAt = 0; });
   win.on('closed', () => clearRestoreTimer(state));
-  attachWindowRenderThrottle(win);
   try { require('./linux-whats-new.cjs').trackMainWindow(win); } catch {}
 }
 
@@ -909,7 +982,9 @@ function registerMainShortcut() {
 }
 
 function registerStcShortcut() {
-  if (process.env.GEMINI_ENABLE_SPEAK_TO_WINDOW !== 'true') {
+  const env = process.env.GEMINI_ENABLE_SPEAK_TO_WINDOW;
+  const enabled = env === 'true' || (env !== 'false' && typeof setting === 'function' && !!setting('speakToWindowEnabled', false));
+  if (!enabled) {
     if (stcShortcut) globalShortcut.unregister(stcShortcut);
     stcShortcut = null;
     shortcutState.stc = null;
@@ -918,7 +993,7 @@ function registerStcShortcut() {
   const shortcut = setting('stcShortcut', 'Alt+Shift+D');
   const nextAccel = accelerator(shortcut);
   const prev = shortcutState.stc;
-  if (prev && prev.accel === nextAccel && prev.registered && (!nextAccel || globalShortcut.isRegistered(nextAccel))) {
+  if (prev && prev.enabled === enabled && prev.accel === nextAccel && prev.registered && (!nextAccel || globalShortcut.isRegistered(nextAccel))) {
     return;
   }
   if (stcShortcut) globalShortcut.unregister(stcShortcut);
@@ -934,7 +1009,7 @@ function registerStcShortcut() {
       console.error('[linux] Cannot register Speak to Window shortcut:', error.message);
     }
   }
-  shortcutState.stc = {accel: stcShortcut, registered};
+  shortcutState.stc = {enabled, accel: stcShortcut, registered};
   emit({cmd: 'HOTKEY_STATUS', slot: 'stc', shortcut, registered, error: registered ? null : 'REGISTRATION_FAILED'});
 }
 
@@ -975,6 +1050,7 @@ function refreshTrayMenu() {
     {label: translate('tray_show'), click: () => emit({cmd: 'SHOW'})},
     {label: translate('tray_hide'), click: () => emit({cmd: 'HIDE'})},
     {label: translate('reload_gemini'), click: () => reloadMainWindow()},
+    ...(cuaActive ? [{type: 'separator'}, {label: trayStopCuaLabel(), click: () => stopCuaFromTray()}] : []),
     {type: 'separator'},
     {label: translate('tray_settings'), click: () => emit({cmd: 'OPEN_SETTINGS'})},
     {label: trayWhatsNewLabel(), click: () => openWhatsNewFromTray()},
@@ -1058,6 +1134,7 @@ function stop() {
     proactiveRefreshTimer = null;
   }
   try { require('./linux-whats-new.cjs').stop(); } catch {}
+  syncCuaStopShortcut(false);
   globalShortcut.unregisterAll();
   mainShortcut = null;
   stcShortcut = null;
@@ -1296,15 +1373,24 @@ function decodeJwtPayload(jwt) {
   }
 }
 
+const FALLBACK_USERINFO_TIMEOUT_MS = 8_000;
+const FALLBACK_TOKEN_TIMEOUT_MS = 12_000;
+
+function fetchWithTimeout(url, options, timeoutMs = FALLBACK_TOKEN_TIMEOUT_MS) {
+  return require('./linux-auth.cjs').fetchWithTimeout(url, options, timeoutMs);
+}
+
 async function fetchAccountIdentity(accessToken, idToken) {
   const claims = decodeJwtPayload(idToken);
   if (claims && (claims.sub || claims.email)) {
     return {subject: String(claims.sub || claims.email), email: String(claims.email || '')};
   }
   try {
-    const resp = await fetch(OAUTH_USERINFO_ENDPOINT, {
-      headers: {Authorization: `Bearer ${accessToken}`},
-    });
+    const resp = await fetchWithTimeout(
+      OAUTH_USERINFO_ENDPOINT,
+      {headers: {Authorization: `Bearer ${accessToken}`}},
+      FALLBACK_USERINFO_TIMEOUT_MS,
+    );
     if (resp.ok) {
       const info = await resp.json();
       if (info && (info.id || info.email)) {
@@ -1341,11 +1427,15 @@ async function refreshConnectorToken(force = false) {
         client_secret: cachedAuth.clientSecret || oauthClientSecret(),
         refresh_token: cachedAuth.refreshToken,
       });
-      const resp = await fetch(OAUTH_TOKEN_ENDPOINT, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-        body: body.toString(),
-      });
+      const resp = await fetchWithTimeout(
+        OAUTH_TOKEN_ENDPOINT,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+          body: body.toString(),
+        },
+        FALLBACK_TOKEN_TIMEOUT_MS,
+      );
       const text = await resp.text();
       if (!resp.ok) {
         console.warn('[linux] Connector token refresh failed:', resp.status, text);
@@ -1420,6 +1510,11 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_tray_whats_new: "What's New & Guide",
     linux_tray_devtools: 'Open DevTools',
     linux_tray_disable_all_scripts: 'Disable all scripts',
+    linux_tray_stop_cua: 'Stop computer control',
+    linux_download_failed_title: 'Download failed',
+    linux_download_failed_body: 'Could not save "$1" ($2).',
+    linux_close_to_tray_label: 'Minimize to system tray on close',
+    linux_close_to_tray_desc: 'Hide the window to the system tray instead of quitting when clicking the close button.',
     linux_capture_entire_screen: 'Entire screen (live)',
     linux_capture_current_monitor: 'Current display (live)',
     linux_capture_region: 'Select region (Spectacle)',
@@ -1459,6 +1554,14 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_tray_whats_new: '更新内容与功能指南',
     linux_tray_devtools: '打开开发者工具',
     linux_tray_disable_all_scripts: '禁用全部脚本',
+    linux_tray_stop_cua: '停止电脑控制',
+    linux_download_failed_title: '下载失败',
+    linux_download_failed_body: '无法保存文件“$1”（$2）。',
+    linux_close_to_tray_label: '关闭窗口时最小化到托盘',
+    linux_close_to_tray_desc: '点击窗口关闭按钮时隐藏到系统托盘；关闭后点击关闭按钮将直接退出应用。',
+    settings_computer_use_label: '控制电脑',
+    settings_computer_use_desc: '允许 Gemini 在任务期间查看你的屏幕、点击、输入和打开应用。',
+    settings_computer_use_toggle_error: '无法更新电脑控制设置。请确认已登录且当前会话支持 X11 或 Wayland。',
     linux_capture_entire_screen: '整个屏幕（实时）',
     linux_capture_current_monitor: '当前显示器（实时）',
     linux_capture_region: '框选区域截图（Spectacle）',
@@ -1498,6 +1601,14 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_tray_whats_new: '更新內容與功能指南',
     linux_tray_devtools: '開啟開發人員工具',
     linux_tray_disable_all_scripts: '停用全部腳本',
+    linux_tray_stop_cua: '停止電腦控制',
+    linux_download_failed_title: '下載失敗',
+    linux_download_failed_body: '無法儲存檔案「$1」（$2）。',
+    linux_close_to_tray_label: '關閉視窗時最小化到系統匣',
+    linux_close_to_tray_desc: '點擊視窗關閉按鈕時隱藏到系統匣；關閉後點擊關閉按鈕將直接結束應用程式。',
+    settings_computer_use_label: '控制電腦',
+    settings_computer_use_desc: '允許 Gemini 在任務期間檢視你的螢幕、點擊、輸入與開啟應用程式。',
+    settings_computer_use_toggle_error: '無法更新電腦控制設定。請確認已登入且目前工作階段支援 X11 或 Wayland。',
     linux_capture_entire_screen: '整個螢幕（即時）',
     linux_capture_current_monitor: '目前顯示器（即時）',
     linux_capture_region: '框選區域截圖（Spectacle）',
@@ -1537,6 +1648,11 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_tray_whats_new: '新機能とガイド',
     linux_tray_devtools: '開発者ツールを開く',
     linux_tray_disable_all_scripts: 'すべてのスクリプトを無効化',
+    linux_tray_stop_cua: 'PC操作を停止',
+    linux_download_failed_title: 'ダウンロードに失敗しました',
+    linux_download_failed_body: '「$1」を保存できませんでした（$2）。',
+    linux_close_to_tray_label: 'ウィンドウを閉じたときにトレイに最小化',
+    linux_close_to_tray_desc: '閉じるボタンをクリックしたときに終了せずシステムトレイに隠します。オフにするとアプリを終了します。',
     linux_capture_entire_screen: '画面全体（ライブ）',
     linux_capture_current_monitor: '現在のディスプレイ（ライブ）',
     linux_capture_region: '範囲を選択して撮影（Spectacle）',
@@ -1576,6 +1692,11 @@ const LINUX_SETTINGS_MESSAGES = {
     linux_tray_whats_new: '새 기능 및 가이드',
     linux_tray_devtools: '개발자 도구 열기',
     linux_tray_disable_all_scripts: '모든 스크립트 비활성화',
+    linux_tray_stop_cua: '컴퓨터 제어 중지',
+    linux_download_failed_title: '다운로드 실패',
+    linux_download_failed_body: '"$1" 파일을 저장할 수 없습니다 ($2).',
+    linux_close_to_tray_label: '창을 닫을 때 시스템 트레이로 최소화',
+    linux_close_to_tray_desc: '닫기 버튼을 클릭할 때 종료하지 않고 시스템 트레이로 숨깁니다. 끄면 앱이 바로 종료됩니다.',
     linux_capture_entire_screen: '전체 화면(실시간)',
     linux_capture_current_monitor: '현재 디스플레이(실시간)',
     linux_capture_region: '영역 선택 캡처(Spectacle)',
@@ -1635,9 +1756,20 @@ function openWhatsNewFromTray() {
     console.warn('[linux] Failed to open What\'s New:', err?.message || err);
   }
 }
-function settingsMessages() {
+function trayStopCuaLabel() {
   const dict = LINUX_SETTINGS_MESSAGES[resolveLocale()] || LINUX_SETTINGS_MESSAGES.en;
+  return dict.linux_tray_stop_cua;
+}
+
+function settingsMessages() {
+  const locale = resolveLocale();
+  const dict = LINUX_SETTINGS_MESSAGES[locale] || LINUX_SETTINGS_MESSAGES.en;
   return {
+    ...(locale === 'zh_CN' || locale === 'zh_TW' ? {
+      settings_computer_use_label: dict.settings_computer_use_label,
+      settings_computer_use_desc: dict.settings_computer_use_desc,
+      settings_computer_use_toggle_error: dict.settings_computer_use_toggle_error,
+    } : {}),
     linux_tasks_auth_label: dict.linux_tasks_auth_label,
     linux_tasks_auth_desc_unauth: dict.linux_tasks_auth_desc_unauth,
     linux_tasks_auth_desc_auth: dict.linux_tasks_auth_desc_auth,
@@ -1659,6 +1791,8 @@ function settingsMessages() {
     linux_tasks_file_backups_label: dict.linux_tasks_file_backups_label,
     linux_tasks_file_backups_desc: dict.linux_tasks_file_backups_desc,
     linux_tasks_connector_starting: dict.linux_tasks_connector_starting,
+    linux_close_to_tray_label: dict.linux_close_to_tray_label,
+    linux_close_to_tray_desc: dict.linux_close_to_tray_desc,
   };
 }
 
@@ -1741,11 +1875,15 @@ async function authorizeTasks() {
           code_verifier: verifier,
           redirect_uri: redirectUri,
         });
-        const resp = await fetch(OAUTH_TOKEN_ENDPOINT, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-          body: body.toString(),
-        });
+        const resp = await fetchWithTimeout(
+          OAUTH_TOKEN_ENDPOINT,
+          {
+            method: 'POST',
+            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: body.toString(),
+          },
+          FALLBACK_TOKEN_TIMEOUT_MS,
+        );
         const text = await resp.text();
         if (!resp.ok) {
           res.writeHead(500, {'Content-Type': 'text/html; charset=utf-8'});
@@ -1964,16 +2102,7 @@ let portalCancelUntilMs = 0;
 
 let spectaclePathCache = null;
 let grimPathCache = null;
-let portalHelperAvailableCache = null;
 const actionCardPngCache = new Map();
-
-let portalDaemonProc = null;
-let portalDaemonStdoutBuf = '';
-let portalDaemonNextReqId = 1;
-const portalDaemonPending = new Map();
-let activePortalSession = null; // { seq, nodeId, sourceType, width, height }
-let portalSessionSeq = 0;
-let portalQuitHookRegistered = false;
 
 function findExecutableOnPath(name) {
   const candidates = [`/usr/bin/${name}`, `/usr/local/bin/${name}`];
@@ -2004,49 +2133,6 @@ function getGrimPath() {
   return grimPathCache;
 }
 
-function portalHelperScriptPath() {
-  const candidates = [
-    path.join(__dirname, 'linux-wayland-screencast.py'),
-    path.join(__dirname, '..', 'src', 'linux-wayland-screencast.py'),
-    '/usr/lib/gemini-desktop/src/linux-wayland-screencast.py',
-  ];
-  for (const p of candidates) {
-    try {
-      if (fs.statSync(p).isFile()) return p;
-    } catch {}
-  }
-  return '';
-}
-
-function portalTokenFile() {
-  return path.join(stateDir(), 'wayland-screencast-token.json');
-}
-
-function loadPortalRestoreToken() {
-  try {
-    const raw = fs.readFileSync(portalTokenFile(), 'utf8');
-    const parsed = JSON.parse(raw);
-    return typeof parsed?.restoreToken === 'string' ? parsed.restoreToken.trim() : '';
-  } catch {
-    return '';
-  }
-}
-
-function savePortalRestoreToken(token) {
-  const trimmed = typeof token === 'string' ? token.trim() : '';
-  const file = portalTokenFile();
-  try {
-    if (!trimmed) {
-      fs.rmSync(file, {force: true});
-      return;
-    }
-    fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({restoreToken: trimmed, updatedAt: Date.now()}, null, 2) + '\n', {mode: 0o600});
-    fs.renameSync(tmp, file);
-  } catch {}
-}
-
 function execFilePromise(file, args, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     execFile(file, args, {timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024}, (err, stdout, stderr) => {
@@ -2058,23 +2144,6 @@ function execFilePromise(file, args, timeoutMs = 8000) {
       }
     });
   });
-}
-
-async function isPortalHelperAvailable() {
-  if (portalHelperAvailableCache !== null) return portalHelperAvailableCache;
-  const script = portalHelperScriptPath();
-  const py = findExecutableOnPath('python3');
-  if (!script || !py) {
-    portalHelperAvailableCache = false;
-    return false;
-  }
-  try {
-    await execFilePromise(py, [script, '--check'], 4000);
-    portalHelperAvailableCache = true;
-  } catch {
-    portalHelperAvailableCache = false;
-  }
-  return portalHelperAvailableCache;
 }
 
 function computeCaptureSize() {
@@ -2316,175 +2385,13 @@ async function captureWithGrim() {
   }
 }
 
-function rejectAllPortalPending(err) {
-  for (const [, pending] of portalDaemonPending) {
-    clearTimeout(pending.timer);
-    pending.reject(err);
-  }
-  portalDaemonPending.clear();
-}
-
-function stopPortalDaemon() {
-  activePortalSession = null;
-  listSourcesCache = {ts: 0, items: null};
-  const proc = portalDaemonProc;
-  portalDaemonProc = null;
-  portalDaemonStdoutBuf = '';
-  rejectAllPortalPending(new Error('ScreenCast helper stopped.'));
-  if (!proc) return;
-  try {
-    proc.stdin?.write?.('{"cmd":"stop"}\n');
-    proc.stdin?.end?.();
-  } catch {}
-  try {
-    proc.kill('SIGTERM');
-  } catch {}
-}
-
-function ensurePortalDaemon() {
-  if (portalDaemonProc && !portalDaemonProc.killed && portalDaemonProc.exitCode === null) {
-    return portalDaemonProc;
-  }
-  const script = portalHelperScriptPath();
-  const py = findExecutableOnPath('python3');
-  if (!script || !py) {
-    throw new Error('Wayland ScreenCast helper is unavailable.');
-  }
-  if (!portalQuitHookRegistered && app && typeof app.once === 'function') {
-    portalQuitHookRegistered = true;
-    app.once('before-quit', () => stopPortalDaemon());
-  }
-  const proc = spawn(py, [script], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  portalDaemonProc = proc;
-  portalDaemonStdoutBuf = '';
-
-  proc.stdout.setEncoding('utf8');
-  proc.stdout.on('data', chunk => {
-    portalDaemonStdoutBuf += chunk;
-    let nl;
-    while ((nl = portalDaemonStdoutBuf.indexOf('\n')) !== -1) {
-      const line = portalDaemonStdoutBuf.slice(0, nl).trim();
-      portalDaemonStdoutBuf = portalDaemonStdoutBuf.slice(nl + 1);
-      if (!line) continue;
-      let msg;
-      try { msg = JSON.parse(line); } catch { continue; }
-      const pending = portalDaemonPending.get(msg.id);
-      if (pending) {
-        portalDaemonPending.delete(msg.id);
-        clearTimeout(pending.timer);
-        pending.resolve(msg);
-      }
-    }
-  });
-  proc.stderr.setEncoding('utf8');
-  proc.stderr.on('data', chunk => {
-    const text = String(chunk || '').trim();
-    if (text) console.warn('[linux] wayland-screencast:', text.slice(0, 300));
-  });
-  proc.on('exit', () => {
-    if (portalDaemonProc === proc) {
-      portalDaemonProc = null;
-      activePortalSession = null;
-      rejectAllPortalPending(new Error('ScreenCast helper exited.'));
-    }
-  });
-  proc.on('error', err => {
-    if (portalDaemonProc === proc) {
-      portalDaemonProc = null;
-      activePortalSession = null;
-      rejectAllPortalPending(err);
-    }
-  });
-  return proc;
-}
-
-function sendPortalCommand(payload, timeoutMs = 15_000) {
-  const proc = ensurePortalDaemon();
-  const id = portalDaemonNextReqId++;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      portalDaemonPending.delete(id);
-      reject(new Error(`ScreenCast command ${payload.cmd} timed out.`));
-    }, timeoutMs);
-    timer.unref?.();
-    portalDaemonPending.set(id, {resolve, reject, timer});
-    try {
-      proc.stdin.write(`${JSON.stringify({...payload, id})}\n`);
-    } catch (err) {
-      portalDaemonPending.delete(id);
-      clearTimeout(timer);
-      reject(err);
-    }
-  });
-}
-
-async function grabPortalFrame(nodeId) {
-  const tmpFile = path.join(os.tmpdir(), `gemini-pw-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.png`);
-  try {
-    const res = await sendPortalCommand({
-      cmd: 'grab',
-      node_id: nodeId || activePortalSession?.nodeId || 0,
-      out_path: tmpFile,
-      max_edge: WINDOW_CAPTURE_MAX_EDGE,
-      timeout_sec: 5.0,
-    }, 10_000);
-    if (!res || !res.ok) {
-      if (res?.session_closed) {
-        activePortalSession = null;
-        listSourcesCache = {ts: 0, items: null};
-      }
-      const err = new Error(res?.error || 'Failed to capture PipeWire frame.');
-      err.sessionClosed = Boolean(res?.session_closed);
-      throw err;
-    }
-    const buf = fs.readFileSync(tmpFile);
-    const pair = pngBufferToCapturePair(buf);
-    if (!pair) throw new Error('PipeWire capture produced an empty image.');
-    return pair;
-  } finally {
-    try { fs.unlinkSync(tmpFile); } catch {}
-  }
-}
-
-async function startPortalSession({forcePicker = false} = {}) {
-  const restoreToken = forcePicker ? '' : loadPortalRestoreToken();
-  const res = await sendPortalCommand({
-    cmd: 'start',
-    restore_token: restoreToken,
-    source_types: 3, // Monitor | Window
-    multiple: false,
-    persist_mode: 2, // Persist across sessions
-  }, 130_000);
-  if (!res || !res.ok) {
-    if (res?.canceled) {
-      portalCancelUntilMs = Date.now() + WAYLAND_PORTAL_CANCEL_COOLDOWN_MS;
-      const err = new Error('Screen sharing was canceled.');
-      err.canceled = true;
-      throw err;
-    }
-    throw new Error(res?.error || 'Failed to start Wayland ScreenCast session.');
-  }
-  const stream = Array.isArray(res.streams) && res.streams.length > 0 ? res.streams[0] : null;
-  if (!stream || !stream.node_id) {
-    throw new Error('Wayland ScreenCast returned no streams.');
-  }
-  if (res.restore_token) {
-    savePortalRestoreToken(res.restore_token);
-  }
-  portalSessionSeq++;
-  activePortalSession = {
-    seq: portalSessionSeq,
-    nodeId: Number(stream.node_id),
-    sourceType: Number(stream.source_type) || 0,
-    width: Number(stream.width) || 0,
-    height: Number(stream.height) || 0,
-  };
-  listSourcesCache = {ts: 0, items: null};
-  const pair = await grabPortalFrame(activePortalSession.nodeId);
-  return {session: activePortalSession, pair};
-}
+const CAPTURE_KIND_LABELS = {
+  en: {screen: 'Screen', window: 'Window'},
+  zh_CN: {screen: '屏幕', window: '窗口'},
+  zh_TW: {screen: '螢幕', window: '視窗'},
+  ja: {screen: '画面', window: 'ウィンドウ'},
+  ko: {screen: '화면', window: '창'},
+};
 
 function captureMessages() {
   return LINUX_SETTINGS_MESSAGES[resolveLocale()] || LINUX_SETTINGS_MESSAGES.en;
@@ -2523,114 +2430,11 @@ function registerSyntheticSource(entry, name, thumbnailDataUrl, appIconDataUrl =
   };
 }
 
-async function listWindowSourcesInternal() {
-  const dict = captureMessages();
-  const result = [];
-  const hasKdeSpectacle = Boolean(getSpectaclePath());
-  const hasWlGrim = !hasKdeSpectacle && Boolean(getGrimPath());
-  const hasPortal = await isPortalHelperAvailable();
-
-  // 1. If a persistent Portal window/screen session is already active, grab its live preview silently (zero popup).
-  if (activePortalSession && hasPortal) {
-    try {
-      const pair = await grabPortalFrame(activePortalSession.nodeId);
-      const activeName = activePortalSession.sourceType === 1
-        ? dict.linux_capture_active_screen
-        : dict.linux_capture_active_window;
-      result.push(registerSyntheticSource({
-        kind: 'portal-active',
-        nodeId: activePortalSession.nodeId,
-        sessionSeq: activePortalSession.seq,
-        fullDataUrl: pair.fullDataUrl,
-        capturedAtMs: Date.now(),
-        consumed: false,
-      }, activeName, pair.thumbnailDataUrl));
-    } catch (err) {
-      if (err?.sessionClosed) {
-        activePortalSession = null;
-      } else {
-        console.warn('[linux] window_capture: active portal preview failed:', err?.message || err);
-      }
-    }
-  }
-
-  // 2. KDE Plasma native zero-popup capture via spectacle (instant live preview + region selector).
-  if (hasKdeSpectacle) {
-    try {
-      const fullPair = await captureWithSpectacle('fullscreen');
-      result.push(registerSyntheticSource({
-        kind: 'spectacle-fullscreen',
-        fullDataUrl: fullPair.fullDataUrl,
-        capturedAtMs: Date.now(),
-        consumed: false,
-      }, dict.linux_capture_entire_screen, fullPair.thumbnailDataUrl));
-    } catch (err) {
-      console.warn('[linux] window_capture: spectacle fullscreen preview failed:', err?.message || err);
-    }
-
-    let displayCount = 1;
-    try { displayCount = screen.getAllDisplays().length; } catch {}
-    if (displayCount > 1) {
-      try {
-        const monPair = await captureWithSpectacle('current-monitor');
-        result.push(registerSyntheticSource({
-          kind: 'spectacle-monitor',
-          fullDataUrl: monPair.fullDataUrl,
-          capturedAtMs: Date.now(),
-          consumed: false,
-        }, dict.linux_capture_current_monitor, monPair.thumbnailDataUrl));
-      } catch (err) {
-        console.warn('[linux] window_capture: spectacle monitor preview failed:', err?.message || err);
-      }
-    }
-
-    result.push(registerSyntheticSource({
-      kind: 'spectacle-region',
-      fullDataUrl: '',
-      capturedAtMs: 0,
-      consumed: true,
-    }, dict.linux_capture_region, createActionCardPng('region')));
-  } else if (hasWlGrim) {
-    // Generic wlroots (Hyprland/Sway) zero-popup capture via grim.
-    try {
-      const fullPair = await captureWithGrim();
-      result.push(registerSyntheticSource({
-        kind: 'grim-fullscreen',
-        fullDataUrl: fullPair.fullDataUrl,
-        capturedAtMs: Date.now(),
-        consumed: false,
-      }, dict.linux_capture_entire_screen, fullPair.thumbnailDataUrl));
-    } catch (err) {
-      console.warn('[linux] window_capture: grim fullscreen preview failed:', err?.message || err);
-    }
-  }
-
-  // 3. On-demand persistent Portal picker card: NEVER pops up when listing; only prompts once when clicked.
-  if (hasPortal) {
-    const pickLabel = activePortalSession
-      ? dict.linux_capture_switch_window
-      : dict.linux_capture_pick_window;
-    result.push(registerSyntheticSource({
-      kind: 'portal-pick',
-      forcePicker: Boolean(activePortalSession),
-      boundSessionSeq: 0,
-      boundNodeId: 0,
-      fullDataUrl: '',
-      capturedAtMs: 0,
-      consumed: true,
-    }, pickLabel, createActionCardPng('portal')));
-  }
-
-  if (result.length > 0) {
-    pruneCaptureRegistry(new Set(result.map(item => item.id)));
-    return result;
-  }
-
-  // 4. Last-resort fallback (minimal Wayland without spectacle/grim/py-gst):
-  // guard desktopCapturer with cancel cooldown so polling cannot cause a popup storm.
+async function legacyListWindowSources() {
   if (Date.now() < portalCancelUntilMs) {
     return [];
   }
+  const result = [];
   let sources;
   try {
     sources = await desktopCapturer.getSources({
@@ -2672,25 +2476,7 @@ async function listWindowSourcesInternal() {
   return result;
 }
 
-async function listWindowSources() {
-  if (listSourcesCache.items && Date.now() - listSourcesCache.ts < WAYLAND_LIST_CACHE_MS) {
-    return listSourcesCache.items;
-  }
-  if (listSourcesInFlight) return listSourcesInFlight;
-  listSourcesInFlight = listWindowSourcesInternal()
-    .then(items => {
-      if (Array.isArray(items) && items.length > 0) {
-        listSourcesCache = {ts: Date.now(), items};
-      }
-      return items;
-    })
-    .finally(() => {
-      listSourcesInFlight = null;
-    });
-  return listSourcesInFlight;
-}
-
-async function captureWindowSource(exposedId) {
+async function legacyCaptureWindowSource(exposedId) {
   if (typeof exposedId !== 'string') throw new Error('Invalid window source.');
   const entry = captureSourceRegistry.get(exposedId);
   if (!entry) throw new Error('Invalid window source.');
@@ -2733,56 +2519,6 @@ async function captureWindowSource(exposedId) {
       return pair.fullDataUrl;
     }
 
-    if (entry.kind === 'portal-active') {
-      if (entry.fullDataUrl && !entry.consumed && Date.now() - entry.capturedAtMs < WAYLAND_FRESH_PREVIEW_MS) {
-        entry.consumed = true;
-        return entry.fullDataUrl;
-      }
-      if (!activePortalSession || activePortalSession.seq !== entry.sessionSeq) {
-        const started = await startPortalSession({forcePicker: false});
-        entry.nodeId = started.session.nodeId;
-        entry.sessionSeq = started.session.seq;
-        entry.fullDataUrl = started.pair.fullDataUrl;
-        entry.capturedAtMs = Date.now();
-        entry.consumed = true;
-        return started.pair.fullDataUrl;
-      }
-      const pair = await grabPortalFrame(entry.nodeId);
-      entry.fullDataUrl = pair.fullDataUrl;
-      entry.capturedAtMs = Date.now();
-      entry.consumed = true;
-      return pair.fullDataUrl;
-    }
-
-    if (entry.kind === 'portal-pick') {
-      // Once this source card has been picked, subsequent captures reuse the persistent PipeWire stream silently!
-      if (entry.boundSessionSeq && activePortalSession && activePortalSession.seq === entry.boundSessionSeq) {
-        try {
-          const pair = await grabPortalFrame(entry.boundNodeId);
-          entry.fullDataUrl = pair.fullDataUrl;
-          entry.capturedAtMs = Date.now();
-          entry.consumed = true;
-          return pair.fullDataUrl;
-        } catch (err) {
-          if (!err?.sessionClosed) throw err;
-          entry.boundSessionSeq = 0;
-          entry.boundNodeId = 0;
-        }
-      }
-      if (Date.now() < portalCancelUntilMs) {
-        throw new Error('Screen sharing was canceled.');
-      }
-      const started = await startPortalSession({forcePicker: entry.forcePicker === true});
-      entry.boundSessionSeq = started.session.seq;
-      entry.boundNodeId = started.session.nodeId;
-      entry.forcePicker = false;
-      entry.fullDataUrl = started.pair.fullDataUrl;
-      entry.capturedAtMs = Date.now();
-      entry.consumed = true;
-      return started.pair.fullDataUrl;
-    }
-
-    // Legacy desktopCapturer fallback entry
     if (entry.fullDataUrl && (!entry.consumed || Date.now() - entry.capturedAtMs < WAYLAND_CAPTURE_CACHE_MS)) {
       entry.consumed = true;
       return entry.fullDataUrl;
@@ -2817,6 +2553,137 @@ async function captureWindowSource(exposedId) {
   } finally {
     windowCaptureInProgress = false;
   }
+}
+
+const portalCapture = require('./linux-capture.cjs').createCapture(
+  kind => {
+    const dict = CAPTURE_KIND_LABELS[resolveLocale()] || CAPTURE_KIND_LABELS.en;
+    return kind === 1 ? dict.screen : dict.window;
+  },
+  undefined,
+  {
+    fallback: {
+      listWindowSources: () => legacyListWindowSources(),
+      captureWindowSource: (_frame, exposedId) => legacyCaptureWindowSource(exposedId),
+    },
+    onFallback(missingDep) {
+      console.warn(
+        `[linux] window_capture: Wayland PipeWire capture helper unavailable (missing ${missingDep.dependency}: ${missingDep.reason}). ` +
+        `Install optional dependency ${missingDep.hint} for persistent PipeWire stream reuse; ` +
+        'falling back to Electron desktopCapturer.'
+      );
+    },
+  }
+);
+
+function stopPortalDaemon() {
+  listSourcesCache = {ts: 0, items: null};
+  portalCapture.stopAll();
+}
+
+async function listSpectacleWindowSources() {
+  const dict = captureMessages();
+  const result = [];
+  try {
+    const fullPair = await captureWithSpectacle('fullscreen');
+    result.push(registerSyntheticSource({
+      kind: 'spectacle-fullscreen',
+      fullDataUrl: fullPair.fullDataUrl,
+      capturedAtMs: Date.now(),
+      consumed: false,
+    }, dict.linux_capture_entire_screen, fullPair.thumbnailDataUrl));
+  } catch (err) {
+    console.warn('[linux] window_capture: spectacle fullscreen preview failed:', err?.message || err);
+  }
+
+  let displayCount = 1;
+  try { displayCount = screen.getAllDisplays().length; } catch {}
+  if (displayCount > 1) {
+    try {
+      const monPair = await captureWithSpectacle('current-monitor');
+      result.push(registerSyntheticSource({
+        kind: 'spectacle-monitor',
+        fullDataUrl: monPair.fullDataUrl,
+        capturedAtMs: Date.now(),
+        consumed: false,
+      }, dict.linux_capture_current_monitor, monPair.thumbnailDataUrl));
+    } catch (err) {
+      console.warn('[linux] window_capture: spectacle monitor preview failed:', err?.message || err);
+    }
+  }
+
+  result.push(registerSyntheticSource({
+    kind: 'spectacle-region',
+    fullDataUrl: '',
+    capturedAtMs: 0,
+    consumed: true,
+  }, dict.linux_capture_region, createActionCardPng('region')));
+
+  if (result.length > 0) {
+    pruneCaptureRegistry(new Set(result.map(item => item.id)));
+  }
+  return result;
+}
+
+async function listWindowSources(frame) {
+  // Prefer zero-popup KDE Spectacle capture when available unless Portal capture is explicitly forced.
+  if (!isTruthyEnv('GEMINI_USE_PORTAL_CAPTURE') && Boolean(getSpectaclePath())) {
+    if (listSourcesCache.items && Date.now() - listSourcesCache.ts < WAYLAND_LIST_CACHE_MS) {
+      return listSourcesCache.items;
+    }
+    if (listSourcesInFlight) return listSourcesInFlight;
+    listSourcesInFlight = listSpectacleWindowSources()
+      .then(items => {
+        if (Array.isArray(items) && items.length > 0) {
+          listSourcesCache = {ts: Date.now(), items};
+        }
+        return items;
+      })
+      .finally(() => {
+        listSourcesInFlight = null;
+      });
+    return listSourcesInFlight;
+  }
+
+  if (frame) {
+    return portalCapture.listWindowSources(frame);
+  }
+
+  if (Boolean(getGrimPath())) {
+    try {
+      const dict = captureMessages();
+      const fullPair = await captureWithGrim();
+      const items = [registerSyntheticSource({
+        kind: 'grim-fullscreen',
+        fullDataUrl: fullPair.fullDataUrl,
+        capturedAtMs: Date.now(),
+        consumed: false,
+      }, dict.linux_capture_entire_screen, fullPair.thumbnailDataUrl)];
+      pruneCaptureRegistry(new Set(items.map(item => item.id)));
+      return items;
+    } catch (err) {
+      console.warn('[linux] window_capture: grim fullscreen preview failed:', err?.message || err);
+    }
+  }
+
+  return legacyListWindowSources();
+}
+
+async function captureWindowSource(frameOrId, maybeId) {
+  const hasFrame = maybeId !== undefined;
+  const frame = hasFrame ? frameOrId : null;
+  const exposedId = hasFrame ? maybeId : frameOrId;
+  if (typeof exposedId === 'string' && captureSourceRegistry.has(exposedId)) {
+    return legacyCaptureWindowSource(exposedId);
+  }
+  return portalCapture.captureWindowSource(frame, exposedId);
+}
+
+app.on('before-quit', stopPortalDaemon);
+if (typeof app.whenReady === 'function') {
+  Promise.resolve(app.whenReady())
+    .then(() => syncProxyEnvFromSystem())
+    .catch(() => {});
 }
 
 // --- Low-frequency Gemini Account Usage Reader (official /usage page) ---
@@ -5972,6 +5839,8 @@ module.exports = {
   connectorLogPath,
   connectorSocketPath,
   connectorPath,
+  parseChromiumProxyString,
+  syncProxyEnvFromSystem,
   defaultTaskFolder,
   connectorWorkingDirArgs,
   registerDraftFolderController,
@@ -5996,6 +5865,12 @@ module.exports = {
   extractChatIdFromUrl,
   normalizeConnectorChatId,
   autostartStatus,
+  setAutostart,
+  resolveAutostartExec,
+  sanitizeDownloadFilename,
+  resolveUniqueDownloadPath,
+  handleWillDownload,
+  writeStcFallbackClipboard,
   updates,
   openSettings,
   offlinePurgeAccount,
@@ -6005,6 +5880,8 @@ module.exports = {
   attachMinichatContextMenu,
   refreshTrayMenu,
   initConnectorAuth,
+  initCuaControl,
+  onCuaStatus,
   authorizeTasks,
   refreshConnectorToken,
   clearConnectorAuth,
@@ -6018,7 +5895,6 @@ module.exports = {
   trayDevToolsLabel,
   trackMainWindowBounds,
   attachWindowRenderThrottle,
-  _buildRenderThrottleBootstrap: buildRenderThrottleBootstrap,
   hideMainWindow,
   showMainWindow,
   isMainWindowFocused,

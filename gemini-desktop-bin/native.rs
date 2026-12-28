@@ -25,6 +25,16 @@ pub struct Bounds {
 }
 
 #[napi(object)]
+#[derive(Default, Clone)]
+pub struct WindowBounds {
+    pub hwnd: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[napi(object)]
 #[derive(Default)]
 pub struct AppInfo {
     pub app_name: String,
@@ -500,6 +510,24 @@ pub fn get_foreground_window_hwnd() -> String {
     get_foreground_app_info().hwnd
 }
 
+fn window_bounds_from_app_info(info: AppInfo) -> Option<WindowBounds> {
+    if info.hwnd.is_empty() || info.bounds.width <= 0 || info.bounds.height <= 0 {
+        return None;
+    }
+    Some(WindowBounds {
+        hwnd: info.hwnd,
+        x: info.bounds.x,
+        y: info.bounds.y,
+        width: info.bounds.width,
+        height: info.bounds.height,
+    })
+}
+
+#[napi]
+pub fn get_foreground_window_bounds() -> Option<WindowBounds> {
+    window_bounds_from_app_info(get_foreground_app_info())
+}
+
 #[napi]
 pub fn get_foreground_app_info() -> AppInfo {
     if !wayland() {
@@ -710,4 +738,53 @@ pub fn restore_clipboard_snapshot(
         tracker.bump_sequence();
     }
     "restored".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_bounds_requires_hwnd_and_positive_dimensions() {
+        assert!(window_bounds_from_app_info(AppInfo::default()).is_none());
+        assert!(window_bounds_from_app_info(AppInfo {
+            hwnd: "atspi:1234:0".to_string(),
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            ..AppInfo::default()
+        })
+        .is_none());
+        assert!(window_bounds_from_app_info(AppInfo {
+            hwnd: String::new(),
+            bounds: Bounds {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+            },
+            ..AppInfo::default()
+        })
+        .is_none());
+
+        let valid = window_bounds_from_app_info(AppInfo {
+            hwnd: "x11:0x1234".to_string(),
+            bounds: Bounds {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+            },
+            ..AppInfo::default()
+        })
+        .expect("valid window bounds");
+        assert_eq!(valid.hwnd, "x11:0x1234");
+        assert_eq!(valid.x, 10);
+        assert_eq!(valid.y, 20);
+        assert_eq!(valid.width, 800);
+        assert_eq!(valid.height, 600);
+    }
 }

@@ -55,6 +55,7 @@ const OAUTH_TIMEOUT_MS = 180_000;
 const COOKIE_EXCHANGE_TIMEOUT_MS = 12_000;
 const TOKEN_FETCH_TIMEOUT_MS = 12_000;
 const USERINFO_FETCH_TIMEOUT_MS = 8_000;
+const APP_READY_WAIT_TIMEOUT_MS = 10_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MIN_TIMER_DELAY_MS = 5_000;
 
@@ -196,7 +197,11 @@ function getAppVersion() {
     const ver = getElectron()?.app?.getVersion?.();
     if (ver && typeof ver === 'string' && ver.trim()) return ver.trim();
   } catch {}
-  return '1.25.1';
+  try {
+    const pkg = require('../package.json');
+    if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {}
+  return '1.30.5';
 }
 
 function isTruthyEnv(name) {
@@ -264,15 +269,44 @@ function completionHtml(ok, detailOverride) {
 
 // --- Fetch & JWT Utilities ---
 
-async function fetchWithTimeout(url, options, timeoutMs) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = TOKEN_FETCH_TIMEOUT_MS) {
+  const effectiveTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : TOKEN_FETCH_TIMEOUT_MS;
+  const electron = getElectron();
+  if (
+    electron?.app &&
+    typeof electron.app.isReady === 'function' &&
+    !electron.app.isReady() &&
+    typeof electron.app.whenReady === 'function'
+  ) {
+    let readyTimer = null;
+    const readyBudget = Math.min(effectiveTimeout, APP_READY_WAIT_TIMEOUT_MS);
+    try {
+      await Promise.race([
+        electron.app.whenReady(),
+        new Promise(resolve => {
+          readyTimer = setTimeout(resolve, readyBudget);
+          readyTimer.unref?.();
+        }),
+      ]);
+    } catch {} finally {
+      if (readyTimer !== null) clearTimeout(readyTimer);
+    }
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
   timer.unref?.();
   try {
-    return await fetch(url, {
+    const reqOptions = {
       ...options,
       signal: controller.signal,
-    });
+    };
+    if (electron?.app?.isReady?.() && typeof electron?.net?.fetch === 'function') {
+      return await electron.net.fetch(url, {credentials: 'omit', ...reqOptions});
+    }
+    return await fetch(url, reqOptions);
   } finally {
     clearTimeout(timer);
   }
@@ -1697,6 +1731,7 @@ const argoLib = {
             result = {
               status: {ok: true, code: 0},
               data: {
+                userAlias: targetAlias,
                 signinUrl: parsed.cookie_url,
                 expirationTimeMs: Date.now() + ttlMs,
               },
@@ -1713,7 +1748,10 @@ const argoLib = {
     })();
   },
 
-  reportCookieExchangeComplete(expirationTimeMs) {
+  reportCookieExchangeComplete(expirationTimeMs, userAlias) {
+    if (typeof userAlias === 'string' && userAlias && userAlias !== activeUserAlias) {
+      return;
+    }
     cookieRetryAttempt = 0;
     clearCookieRetryTimer();
     setProactiveCookieRefresh(false);
@@ -1752,7 +1790,7 @@ const argoLib = {
       }
       signinStatus = SigninStatus.SIGNIN_STATUS_NEEDS_BROWSER_OAUTH;
     } else if (target.accessToken && Number(target.accessTokenExpirationTimeMs) > now + TOKEN_VALID_MARGIN_MS) {
-      signinStatus = SigninStatus.SIGNIN_STATUS_SIGNED_IN;
+      signinStatus = SigninStatus.SIGNIN_STATUS_NEEDS_COOKIE_EXCHANGE;
       scheduleProactiveTimers();
     } else if (target.refreshToken) {
       signinStatus = SigninStatus.SIGNIN_STATUS_NEEDS_ACCESS_TOKEN_REFRESH;
@@ -1992,6 +2030,7 @@ async function authorizeTasks() {
 module.exports = {
   argoLib,
   attachArgoLib,
+  fetchWithTimeout,
   isNativeSignInEnabled,
   consumeProactiveCookieRefresh,
   isProactiveCookieRefreshActive,

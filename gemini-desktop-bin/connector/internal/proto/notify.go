@@ -31,7 +31,7 @@ const (
 	RemoteToolDeviceUnreachable     RemoteToolErrorCode = 5
 )
 
-// ClientCapability IDs reported in DesktopDeviceInfo.supported_client_capabilities (1.28.7).
+// ClientCapability IDs reported in DesktopDeviceInfo.supported_client_capabilities (1.30.5).
 const (
 	CapabilityCoreA                                     int32 = 379
 	CapabilityCoreB                                     int32 = 451
@@ -41,6 +41,7 @@ const (
 	CapabilityCoreF                                     int32 = 506
 	CapabilityCoreG                                     int32 = 524
 	CapabilityPythonTool                                int32 = 471 // CAPABILITY_CLIENT_PYTHON_TOOL
+	CapabilityComputerUse                               int32 = 492 // CAPABILITY_CLIENT_CUA_VISUAL_TOOLS
 	CapabilityFullFSAccess                              int32 = 497 // CAPABILITY_JANUS_FULL_FS_ACCESS
 	CapabilityNetworkNever                              int32 = 503 // when --network_access=never
 	CapabilityVMCoexistence                             int32 = 559 // when --enable_vm_coexistence
@@ -52,6 +53,7 @@ const (
 	CapabilityJanusExplicitPersonalDataStoreConnections int32 = 634 // CAPABILITY_JANUS_EXPLICIT_PERSONAL_DATA_STORE_CONNECTIONS (1.28.7 proto enum; not emitted by connector)
 	CapabilityJanusInAppBrowserConfirmation             int32 = 635 // CAPABILITY_JANUS_IN_APP_BROWSER_CONFIRMATION (1.28.7 proto enum; not emitted by connector)
 	CapabilityMutatingOpUploadLocalFile                 int32 = 636 // CAPABILITY_MUTATING_OP_UPLOAD_LOCAL_FILE (1.28.7 proto enum; not emitted by connector)
+	CapabilityAliveFloatyAdaptiveSilence                int32 = 637 // CAPABILITY_ALIVE_FLOATY_ADAPTIVE_SILENCE (1.30.5 proto enum; not emitted by connector)
 )
 
 // Locale represents assistant.mobile.robin.Locale.

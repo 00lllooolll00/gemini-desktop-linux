@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gemini-connector/internal/cua"
 	"gemini-connector/internal/ipc"
 	"gemini-connector/internal/proto"
 	"gemini-connector/internal/rpc"
@@ -40,6 +41,7 @@ type Options struct {
 	EnablePythonTool              bool
 	EnableBrowserTools            bool
 	EnableBrowserScriptTools      bool
+	EnableComputerUse             bool
 	BrowserCDPURL                 string
 	NetworkPolicy                 proto.NetworkAccessPolicy
 	EnableNetworkAccessAllowChat  bool
@@ -64,6 +66,20 @@ type App struct {
 	lastSandboxAvail bool
 	localFSEnabled   atomic.Bool
 	computerUseFlag  atomic.Bool
+
+	cuaMu            sync.Mutex
+	cuaBackend       cua.Backend
+	cuaDispatcher    *cua.Dispatcher
+	cuaBackendAvail  bool
+	cuaBackendProbed bool
+	cuaBackendName   string
+	cuaActiveCount   int
+	cuaActiveChat    string
+	cuaNextSeq       uint64
+	cuaCancels       map[uint64]context.CancelFunc
+	lastCuaEffective bool
+	cuaFactory       func(cua.BackendConfig) (cua.Backend, error)
+	cuaProbe         func(cua.BackendConfig) (bool, string)
 
 	folders       *tools.FolderStore
 	sandbox       *tools.Sandbox
@@ -133,6 +149,12 @@ func NewApp(opts Options) (*App, error) {
 	app.lastPolicy = policyStore.Policy()
 	app.lastSandboxAvail = app.sandbox.EffectiveAvailable()
 	app.localFSEnabled.Store(true)
+	app.cuaFactory = cua.NewLinuxBackend
+	app.cuaProbe = cua.ProbeBackendAvailability
+	if opts.EnableComputerUse {
+		app.computerUseFlag.Store(true)
+	}
+	app.lastCuaEffective = app.cuaEffectiveEnabled()
 
 	var ipcSrv *ipc.Server
 	var reg *DeviceRegistrar
@@ -210,6 +232,7 @@ func NewApp(opts Options) (*App, error) {
 		Skills:              app.skills,
 		Attachments:         app.attachments,
 		Drive:               app.drive,
+		CUA:                 appCUAExecutor{app: app},
 		EnableRemoteCommand: opts.EnableRemoteCommand,
 		EnablePythonTool:    opts.EnablePythonTool,
 		NetworkPolicy:       opts.NetworkPolicy,
@@ -248,6 +271,7 @@ func NewApp(opts Options) (*App, error) {
 			if app.browser != nil {
 				app.browser.StopChat(chatID)
 			}
+			app.stopCUAChat(chatID)
 		},
 		Dispatcher:    app.dispatcher,
 		Folders:       app.folders,
@@ -287,10 +311,12 @@ func NewApp(opts Options) (*App, error) {
 			}
 		},
 		func(accountKey string, _ uint64) {
+			app.stopCUA()
 			app.folders.SetActiveAccount(accountKey, "")
 			if app.mcp != nil {
 				app.mcp.CloseAll()
 			}
+			app.reconcileCUA("account_switch")
 			if reg != nil {
 				reg.Trigger("account_switch")
 			}
@@ -414,29 +440,50 @@ func NewApp(opts Options) (*App, error) {
 			OnSetComputerUseFlag: func(enabled bool) {
 				prev := app.computerUseFlag.Swap(enabled)
 				if prev != enabled {
-					if enabled {
-						app.log.Printf("[connector] Computer use flag enabled by shell, but no Linux CUA backend is implemented; keeping CUA disabled.")
-					} else {
-						app.log.Printf("[connector] Session pipe: computer_use_flag updated: %v -> %v", prev, enabled)
+					app.log.Printf("[connector] Session pipe: computer_use_flag updated: %v -> %v", prev, enabled)
+					if !enabled && !app.opts.EnableComputerUse {
+						app.stopCUA()
 					}
+					app.reconcileCUA("computer_use_flag")
 				}
 			},
 			ComputerUseEnabled: func() bool {
-				return false
+				acct := app.folders.ActiveAccountKey()
+				return app.opts.EnableComputerUse || (acct != "" && app.folders.ComputerUseEnabled(acct))
 			},
 			OnSetComputerUseEnabled: func(accountKey string, enabled bool) (bool, string, error) {
-				if !tools.IsValidAccountKey(accountKey) {
+				if !tools.IsValidAccountKey(accountKey) || accountKey == "default" {
 					return false, tools.StatusFailedAccessDenied, errors.New("missing or invalid account_key")
 				}
 				if enabled {
-					return false, "FAILED_UNSUPPORTED", errors.New("computer use is not supported on Linux")
+					if avail, backendName := app.probeCUABackend(); !avail {
+						return false, "FAILED_UNSUPPORTED", errors.New("no Linux CUA display backend is available in this session")
+					} else {
+						app.log.Printf("[connector] Computer use enabled for account using backend=%s", backendName)
+					}
 				}
-				return false, tools.StatusUpdated, nil
+				prev := app.folders.ComputerUseEnabled(accountKey)
+				status, err := app.folders.SetComputerUseEnabled(accountKey, enabled)
+				if err != nil {
+					return false, status, err
+				}
+				if !enabled {
+					app.stopCUA()
+				}
+				app.reconcileCUA("computer_use_toggle")
+				if prev != enabled && ipcSrv != nil {
+					ipcSrv.NotifyFoldersChanged("")
+				}
+				return enabled, status, nil
 			},
 			CuaStatus: func() (bool, bool) {
-				return false, false
+				app.cuaMu.Lock()
+				active := app.cuaActiveCount > 0
+				app.cuaMu.Unlock()
+				return active, app.cuaEffectiveEnabled()
 			},
 			OnCuaStop: func() (string, error) {
+				app.stopCUA()
 				return "STOPPED", nil
 			},
 			Logger:       logger,
@@ -455,12 +502,17 @@ func NewApp(opts Options) (*App, error) {
 			},
 			OnClearAccount: func(accountKey string) bool {
 				activeBefore := app.folders.ActiveAccount()
+				if activeBefore == accountKey {
+					app.stopCUA()
+				}
 				app.tokens.ClearAccount(accountKey)
 				sessMgr.AbortAccountAndWait(accountKey)
 				if app.mcp != nil && activeBefore == accountKey {
 					app.mcp.CloseAll()
 				}
-				return app.folders.ClearAccount(accountKey)
+				ok := app.folders.ClearAccount(accountKey)
+				app.reconcileCUA("clear_account")
+				return ok
 			},
 			OnSetSessions: func(keys []string) {
 				sessMgr.SetDesired(nil, keys)
@@ -490,6 +542,7 @@ func (a *App) Run(ctx context.Context) error {
 		if a.browser != nil {
 			a.browser.CloseAll()
 		}
+		a.closeCUA()
 	}()
 
 	// Seed auth if CLI flags provided --access_token or --dev_sign_in=loopback.
@@ -555,7 +608,11 @@ func (a *App) Run(ctx context.Context) error {
 		}
 	}()
 
-	go a.registrar.Run(runCtx)
+	registrarStop := make(chan struct{})
+	go func() {
+		defer close(registrarStop)
+		a.registrar.Run(runCtx)
+	}()
 	go a.monitor.Run(runCtx)
 
 	if a.ipcServer != nil {
@@ -563,12 +620,14 @@ func (a *App) Run(ctx context.Context) error {
 		err := a.ipcServer.Serve(runCtx)
 		cancel()
 		<-reconcileStop
+		<-registrarStop
 		a.sessions.Wait()
 		return err
 	}
 
 	<-runCtx.Done()
 	<-reconcileStop
+	<-registrarStop
 	a.sessions.Wait()
 	return nil
 }
@@ -637,7 +696,8 @@ func (a *App) registerDeviceOnce(ctx context.Context) error {
 	browserEnabled := a.browser != nil && a.browser.ToolsEnabled()
 	browserTools := browserEnabled && a.browser.Available()
 	browserScripts := browserTools && a.browser.ScriptsEnabled()
-	caps := BuildCapabilities(a.opts.NetworkPolicy, a.opts.EnableNetworkAccessAllowChat, a.opts.EnableVMCoexistence, fullFS, pythonTool, browserTools, browserScripts)
+	computerUse := a.cuaEffectiveEnabled()
+	caps := BuildCapabilities(a.opts.NetworkPolicy, a.opts.EnableNetworkAccessAllowChat, a.opts.EnableVMCoexistence, fullFS, pythonTool, browserTools, browserScripts, computerUse)
 	if !localFS {
 		caps = withoutLocalFSCapabilities(caps)
 	}
@@ -652,6 +712,9 @@ func (a *App) registerDeviceOnce(ctx context.Context) error {
 		time.Now(),
 	)
 	_, err := a.rpcClient.RegisterDevice(ctx, req)
+	if err == nil {
+		a.log.Printf("[connector] RegisterDevice capabilities: count=%d cua=%v browser=%v full_fs=%v local_fs=%v", len(caps), computerUse, browserTools, fullFS, localFS)
+	}
 	return err
 }
 
@@ -703,4 +766,210 @@ func loadOrCreateDeviceID(path string) (string, error) {
 	)
 	_ = os.WriteFile(path, []byte(id+"\n"), 0o600)
 	return id, nil
+}
+
+type appCUAExecutor struct {
+	app *App
+}
+
+func (e appCUAExecutor) Execute(ctx context.Context, execCtx tools.ExecContext, toolName string, args map[string]any) tools.ToolResult {
+	return e.app.handleHostCUAToolCall(ctx, execCtx, toolName, args)
+}
+
+func (a *App) cuaBackendConfig() cua.BackendConfig {
+	return cua.BackendConfig{
+		StateDir:  a.stateDir,
+		ParentPID: a.opts.ParentPID,
+	}
+}
+
+func (a *App) probeCUABackend() (bool, string) {
+	a.cuaMu.Lock()
+	if a.cuaBackend != nil {
+		name := a.cuaBackendName
+		a.cuaMu.Unlock()
+		return true, name
+	}
+	if a.cuaBackendProbed {
+		avail, name := a.cuaBackendAvail, a.cuaBackendName
+		a.cuaMu.Unlock()
+		return avail, name
+	}
+	probeFn := a.cuaProbe
+	a.cuaMu.Unlock()
+
+	if probeFn == nil {
+		return false, ""
+	}
+	avail, name := probeFn(a.cuaBackendConfig())
+	a.cuaMu.Lock()
+	// Never permanently cache a failed probe so late-starting portals or displays recover when toggled again.
+	if avail {
+		a.cuaBackendProbed = true
+	}
+	a.cuaBackendAvail = avail
+	a.cuaBackendName = name
+	a.cuaMu.Unlock()
+	return avail, name
+}
+
+func (a *App) cuaEffectiveEnabled() bool {
+	if !a.opts.EnableComputerUse {
+		if !a.computerUseFlag.Load() {
+			return false
+		}
+		if a.folders == nil {
+			return false
+		}
+		acct := a.folders.ActiveAccountKey()
+		if acct == "" || !a.folders.ComputerUseEnabled(acct) {
+			return false
+		}
+	}
+	avail, _ := a.probeCUABackend()
+	return avail
+}
+
+func (a *App) reconcileCUA(reason string) {
+	eff := a.cuaEffectiveEnabled()
+	a.cuaMu.Lock()
+	changed := a.lastCuaEffective != eff
+	a.lastCuaEffective = eff
+	a.cuaMu.Unlock()
+	if !eff && changed {
+		a.stopCUA()
+	}
+	if changed && a.registrar != nil {
+		a.log.Printf("[connector] CUA effective state changed (%s): %v", reason, eff)
+		a.registrar.TriggerImmediate("capabilities_changed")
+	}
+}
+
+func (a *App) ensureCUADispatcher() (*cua.Dispatcher, error) {
+	a.cuaMu.Lock()
+	if a.cuaDispatcher != nil {
+		d := a.cuaDispatcher
+		a.cuaMu.Unlock()
+		return d, nil
+	}
+	factory := a.cuaFactory
+	a.cuaMu.Unlock()
+	if factory == nil {
+		return nil, errors.New("no CUA backend factory configured")
+	}
+	backend, err := factory(a.cuaBackendConfig())
+	if err != nil {
+		return nil, err
+	}
+	disp := cua.NewDispatcher(backend, a.log)
+
+	a.cuaMu.Lock()
+	if a.cuaDispatcher != nil {
+		existing := a.cuaDispatcher
+		a.cuaMu.Unlock()
+		_ = backend.Close()
+		return existing, nil
+	}
+	a.cuaBackend = backend
+	a.cuaBackendName = backend.Name()
+	a.cuaBackendAvail = true
+	a.cuaBackendProbed = true
+	a.cuaDispatcher = disp
+	a.cuaMu.Unlock()
+	a.log.Printf("[connector] Initialized CUA backend=%s", backend.Name())
+	return disp, nil
+}
+
+func (a *App) stopCUA() {
+	a.cuaMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(a.cuaCancels))
+	for seq, fn := range a.cuaCancels {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+		delete(a.cuaCancels, seq)
+	}
+	disp := a.cuaDispatcher
+	wasActive := a.cuaActiveCount > 0
+	a.cuaMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	if disp != nil {
+		disp.ReleaseHeldKeys(context.Background())
+	}
+	if wasActive && a.ipcServer != nil {
+		a.ipcServer.NotifyCuaStatus(false, "")
+	}
+}
+
+func (a *App) stopCUAChat(chatID string) {
+	a.cuaMu.Lock()
+	match := chatID != "" && a.cuaActiveChat == chatID
+	a.cuaMu.Unlock()
+	if match {
+		a.stopCUA()
+	}
+}
+
+func (a *App) closeCUA() {
+	a.stopCUA()
+	a.cuaMu.Lock()
+	backend := a.cuaBackend
+	a.cuaBackend = nil
+	a.cuaDispatcher = nil
+	a.cuaMu.Unlock()
+	if backend != nil {
+		_ = backend.Close()
+	}
+}
+
+func (a *App) handleHostCUAToolCall(ctx context.Context, execCtx tools.ExecContext, toolName string, args map[string]any) tools.ToolResult {
+	action := cua.NormalizeToolName(toolName)
+	if !a.cuaEffectiveEnabled() {
+		return tools.ToolResult{Data: cua.MakeErrorStruct(action, cua.ErrCodeUnsupportedPlatform, "computer use is disabled on this device")}
+	}
+	activeAcct := a.folders.ActiveAccountKey()
+	if execCtx.AccountKey != "" && activeAcct != "" && execCtx.AccountKey != activeAcct {
+		return tools.ToolResult{Data: cua.MakeErrorStruct(action, cua.ErrCodeSecurityBlocked, "account changed during computer use call")}
+	}
+	disp, err := a.ensureCUADispatcher()
+	if err != nil {
+		return tools.ToolResult{Data: cua.MakeErrorStruct(action, cua.ErrCodeUnsupportedPlatform, err.Error())}
+	}
+
+	callCtx, cancel := context.WithCancel(ctx)
+	a.cuaMu.Lock()
+	a.cuaNextSeq++
+	seq := a.cuaNextSeq
+	if a.cuaCancels == nil {
+		a.cuaCancels = make(map[uint64]context.CancelFunc)
+	}
+	a.cuaCancels[seq] = cancel
+	a.cuaActiveCount++
+	a.cuaActiveChat = execCtx.ChatID
+	a.cuaMu.Unlock()
+	if a.ipcServer != nil {
+		a.ipcServer.NotifyCuaStatus(true, execCtx.ChatID)
+	}
+
+	defer func() {
+		cancel()
+		var notifyIdle bool
+		a.cuaMu.Lock()
+		delete(a.cuaCancels, seq)
+		a.cuaActiveCount--
+		if a.cuaActiveCount <= 0 {
+			a.cuaActiveCount = 0
+			a.cuaActiveChat = ""
+			notifyIdle = true
+		}
+		a.cuaMu.Unlock()
+		if notifyIdle && a.ipcServer != nil {
+			a.ipcServer.NotifyCuaStatus(false, "")
+		}
+	}()
+
+	data := disp.Execute(callCtx, toolName, args)
+	return tools.ToolResult{Data: data}
 }
