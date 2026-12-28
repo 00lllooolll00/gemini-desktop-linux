@@ -14,6 +14,7 @@ optdepends=(
   'bubblewrap: sandboxed local command execution'
   'xdg-desktop-portal: global shortcuts and screen sharing on Wayland'
   'pipewire: screen sharing on Wayland'
+  'python: Wayland screen sharing and Tasks Python tool'
   'libappindicator: tray icon support'
 )
 provides=('gemini-desktop' 'gemini-desktop-linux')
