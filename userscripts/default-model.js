@@ -82,7 +82,7 @@ function isElementVisible(el) {
 function isBlankChatState() {
   const path = (window.location.pathname || '').replace(/\/+$/, '') || '/';
   if (/^(?:\/(?:u\/\d+|corp\d+))*\/usage$/i.test(path)) return false;
-  if (document.querySelectorAll('.conversation-container').length > 0) return false;
+  if (document.querySelector('.conversation-container')) return false;
   return Boolean(document.querySelector('input-container .input-area-container'));
 }
 
@@ -312,7 +312,7 @@ function scheduleCheck(delayMs = 260) {
 
 function handleStateTransition() {
   const route = (window.location.pathname || '').replace(/\/+$/, '') || '/';
-  const hasTurnsNow = document.querySelectorAll('.conversation-container').length > 0;
+  const hasTurnsNow = Boolean(document.querySelector('.conversation-container'));
 
   // Entering a fresh blank chat (from another route or from a populated chat) resets per-chat state.
   if (!hasTurnsNow && (hadTurns || route !== lastRoute)) {
@@ -345,8 +345,24 @@ function onDocumentClick(ev) {
   }
 }
 
-const observer = new MutationObserver(() => {
-  if (disposed) return;
+function isTurnStreamOnly(records) {
+  if (!hadTurns || !Array.isArray(records) || records.length === 0) return false;
+  const route = (window.location.pathname || '').replace(/\/+$/, '') || '/';
+  if (route !== lastRoute) return false;
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (rec.removedNodes && rec.removedNodes.length > 0) return false;
+    const t = rec.target;
+    const el = t && t.nodeType === 1 ? t : t?.parentElement;
+    if (!el || typeof el.closest !== 'function' || !el.closest('.conversation-container')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const observer = new MutationObserver(records => {
+  if (disposed || isTurnStreamOnly(records)) return;
   handleStateTransition();
 });
 

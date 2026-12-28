@@ -18,18 +18,30 @@ const I18N = {
     empty_query: '（无提问文本）',
     empty_reply: '等待回复或包含多媒体内容…',
     nav_aria: '对话轮次快速导航',
+    prev_turn: '上一轮',
+    next_turn: '下一轮',
+    copy_query: '复制提问',
+    copied_query: '已复制',
   },
   zh_TW: {
     turn_label: '第 $1 輪',
     empty_query: '（無提問文字）',
     empty_reply: '等待回覆或包含多媒體內容…',
     nav_aria: '對話輪次快速導覽',
+    prev_turn: '上一輪',
+    next_turn: '下一輪',
+    copy_query: '複製提問',
+    copied_query: '已複製',
   },
   en: {
     turn_label: 'Turn $1',
     empty_query: '(No prompt text)',
     empty_reply: 'Awaiting reply or rich content…',
     nav_aria: 'Conversation turn navigator',
+    prev_turn: 'Prev',
+    next_turn: 'Next',
+    copy_query: 'Copy prompt',
+    copied_query: 'Copied',
   },
 };
 
@@ -120,20 +132,40 @@ const CSS = `
   width: 22px;
   background: #c7e89e;
 }
+body.light-theme #${RAIL_ID} .gdu-tn-bar {
+  background: rgba(68, 71, 70, 0.24);
+}
+body.light-theme #${RAIL_ID} .gdu-tn-item.is-near .gdu-tn-bar {
+  background: rgba(68, 71, 70, 0.45);
+}
+body.light-theme #${RAIL_ID} .gdu-tn-item.is-hovered .gdu-tn-bar,
+body.light-theme #${RAIL_ID} .gdu-tn-item:focus-visible .gdu-tn-bar {
+  background: rgba(31, 31, 31, 0.72);
+}
+body.light-theme #${RAIL_ID} .gdu-tn-item.is-active .gdu-tn-bar {
+  background: #1a73e8;
+  box-shadow: 0 0 6px rgba(26, 115, 232, 0.28);
+}
+body.light-theme #${RAIL_ID} .gdu-tn-item.is-active.is-hovered .gdu-tn-bar {
+  background: #0b57d0;
+}
 @media (prefers-color-scheme: light) {
-  #${RAIL_ID} .gdu-tn-bar {
+  body:not(.dark-theme) #${RAIL_ID} .gdu-tn-bar {
     background: rgba(68, 71, 70, 0.24);
   }
-  #${RAIL_ID} .gdu-tn-item.is-near .gdu-tn-bar {
+  body:not(.dark-theme) #${RAIL_ID} .gdu-tn-item.is-near .gdu-tn-bar {
     background: rgba(68, 71, 70, 0.45);
   }
-  #${RAIL_ID} .gdu-tn-item.is-hovered .gdu-tn-bar,
-  #${RAIL_ID} .gdu-tn-item:focus-visible .gdu-tn-bar {
+  body:not(.dark-theme) #${RAIL_ID} .gdu-tn-item.is-hovered .gdu-tn-bar,
+  body:not(.dark-theme) #${RAIL_ID} .gdu-tn-item:focus-visible .gdu-tn-bar {
     background: rgba(31, 31, 31, 0.72);
   }
-  #${RAIL_ID} .gdu-tn-item.is-active .gdu-tn-bar {
+  body:not(.dark-theme) #${RAIL_ID} .gdu-tn-item.is-active .gdu-tn-bar {
     background: #1a73e8;
     box-shadow: 0 0 6px rgba(26, 115, 232, 0.28);
+  }
+  body:not(.dark-theme) #${RAIL_ID} .gdu-tn-item.is-active.is-hovered .gdu-tn-bar {
+    background: #0b57d0;
   }
 }
 
@@ -144,7 +176,7 @@ const CSS = `
   top: 50%;
   z-index: 950;
   width: min(336px, calc(100vw - 84px));
-  padding: 13px 16px 14px;
+  padding: 13px 16px 12px;
   border-radius: 16px;
   background: var(--lumi-sys-color--surface-container, var(--gem-sys-color--surface-container, #1c1d21));
   color: var(--lumi-sys-color--on-surface, var(--gem-sys-color--on-surface, #e8eaed));
@@ -158,6 +190,20 @@ const CSS = `
   pointer-events: none;
   transition: opacity 130ms ease, transform 130ms cubic-bezier(0.2, 0, 0, 1);
   cursor: pointer;
+}
+body.light-theme #${PREVIEW_ID} {
+  background: var(--lumi-sys-color--surface-container, var(--gem-sys-color--surface, #ffffff));
+  color: var(--lumi-sys-color--on-surface, var(--gem-sys-color--on-surface, #1f1f1f));
+  border-color: var(--lumi-sys-color--on-surface-low, var(--gem-sys-color--outline-variant, rgba(31, 31, 31, 0.14)));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+}
+@media (prefers-color-scheme: light) {
+  body:not(.dark-theme) #${PREVIEW_ID} {
+    background: var(--lumi-sys-color--surface-container, var(--gem-sys-color--surface, #ffffff));
+    color: var(--lumi-sys-color--on-surface, var(--gem-sys-color--on-surface, #1f1f1f));
+    border-color: var(--lumi-sys-color--on-surface-low, var(--gem-sys-color--outline-variant, rgba(31, 31, 31, 0.14)));
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+  }
 }
 #${PREVIEW_ID}.is-visible {
   opacity: 1;
@@ -203,6 +249,42 @@ const CSS = `
   overflow: hidden;
   word-break: break-word;
 }
+#${PREVIEW_ID} .gdu-tn-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, currentColor 11%, transparent);
+}
+#${PREVIEW_ID} .gdu-tn-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+#${PREVIEW_ID} .gdu-tn-btn {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  background: transparent;
+  color: inherit;
+  border-radius: 9999px;
+  padding: 2px 9px;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  cursor: pointer;
+  opacity: 0.82;
+  transition: background-color 130ms ease, opacity 130ms ease;
+}
+#${PREVIEW_ID} .gdu-tn-btn:hover:not(:disabled) {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+#${PREVIEW_ID} .gdu-tn-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
 `;
 
 let disposed = false;
@@ -211,6 +293,10 @@ let previewEl = null;
 let previewTitleEl = null;
 let previewIndexEl = null;
 let previewSnippetEl = null;
+let previewPrevBtn = null;
+let previewNextBtn = null;
+let previewCopyBtn = null;
+let copyNoticeTimer = null;
 
 let turns = [];
 let itemButtons = [];
@@ -353,6 +439,14 @@ function scheduleHidePreview() {
   }, HIDE_DELAY_MS);
 }
 
+function extractFullUserQueryText(turnEl) {
+  const queryEl = turnEl?.querySelector('user-query .query-text, user-query .user-query-bubble-with-background, user-query');
+  if (!queryEl) return '';
+  return String(queryEl.innerText || queryEl.textContent || '')
+    .replace(/^(You said|你说|你說)\s*[:：]?\s*\n?/i, '')
+    .trim();
+}
+
 function showPreviewFor(idx, btnEl) {
   if (disposed || idx < 0 || idx >= turns.length) return;
   cancelHidePreview();
@@ -360,19 +454,26 @@ function showPreviewFor(idx, btnEl) {
   updateBarStates();
 
   const turnEl = turns[idx];
-  if (!turnEl || !turnEl.isConnected || !previewEl) return;
+  const anchorBtn = btnEl || itemButtons[idx];
+  if (!turnEl || !turnEl.isConnected || !previewEl || !anchorBtn) return;
 
   const queryText = extractUserQueryText(turnEl) || tr('empty_query');
   const replyText = extractModelReplySnippet(turnEl) || tr('empty_reply');
 
   previewTitleEl.textContent = queryText;
-  previewIndexEl.textContent = `#${idx + 1}`;
+  previewIndexEl.textContent = `#${idx + 1} / ${turns.length}`;
   previewSnippetEl.textContent = replyText;
   previewEl.setAttribute('data-turn-idx', String(idx));
+  if (previewPrevBtn) previewPrevBtn.disabled = idx <= 0;
+  if (previewNextBtn) previewNextBtn.disabled = idx >= turns.length - 1;
+  if (previewCopyBtn && !copyNoticeTimer) {
+    previewCopyBtn.textContent = tr('copy_query');
+    previewCopyBtn.disabled = !extractFullUserQueryText(turnEl);
+  }
 
   // Position vertically centered on hovered tick, clamped safely inside viewport.
-  const btnRect = btnEl.getBoundingClientRect();
-  const estHeight = previewEl.offsetHeight || 94;
+  const btnRect = anchorBtn.getBoundingClientRect();
+  const estHeight = previewEl.offsetHeight || 126;
   const rawTop = btnRect.top + btnRect.height / 2 - estHeight / 2;
   const clampedTop = Math.max(58, Math.min(window.innerHeight - estHeight - 48, rawTop));
   previewEl.style.top = `${Math.round(clampedTop)}px`;
@@ -440,8 +541,89 @@ function ensureElements() {
     previewSnippetEl = document.createElement('div');
     previewSnippetEl.className = 'gdu-tn-snippet';
 
+    const actions = document.createElement('div');
+    actions.className = 'gdu-tn-actions';
+
+    const stepGroup = document.createElement('div');
+    stepGroup.className = 'gdu-tn-step-group';
+
+    previewPrevBtn = document.createElement('button');
+    previewPrevBtn.type = 'button';
+    previewPrevBtn.className = 'gdu-tn-btn';
+    previewPrevBtn.textContent = `↑ ${tr('prev_turn')}`;
+    previewPrevBtn.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const idx = Number(previewEl.getAttribute('data-turn-idx'));
+      if (Number.isInteger(idx) && idx > 0) {
+        jumpToTurn(idx - 1);
+        showPreviewFor(idx - 1, itemButtons[idx - 1]);
+      }
+    });
+
+    previewNextBtn = document.createElement('button');
+    previewNextBtn.type = 'button';
+    previewNextBtn.className = 'gdu-tn-btn';
+    previewNextBtn.textContent = `↓ ${tr('next_turn')}`;
+    previewNextBtn.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const idx = Number(previewEl.getAttribute('data-turn-idx'));
+      if (Number.isInteger(idx) && idx >= 0 && idx < turns.length - 1) {
+        jumpToTurn(idx + 1);
+        showPreviewFor(idx + 1, itemButtons[idx + 1]);
+      }
+    });
+
+    stepGroup.appendChild(previewPrevBtn);
+    stepGroup.appendChild(previewNextBtn);
+
+    previewCopyBtn = document.createElement('button');
+    previewCopyBtn.type = 'button';
+    previewCopyBtn.className = 'gdu-tn-btn';
+    previewCopyBtn.textContent = tr('copy_query');
+    previewCopyBtn.addEventListener('click', async ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const idx = Number(previewEl.getAttribute('data-turn-idx'));
+      const turnEl = Number.isInteger(idx) ? turns[idx] : null;
+      const fullText = extractFullUserQueryText(turnEl);
+      if (!fullText) return;
+      let ok = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(fullText);
+          ok = true;
+        }
+      } catch {}
+      if (!ok) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = fullText;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand('copy');
+          ta.remove();
+        } catch {}
+      }
+      if (ok && previewCopyBtn) {
+        if (copyNoticeTimer) clearTimeout(copyNoticeTimer);
+        previewCopyBtn.textContent = tr('copied_query');
+        copyNoticeTimer = setTimeout(() => {
+          copyNoticeTimer = null;
+          if (previewCopyBtn?.isConnected) previewCopyBtn.textContent = tr('copy_query');
+        }, 1400);
+      }
+    });
+
+    actions.appendChild(stepGroup);
+    actions.appendChild(previewCopyBtn);
+
     previewEl.appendChild(head);
     previewEl.appendChild(previewSnippetEl);
+    previewEl.appendChild(actions);
 
     previewEl.addEventListener('mouseenter', cancelHidePreview);
     previewEl.addEventListener('mouseleave', scheduleHidePreview);
@@ -540,8 +722,42 @@ function scheduleSync() {
   }, SYNC_DEBOUNCE_MS);
 }
 
-const observer = new MutationObserver(() => {
-  if (!disposed) scheduleSync();
+function nodeContainsTurnContainer(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (typeof node.matches === 'function' && node.matches('.conversation-container')) return true;
+  return Boolean(typeof node.querySelector === 'function' && node.querySelector('.conversation-container'));
+}
+
+function isTurnInnerStreamMutation(records) {
+  if (turns.length === 0 || !railEl || !railEl.isConnected || !Array.isArray(records) || records.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    const t = rec.target;
+    const el = t && t.nodeType === 1 ? t : t?.parentElement;
+    if (!el || typeof el.closest !== 'function' || !el.closest('.conversation-container')) {
+      return false;
+    }
+    const added = rec.addedNodes;
+    if (added) {
+      for (let j = 0; j < added.length; j++) {
+        if (nodeContainsTurnContainer(added[j])) return false;
+      }
+    }
+    const removed = rec.removedNodes;
+    if (removed) {
+      for (let j = 0; j < removed.length; j++) {
+        if (nodeContainsTurnContainer(removed[j])) return false;
+      }
+    }
+  }
+  return true;
+}
+
+const observer = new MutationObserver(records => {
+  if (disposed || isTurnInnerStreamMutation(records)) return;
+  scheduleSync();
 });
 
 if (document.body) {
@@ -571,6 +787,7 @@ return () => {
   if (syncTimer) clearTimeout(syncTimer);
   if (hideTimer) clearTimeout(hideTimer);
   if (jumpRetryTimer) clearTimeout(jumpRetryTimer);
+  if (copyNoticeTimer) clearTimeout(copyNoticeTimer);
   if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
   document.documentElement.classList.remove('ge-auto-scroll-settling');
   hideUI();

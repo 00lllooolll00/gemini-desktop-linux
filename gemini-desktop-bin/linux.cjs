@@ -675,6 +675,8 @@ function trackMainWindowBounds(win, onBoundsChange) {
 
   win.on('move', handleBoundsEvent);
   win.on('resize', handleBoundsEvent);
+  win.on('blur', () => { state.lastBlurAt = Date.now(); });
+  win.on('focus', () => { state.lastBlurAt = 0; });
   win.on('closed', () => clearRestoreTimer(state));
   attachWindowRenderThrottle(win);
   try { require('./linux-whats-new.cjs').trackMainWindow(win); } catch {}
@@ -783,10 +785,17 @@ function showMainWindow(win) {
   }
 }
 
-function toggleMainWindow(win, showFn, hideFn) {
+function toggleMainWindow(win, showFn, hideFn, blurGraceMs = 0) {
   const target = win && !win.isDestroyed() ? win : mainWindow();
   const visible = Boolean(target && !target.isDestroyed() && target.isVisible() && !target.isMinimized?.());
-  const shouldHide = visible && (isWaylandSession() || Boolean(target.isFocused?.()));
+  let recentlyFocused = false;
+  if (visible && blurGraceMs > 0 && target) {
+    const st = windowBoundsState.get(target);
+    if (st && st.lastBlurAt > 0 && Date.now() - st.lastBlurAt <= blurGraceMs) {
+      recentlyFocused = true;
+    }
+  }
+  const shouldHide = visible && (isWaylandSession() || Boolean(target.isFocused?.()) || recentlyFocused);
   if (shouldHide) {
     hideFn?.();
   } else {
@@ -999,7 +1008,14 @@ function start(callback, getSetting, getTranslation) {
       isGeminiMainPageUrl,
     });
   } catch {}
-  tray.on('click', () => emit({cmd: 'SHOW'}));
+  tray.on('click', () => {
+    toggleMainWindow(
+      mainWindow(),
+      () => emit?.({cmd: 'SHOW'}),
+      () => emit?.({cmd: 'HIDE'}),
+      450
+    );
+  });
   registerMainShortcut();
   registerStcShortcut();
   registerMinichatShortcut();
@@ -3274,6 +3290,7 @@ async function getUsageSnapshot(opts = {}, senderUrl = '') {
 const UI_ZOOM_MIN = 0.75;
 const UI_ZOOM_MAX = 2.0;
 const UI_ZOOM_DEFAULT = 1.0;
+const UI_ZOOM_STEPS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.15, 1.2, 1.25, 1.33, 1.5, 1.75, 2.0];
 let uiZoomInitialized = false;
 let cachedUiZoomFactor = null;
 
@@ -3357,6 +3374,74 @@ function setUiZoomFactor(rawValue) {
   return {ok: true, ...state};
 }
 
+function stepUiZoomFactor(direction) {
+  const curState = getUiZoomState();
+  if (curState.envForced) {
+    return {ok: false, envForced: true, ...curState};
+  }
+  const dir = Number(direction);
+  if (!Number.isFinite(dir) || dir === 0) {
+    return setUiZoomFactor(UI_ZOOM_DEFAULT);
+  }
+  const current = curState.zoomFactor;
+  let target = current;
+  if (dir > 0) {
+    target = UI_ZOOM_MAX;
+    for (const step of UI_ZOOM_STEPS) {
+      if (step > current + 0.005) {
+        target = step;
+        break;
+      }
+    }
+  } else {
+    target = UI_ZOOM_MIN;
+    for (let i = UI_ZOOM_STEPS.length - 1; i >= 0; i--) {
+      if (UI_ZOOM_STEPS[i] < current - 0.005) {
+        target = UI_ZOOM_STEPS[i];
+        break;
+      }
+    }
+  }
+  return setUiZoomFactor(target);
+}
+
+function handleWebContentsShortcutInput(wc, input) {
+  if (!wc || wc.isDestroyed?.() || !input || input.type !== 'keyDown') return false;
+  if (wc.getType?.() === 'devtools' || activeUsageWebContents.has(wc)) return false;
+
+  const key = String(input.key || '');
+  const code = String(input.code || '');
+  const mod = Boolean(input.control || input.meta);
+  const alt = Boolean(input.alt);
+  const shift = Boolean(input.shift);
+
+  // DevTools keyboard shortcuts (F12 or Ctrl/Cmd+Shift+I) when DevTools menu is enabled
+  if (!input.isAutoRepeat && isDevToolsMenuEnabled()) {
+    const isF12 = key === 'F12' && !mod && !alt && !shift;
+    const isInspectCombo = mod && shift && !alt && key.toLowerCase() === 'i';
+    if (isF12 || isInspectCombo) {
+      return openDevTools(wc);
+    }
+  }
+
+  // Persistent UI zoom shortcuts (skip internal settings/whats-new dialogs so main UI zoom stays intuitive)
+  if (mod && !alt && !isInternalOverlayUrl(String(wc.getURL?.() || ''))) {
+    if (key === '=' || key === '+' || code === 'NumpadAdd') {
+      stepUiZoomFactor(1);
+      return true;
+    }
+    if (!shift && (key === '-' || code === 'NumpadSubtract')) {
+      stepUiZoomFactor(-1);
+      return true;
+    }
+    if (!shift && (key === '0' || code === 'Numpad0')) {
+      stepUiZoomFactor(0);
+      return true;
+    }
+  }
+  return false;
+}
+
 function initUiZoom() {
   if (uiZoomInitialized) return;
   uiZoomInitialized = true;
@@ -3369,6 +3454,11 @@ function initUiZoom() {
     syncWc(wc);
     wc.on?.('dom-ready', () => syncWc(wc));
     wc.on?.('did-finish-load', () => syncWc(wc));
+    wc.on?.('before-input-event', (event, input) => {
+      if (handleWebContentsShortcutInput(wc, input)) {
+        event?.preventDefault?.();
+      }
+    });
   });
 }
 
@@ -4106,9 +4196,64 @@ function matchFileQuery(item, queryLower) {
   return Math.max(1, score - Math.min(120, relLower.length - queryLower.length));
 }
 
-function rankFilesWithFzf(items, query, limit, multiRoot) {
+const FILE_QUERY_LINE_SUFFIX_RE = /^(.+?)(:\d*(?:[-:]\d*)?|#L?\d*(?:-L?\d*)?)$/i;
+const fzfPayloadCache = new WeakMap();
+
+function parseFileQueryLineSuffix(rawQuery) {
+  const trimmed = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+  if (!trimmed) return {pathQuery: '', lineSuffix: ''};
+  const m = trimmed.match(FILE_QUERY_LINE_SUFFIX_RE);
+  if (!m) return {pathQuery: trimmed, lineSuffix: ''};
+  const pathPart = m[1].trim();
+  if (!pathPart) return {pathQuery: trimmed, lineSuffix: ''};
+  const rawSuffix = m[2] || '';
+  const lineSuffix = /\d/.test(rawSuffix) ? rawSuffix : '';
+  return {pathQuery: pathPart, lineSuffix};
+}
+
+function getCachedFzfSingleBuffer(indexRecord) {
+  if (!indexRecord || !Array.isArray(indexRecord.files)) return null;
+  let buf = fzfPayloadCache.get(indexRecord);
+  if (!buf) {
+    const files = indexRecord.files;
+    const lines = new Array(files.length);
+    for (let i = 0; i < files.length; i++) {
+      lines[i] = `${i}\t${files[i].relPath}`;
+    }
+    buf = Buffer.from(lines.join('\n') + '\n', 'utf8');
+    fzfPayloadCache.set(indexRecord, buf);
+  }
+  return buf;
+}
+
+function boostBasenameMatches(candidates, queryLower, limit) {
+  if (!Array.isArray(candidates) || candidates.length <= 1 || !queryLower || queryLower.includes('/')) {
+    return candidates.slice(0, limit);
+  }
+  const qClean = queryLower.replace(/\/+$/, '');
+  if (!qClean) return candidates.slice(0, limit);
+  const decorated = candidates.map((item, rank) => {
+    const nl = item.nameLower || '';
+    let tier = 0;
+    if (nl === qClean) tier = 3;
+    else if (nl.startsWith(qClean)) tier = 2;
+    else if (nl.includes(qClean)) tier = 1;
+    return {item, tier, rank};
+  });
+  decorated.sort((a, b) => {
+    if (b.tier !== a.tier) return b.tier - a.tier;
+    if (a.tier >= 2 && a.item.nameLower.length !== b.item.nameLower.length) {
+      return a.item.nameLower.length - b.item.nameLower.length;
+    }
+    return a.rank - b.rank;
+  });
+  return decorated.slice(0, limit).map(d => d.item);
+}
+
+function rankFilesWithFzf(items, query, limit, multiRoot, singleIndexRecord = null) {
   const fzfBin = getFzfPath();
   if (!fzfBin || items.length === 0) return Promise.resolve(null);
+  const candidatePool = Math.max(limit * 2, 60);
   return new Promise(resolve => {
     const args = [
       `--filter=${query}`,
@@ -4134,7 +4279,7 @@ function rankFilesWithFzf(items, query, limit, multiRoot) {
 
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', chunk => {
-      // We only need up to `limit` lines; collect bounded buffer to keep memory small
+      // We only need up to `candidatePool` lines; collect bounded buffer to keep memory small
       if (out.length < 512 * 1024) out += chunk;
     });
     proc.on('error', () => finish(null));
@@ -4157,13 +4302,15 @@ function rankFilesWithFzf(items, query, limit, multiRoot) {
         const idx = Number(line.slice(0, tab));
         if (Number.isInteger(idx) && idx >= 0 && idx < items.length) {
           picked.push(items[idx]);
-          if (picked.length >= limit) break;
+          if (picked.length >= candidatePool) break;
         }
       }
-      finish(picked);
+      finish(boostBasenameMatches(picked, query.toLowerCase(), limit));
     });
     try {
-      const payload = items.map((item, idx) => `${idx}\t${multiRoot ? `${item.rootName}/${item.relPath}` : item.relPath}`).join('\n') + '\n';
+      const payload = (!multiRoot && singleIndexRecord)
+        ? getCachedFzfSingleBuffer(singleIndexRecord)
+        : (items.map((item, idx) => `${idx}\t${multiRoot ? `${item.rootName}/${item.relPath}` : item.relPath}`).join('\n') + '\n');
       proc.stdin.on('error', () => {});
       proc.stdin.end(payload);
     } catch {
@@ -4174,7 +4321,8 @@ function rankFilesWithFzf(items, query, limit, multiRoot) {
 
 async function searchConnectedFiles(opts = {}, senderUrl = '', explicitFolders = null) {
   const queryRaw = typeof opts?.query === 'string' ? opts.query.trim() : '';
-  const queryNormalized = queryRaw.replace(/\\/g, '/');
+  const {pathQuery, lineSuffix} = parseFileQueryLineSuffix(queryRaw);
+  const queryNormalized = pathQuery.replace(/\\/g, '/');
   const queryLower = queryNormalized.toLowerCase();
   const limitRaw = Number(opts?.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0
@@ -4194,18 +4342,25 @@ async function searchConnectedFiles(opts = {}, senderUrl = '', explicitFolders =
     ({folders, scope} = readConnectedFoldersForChat(chatId));
   }
   if (folders.length === 0) {
-    return {ok: true, scope, folders: [], files: [], truncated: false, engine: 'none'};
+    return {ok: true, scope, folders: [], files: [], lineSuffix, truncated: false, engine: 'none'};
   }
 
   // Index connected roots concurrently without blocking Electron's event loop
   const indexed = await Promise.all(folders.map(rootDir => indexRootFolder(rootDir, forceRefresh)));
-  const allItems = [];
+  let allItems;
   let truncated = false;
   const indexEngines = new Set();
-  for (const idx of indexed) {
-    if (idx.truncated) truncated = true;
-    if (idx.engine) indexEngines.add(idx.engine);
-    for (const item of idx.files) allItems.push(item);
+  if (indexed.length === 1) {
+    truncated = Boolean(indexed[0].truncated);
+    if (indexed[0].engine) indexEngines.add(indexed[0].engine);
+    allItems = indexed[0].files;
+  } else {
+    allItems = [];
+    for (const idx of indexed) {
+      if (idx.truncated) truncated = true;
+      if (idx.engine) indexEngines.add(idx.engine);
+      for (const item of idx.files) allItems.push(item);
+    }
   }
 
   const indexEngine = [...indexEngines].join(',') || 'fs';
@@ -4213,7 +4368,13 @@ async function searchConnectedFiles(opts = {}, senderUrl = '', explicitFolders =
   let matchEngine = 'builtin';
 
   if (queryNormalized) {
-    const fzfMatched = await rankFilesWithFzf(allItems, queryNormalized, limit, folders.length > 1);
+    const fzfMatched = await rankFilesWithFzf(
+      allItems,
+      queryNormalized,
+      limit,
+      folders.length > 1,
+      indexed.length === 1 ? indexed[0] : null
+    );
     if (Array.isArray(fzfMatched)) {
       chosenItems = fzfMatched;
       matchEngine = 'fzf';
@@ -4252,6 +4413,7 @@ async function searchConnectedFiles(opts = {}, senderUrl = '', explicitFolders =
     scope,
     folders,
     files,
+    lineSuffix,
     truncated,
     engine: `${indexEngine}+${matchEngine}`,
   };
@@ -5561,6 +5723,8 @@ module.exports = {
   isInternalUsageWindow,
   getUiZoomState,
   setUiZoomFactor,
+  stepUiZoomFactor,
+  handleWebContentsShortcutInput,
   normalizeUiZoomFactor,
   getDefaultModelState,
   setDefaultModel,
@@ -5573,6 +5737,7 @@ module.exports = {
   _resolveSafeMcpImagePath: resolveSafeMcpImagePath,
   _extractChatIdFromUrl: extractChatIdFromUrl,
   _matchFileQuery: matchFileQuery,
+  _parseFileQueryLineSuffix: parseFileQueryLineSuffix,
   _parseUsageCardText: parseUsageCardText,
   _normalizeUsageSnapshot: normalizeUsageSnapshot,
   _resolveUsageAccountPrefix: resolveUsageAccountPrefix,

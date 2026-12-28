@@ -16,6 +16,11 @@
     builtin_desc: 'Bundled scripts included with Gemini Desktop. Disabled by default; enable as needed.',
     builtin_badge: 'Built-in',
     builtin_empty: 'No built-in scripts found.',
+    builtin_count_badge: '$1 / $2 enabled',
+    filter_placeholder: 'Search scripts by name, file, or description…',
+    filter_all: 'All',
+    filter_enabled: 'Enabled',
+    filter_empty: 'No scripts match the current filter.',
     list_title: 'Custom userscripts',
     btn_open_folder: 'Open folder',
     btn_reload: 'Reload',
@@ -92,6 +97,8 @@
   let reloadRefreshTimer = null;
   let activeViewer = null; // {script, content, size} | null
   let viewerWordWrap = loadViewerWordWrap();
+  let builtinFilterQuery = '';
+  let builtinFilterMode = 'all'; // 'all' | 'enabled'
   const pendingDeletes = new Map(); // scriptId -> timeoutId
 
   function scheduleFollowUpRefresh(state) {
@@ -166,6 +173,13 @@
 .userscript-badge-disabled{background:var(--md-sys-color-surface-container-high,#e9eef6);color:var(--text-tertiary)}
 .userscript-badge-target{background:var(--md-sys-color-primary-container,#d3e3fd);color:var(--md-sys-color-on-primary-container,#0842a0)}
 .userscript-badge-builtin{background:color-mix(in srgb,var(--primary-blue) 12%,transparent);color:var(--primary-blue)}
+.userscripts-filter-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%;margin:4px 0 8px}
+.userscripts-search-input{flex:1 1 200px;min-width:140px;height:32px;padding:0 12px;border-radius:var(--shape-corner-full,9999px);border:1px solid var(--card-border,rgba(128,128,128,0.3));background:var(--preview-bg,transparent);color:var(--text-primary);font-size:12px;outline:none;transition:border-color 140ms ease}
+.userscripts-search-input:focus{border-color:var(--primary-blue,#1a73e8)}
+.userscripts-filter-pills{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
+.userscripts-filter-pill{height:28px;padding:0 11px;border-radius:var(--shape-corner-full,9999px);border:1px solid var(--card-border,rgba(128,128,128,0.28));background:transparent;color:var(--text-secondary);font-size:11.5px;font-weight:500;cursor:pointer;transition:background-color 130ms ease,color 130ms ease,border-color 130ms ease}
+.userscripts-filter-pill:hover{background:color-mix(in srgb,var(--text-primary) 6%,transparent);color:var(--text-primary)}
+.userscripts-filter-pill.is-active{background:color-mix(in srgb,var(--primary-blue,#1a73e8) 14%,transparent);border-color:color-mix(in srgb,var(--primary-blue,#1a73e8) 40%,transparent);color:var(--primary-blue,#1a73e8);font-weight:600}
 .userscripts-scroll-list{max-height:min(460px,52vh);overflow-y:auto;padding-inline-end:4px}
 .connected-folder-row.userscript-row{align-items:flex-start}
 .userscript-row-actions{display:flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap;padding-top:2px}
@@ -430,21 +444,78 @@
       builtinHeader.className = 'connected-folders-header';
       const builtinText = document.createElement('div');
       builtinText.className = 'setting-text';
+      const builtinTitleRow = document.createElement('div');
+      builtinTitleRow.className = 'userscript-title-line';
       const builtinLbl = document.createElement('div');
       builtinLbl.className = 'setting-label';
       builtinLbl.id = 'label-userscripts-builtin';
+      const builtinCountBadge = document.createElement('span');
+      builtinCountBadge.className = 'userscript-badge userscript-badge-builtin';
+      builtinCountBadge.id = 'badge-userscripts-builtin-count';
+      builtinTitleRow.appendChild(builtinLbl);
+      builtinTitleRow.appendChild(builtinCountBadge);
       const builtinSub = document.createElement('div');
       builtinSub.className = 'setting-sublabel';
       builtinSub.id = 'desc-userscripts-builtin';
-      builtinText.appendChild(builtinLbl);
+      builtinText.appendChild(builtinTitleRow);
       builtinText.appendChild(builtinSub);
       builtinHeader.appendChild(builtinText);
+
+      const filterBar = document.createElement('div');
+      filterBar.className = 'userscripts-filter-bar';
+
+      const searchInput = document.createElement('input');
+      searchInput.type = 'search';
+      searchInput.className = 'userscripts-search-input';
+      searchInput.id = 'input-userscripts-builtin-search';
+      searchInput.addEventListener('input', () => {
+        builtinFilterQuery = searchInput.value;
+        if (lastState) renderBuiltinFilteredList(lastState);
+      });
+      searchInput.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape' && searchInput.value) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          searchInput.value = '';
+          builtinFilterQuery = '';
+          if (lastState) renderBuiltinFilteredList(lastState);
+        }
+      });
+
+      const filterPills = document.createElement('div');
+      filterPills.className = 'userscripts-filter-pills';
+
+      const btnFilterAll = document.createElement('button');
+      btnFilterAll.type = 'button';
+      btnFilterAll.className = 'userscripts-filter-pill is-active';
+      btnFilterAll.id = 'btn-userscripts-filter-all';
+      btnFilterAll.addEventListener('click', () => {
+        if (builtinFilterMode === 'all') return;
+        builtinFilterMode = 'all';
+        if (lastState) renderBuiltinFilteredList(lastState);
+      });
+
+      const btnFilterEnabled = document.createElement('button');
+      btnFilterEnabled.type = 'button';
+      btnFilterEnabled.className = 'userscripts-filter-pill';
+      btnFilterEnabled.id = 'btn-userscripts-filter-enabled';
+      btnFilterEnabled.addEventListener('click', () => {
+        if (builtinFilterMode === 'enabled') return;
+        builtinFilterMode = 'enabled';
+        if (lastState) renderBuiltinFilteredList(lastState);
+      });
+
+      filterPills.appendChild(btnFilterAll);
+      filterPills.appendChild(btnFilterEnabled);
+      filterBar.appendChild(searchInput);
+      filterBar.appendChild(filterPills);
 
       const builtinList = document.createElement('div');
       builtinList.className = 'connected-folders-list userscripts-scroll-list';
       builtinList.id = 'userscripts-builtin-list';
 
       builtinCard.appendChild(builtinHeader);
+      builtinCard.appendChild(filterBar);
       builtinCard.appendChild(builtinList);
       listEl.appendChild(builtinCard);
 
@@ -1013,6 +1084,53 @@
     }
   }
 
+  function renderBuiltinFilteredList(state) {
+    const allScripts = Array.isArray(state?.scripts) ? state.scripts : [];
+    const builtinScripts = allScripts.filter(s => s.builtin === true);
+    const enabledCount = builtinScripts.filter(s => s.enabled === true).length;
+
+    const countBadge = document.getElementById('badge-userscripts-builtin-count');
+    if (countBadge) {
+      countBadge.textContent = msg(state, 'builtin_count_badge')
+        .replace('$1', String(enabledCount))
+        .replace('$2', String(builtinScripts.length));
+      countBadge.style.display = builtinScripts.length > 0 ? 'inline-flex' : 'none';
+    }
+
+    const searchInput = document.getElementById('input-userscripts-builtin-search');
+    if (searchInput) {
+      searchInput.placeholder = msg(state, 'filter_placeholder');
+      if (searchInput.value !== builtinFilterQuery) {
+        searchInput.value = builtinFilterQuery;
+      }
+    }
+
+    const btnAll = document.getElementById('btn-userscripts-filter-all');
+    if (btnAll) {
+      btnAll.textContent = msg(state, 'filter_all');
+      btnAll.classList.toggle('is-active', builtinFilterMode === 'all');
+      btnAll.setAttribute('aria-pressed', builtinFilterMode === 'all' ? 'true' : 'false');
+    }
+
+    const btnEnabled = document.getElementById('btn-userscripts-filter-enabled');
+    if (btnEnabled) {
+      btnEnabled.textContent = `${msg(state, 'filter_enabled')} (${enabledCount})`;
+      btnEnabled.classList.toggle('is-active', builtinFilterMode === 'enabled');
+      btnEnabled.setAttribute('aria-pressed', builtinFilterMode === 'enabled' ? 'true' : 'false');
+    }
+
+    const q = builtinFilterQuery.trim().toLowerCase();
+    const filtered = builtinScripts.filter(s => {
+      if (builtinFilterMode === 'enabled' && s.enabled !== true) return false;
+      if (!q) return true;
+      const hay = `${s.name || ''} ${s.filename || ''} ${s.description || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    const emptyKey = builtinScripts.length === 0 ? 'builtin_empty' : 'filter_empty';
+    renderScriptList(document.getElementById('userscripts-builtin-list'), filtered, state, emptyKey, true);
+  }
+
   function renderScriptList(container, scripts, state, emptyKey, isBuiltinList) {
     if (!container) return;
     while (container.firstChild) container.removeChild(container.firstChild);
@@ -1342,9 +1460,8 @@
       syncCodeViewerHeader();
     }
 
-    const builtinScripts = allScripts.filter(s => s.builtin === true);
     const customScripts = allScripts.filter(s => s.builtin !== true);
-    renderScriptList(document.getElementById('userscripts-builtin-list'), builtinScripts, state, 'builtin_empty', true);
+    renderBuiltinFilteredList(state);
     renderScriptList(document.getElementById('userscripts-list'), customScripts, state, 'empty_list', false);
 
     // Developer tools section

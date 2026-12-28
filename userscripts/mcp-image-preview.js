@@ -246,8 +246,13 @@ const CSS = `
   border: 1px solid rgba(168, 199, 250, 0.28);
   flex-shrink: 0;
 }
+body.light-theme .gdu-mcp-img-pill {
+  background: rgba(11, 87, 208, 0.1);
+  color: #0b57d0;
+  border-color: rgba(11, 87, 208, 0.24);
+}
 @media (prefers-color-scheme: light) {
-  .gdu-mcp-img-pill {
+  body:not(.dark-theme) .gdu-mcp-img-pill {
     background: rgba(11, 87, 208, 0.1);
     color: #0b57d0;
     border-color: rgba(11, 87, 208, 0.24);
@@ -331,6 +336,7 @@ let disposed = false;
 let currentChatId = '';
 let pollTimer = null;
 let syncTimer = null;
+let observerTimer = null;
 let wasGenerating = false;
 let syncInFlight = false;
 let pendingResync = false;
@@ -954,15 +960,19 @@ function updateGenerationPolling() {
 }
 
 const observer = new MutationObserver(() => {
-  if (disposed) return;
-  const nextChat = extractChatIdFromLocation();
-  if (nextChat !== currentChatId) {
-    currentChatId = nextChat;
-    scheduleSync(350);
-  } else if (needsResponseResync()) {
-    scheduleSync(220);
-  }
-  updateGenerationPolling();
+  if (disposed || observerTimer !== null) return;
+  observerTimer = setTimeout(() => {
+    observerTimer = null;
+    if (disposed) return;
+    const nextChat = extractChatIdFromLocation();
+    if (nextChat !== currentChatId) {
+      currentChatId = nextChat;
+      scheduleSync(350);
+    } else if (needsResponseResync()) {
+      scheduleSync(220);
+    }
+    updateGenerationPolling();
+  }, 180);
 });
 
 if (document.body) {
@@ -982,6 +992,7 @@ return () => {
   window.removeEventListener('popstate', onRouteChange);
   window.navigation?.removeEventListener?.('currententrychange', onRouteChange);
   if (syncTimer) clearTimeout(syncTimer);
+  if (observerTimer) clearTimeout(observerTimer);
   if (pollTimer) clearInterval(pollTimer);
   closeLightbox();
   for (const el of document.querySelectorAll(`[${GALLERY_ATTR}="1"]`)) {

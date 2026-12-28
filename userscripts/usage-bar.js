@@ -209,11 +209,28 @@ const CSS = `
   color: #a8c7fa;
   border: 1px solid rgba(168, 199, 250, 0.3);
 }
+body.light-theme #${BAR_ID} .gdu-usage-badge {
+  background: rgba(11, 87, 208, 0.1);
+  color: #0b57d0;
+  border-color: rgba(11, 87, 208, 0.24);
+}
+body.light-theme #${BAR_ID} .gdu-usage-badge.plan-ultra {
+  color: #7627bb;
+}
+body.light-theme #${BAR_ID} .gdu-usage-badge.plan-plus {
+  color: #137333;
+}
 @media (prefers-color-scheme: light) {
-  #${BAR_ID} .gdu-usage-badge {
+  body:not(.dark-theme) #${BAR_ID} .gdu-usage-badge {
     background: rgba(11, 87, 208, 0.1);
     color: #0b57d0;
     border-color: rgba(11, 87, 208, 0.24);
+  }
+  body:not(.dark-theme) #${BAR_ID} .gdu-usage-badge.plan-ultra {
+    color: #7627bb;
+  }
+  body:not(.dark-theme) #${BAR_ID} .gdu-usage-badge.plan-plus {
+    color: #137333;
   }
 }
 #${BAR_ID} .gdu-usage-badge.plan-ultra {
@@ -278,8 +295,27 @@ const CSS = `
 #${BAR_ID} .gdu-usage-val.danger {
   color: #f28b82;
 }
+body.light-theme #${BAR_ID} .gdu-usage-val.warn {
+  color: #b06000;
+}
+body.light-theme #${BAR_ID} .gdu-usage-val.danger {
+  color: #c5221f;
+}
+@media (prefers-color-scheme: light) {
+  body:not(.dark-theme) #${BAR_ID} .gdu-usage-val.warn {
+    color: #b06000;
+  }
+  body:not(.dark-theme) #${BAR_ID} .gdu-usage-val.danger {
+    color: #c5221f;
+  }
+}
 #${BAR_ID} .gdu-usage-reset {
   display: none;
+  font-size: 11px;
+  opacity: 0.64;
+}
+#${BAR_ID}.gdu-usage-wide .gdu-usage-reset {
+  display: inline;
 }
 #${BAR_ID}.gdu-usage-compact .gdu-usage-track,
 #${BAR_ID}.gdu-usage-compact .gdu-usage-time {
@@ -368,6 +404,8 @@ let mountTimer = null;
 let turnTimer = null;
 let relTimeTimer = null;
 let passiveTimer = null;
+let posRaf = null;
+let genCheckTimer = null;
 let wasGenerating = false;
 let barEl = null;
 
@@ -651,6 +689,37 @@ function syncBarPosition() {
   barEl.style.setProperty('--gdu-usage-bottom', `${bottomPx}px`);
   barEl.classList.toggle('gdu-usage-mini', rightSpace < 230);
   barEl.classList.toggle('gdu-usage-compact', rightSpace >= 230 && rightSpace < 340);
+  barEl.classList.toggle('gdu-usage-wide', rightSpace >= 470);
+}
+
+function scheduleBarPositionSync() {
+  if (disposed || posRaf !== null) return;
+  posRaf = requestAnimationFrame(() => {
+    posRaf = null;
+    if (!disposed) syncBarPosition();
+  });
+}
+
+function scheduleTurnCompletionCheck() {
+  if (disposed || genCheckTimer !== null) return;
+  genCheckTimer = setTimeout(() => {
+    genCheckTimer = null;
+    checkTurnCompletion();
+  }, 180);
+}
+
+const STREAM_ONLY_ANCESTOR = 'message-content, .markdown, spark-thinking-steps, model-thoughts, .thoughts-container, code-block';
+
+function isPureStreamMutation(records) {
+  if (!barEl || !barEl.isConnected || !Array.isArray(records) || records.length === 0) return false;
+  for (let i = 0; i < records.length; i++) {
+    const t = records[i].target;
+    const el = t && t.nodeType === 1 ? t : t?.parentElement;
+    if (!el || typeof el.closest !== 'function' || !el.closest(STREAM_ONLY_ANCESTOR)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function ensureMounted() {
@@ -793,14 +862,16 @@ function checkTurnCompletion() {
   wasGenerating = generating;
 }
 
-const observer = new MutationObserver(() => {
+const observer = new MutationObserver(records => {
   if (disposed) return;
   if (!barEl || !barEl.isConnected) {
     scheduleMount();
-  } else {
-    syncBarPosition();
+    scheduleTurnCompletionCheck();
+    return;
   }
-  checkTurnCompletion();
+  if (isPureStreamMutation(records)) return;
+  scheduleBarPositionSync();
+  scheduleTurnCompletionCheck();
 });
 
 if (document.body) {
@@ -808,7 +879,7 @@ if (document.body) {
 }
 
 const onPopState = () => scheduleMount();
-const onResize = () => syncBarPosition();
+const onResize = () => scheduleBarPositionSync();
 window.addEventListener('popstate', onPopState);
 window.addEventListener('resize', onResize, {passive: true});
 window.navigation?.addEventListener?.('currententrychange', onPopState);
@@ -839,6 +910,8 @@ return () => {
   if (turnTimer) clearTimeout(turnTimer);
   if (noticeTimer) clearTimeout(noticeTimer);
   if (passiveTimer) clearTimeout(passiveTimer);
+  if (genCheckTimer) clearTimeout(genCheckTimer);
+  if (posRaf !== null) cancelAnimationFrame(posRaf);
   if (relTimeTimer) clearInterval(relTimeTimer);
   if (barEl) {
     barEl.remove();

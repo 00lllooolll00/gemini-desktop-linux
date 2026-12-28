@@ -944,8 +944,172 @@ test('preload patch exposes project memory methods on geminiLinuxFolders (not ge
   const modelChunk = rule.fix.slice(modelIdx, foldersIdx);
   const foldersChunk = rule.fix.slice(foldersIdx);
 
-  for (const method of ['getMemoryState', 'saveMemoryScope', 'setMemorySettings']) {
+  for (const method of ['getMemoryState', 'saveMemoryScope', 'setMemorySettings', 'importLegacyMemory']) {
     assert.equal(modelChunk.includes(method), false, `${method} must not be on geminiLinuxModel`);
     assert.equal(foldersChunk.includes(method), true, `${method} must be on geminiLinuxFolders`);
   }
+});
+
+test('stepUiZoomFactor and handleWebContentsShortcutInput persist Ctrl+=/Ctrl+-/Ctrl+0 and honor DevTools F12', t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-zoom-keys-test-'));
+  t.after(() => { fs.rmSync(tmpCfg, {recursive: true, force: true}); });
+
+  const linux = loadLinuxWithMockElectron(t, {
+    XDG_CONFIG_HOME: tmpCfg,
+    GEMINI_ZOOM_FACTOR: undefined,
+    GEMINI_SHOW_DEVTOOLS: '1',
+  });
+
+  let devToolsOpened = 0;
+  const mainWc = {
+    isDestroyed: () => false,
+    getType: () => 'window',
+    getURL: () => 'https://gemini.google.com/app',
+    isDevToolsOpened: () => false,
+    openDevTools: () => { devToolsOpened++; },
+  };
+  const settingsWc = {
+    isDestroyed: () => false,
+    getType: () => 'window',
+    getURL: () => 'app://bundle/src/settings/settings.html',
+  };
+
+  assert.equal(linux.getUiZoomState().zoomFactor, 1.0);
+
+  // Ctrl+= (without Shift) zooms in and persists to ui-zoom.json
+  assert.equal(linux.handleWebContentsShortcutInput(mainWc, {
+    type: 'keyDown',
+    key: '=',
+    code: 'Equal',
+    control: true,
+    shift: false,
+    alt: false,
+    meta: false,
+  }), true);
+  assert.equal(linux.getUiZoomState().zoomFactor, 1.1);
+
+  // Internal settings dialog ignores zoom shortcuts
+  assert.equal(linux.handleWebContentsShortcutInput(settingsWc, {
+    type: 'keyDown',
+    key: '=',
+    code: 'Equal',
+    control: true,
+  }), false);
+  assert.equal(linux.getUiZoomState().zoomFactor, 1.1);
+
+  // Ctrl+- steps back down
+  assert.equal(linux.handleWebContentsShortcutInput(mainWc, {
+    type: 'keyDown',
+    key: '-',
+    code: 'Minus',
+    control: true,
+    shift: false,
+  }), true);
+  assert.equal(linux.getUiZoomState().zoomFactor, 1.0);
+
+  // Step down once more (0.9), then Ctrl+0 resets to 1.0
+  linux.stepUiZoomFactor(-1);
+  assert.equal(linux.getUiZoomState().zoomFactor, 0.9);
+  assert.equal(linux.handleWebContentsShortcutInput(mainWc, {
+    type: 'keyDown',
+    key: '0',
+    code: 'Digit0',
+    control: true,
+  }), true);
+  assert.equal(linux.getUiZoomState().zoomFactor, 1.0);
+
+  // F12 opens DevTools when DevTools menu is enabled
+  assert.equal(linux.handleWebContentsShortcutInput(mainWc, {
+    type: 'keyDown',
+    key: 'F12',
+    code: 'F12',
+    isAutoRepeat: false,
+  }), true);
+  assert.equal(devToolsOpened, 1);
+});
+
+test('toggleMainWindow hides recently-blurred X11 window on tray click and raises long-unfocused window', async t => {
+  const linux = loadLinuxWithMockElectron(t, {XDG_SESSION_TYPE: 'x11', WAYLAND_DISPLAY: ''});
+  const win = new EventEmitter();
+  t.after(() => win.emit('closed'));
+  let visible = true;
+  let focused = true;
+  win.isDestroyed = () => false;
+  win.isVisible = () => visible;
+  win.isMinimized = () => false;
+  win.isMaximized = () => false;
+  win.isFullScreen = () => false;
+  win.isFocused = () => focused;
+  win.getBounds = () => ({x: 100, y: 100, width: 900, height: 700});
+  win.setBounds = () => {};
+
+  linux.trackMainWindowBounds(win, () => {});
+
+  // Simulate X11 panel stealing focus right as user clicks the tray icon
+  focused = false;
+  win.emit('blur');
+  let shown = 0;
+  let hidden = 0;
+  linux.toggleMainWindow(win, () => { shown++; }, () => { hidden++; }, 450);
+  assert.equal(hidden, 1);
+  assert.equal(shown, 0);
+
+  // After grace period expires, clicking tray on unfocused background window raises it instead of hiding
+  await new Promise(r => setTimeout(r, 80));
+  linux.toggleMainWindow(win, () => { shown++; }, () => { hidden++; }, 40);
+  assert.equal(shown, 1);
+  assert.equal(hidden, 1);
+});
+
+test('searchConnectedFiles parses :line / #Lline suffixes and boosts exact basename matches', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-fsearch-line-data-'));
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-fsearch-line-proj-'));
+  t.after(() => {
+    fs.rmSync(tmpData, {recursive: true, force: true});
+    fs.rmSync(tmpProj, {recursive: true, force: true});
+  });
+
+  fs.mkdirSync(path.join(tmpProj, 'a', 'linux_notes'), {recursive: true});
+  fs.mkdirSync(path.join(tmpProj, 'gemini-desktop-bin'), {recursive: true});
+  fs.writeFileSync(path.join(tmpProj, 'a', 'linux_notes', 'doc.txt'), 'note\n');
+  fs.writeFileSync(path.join(tmpProj, 'gemini-desktop-bin', 'linux.cjs'), '// core\n');
+  fs.writeFileSync(path.join(tmpProj, 'gemini-desktop-bin', 'linux-userscripts.cjs'), '// us\n');
+
+  const linux = loadLinuxWithMockElectron(t, {XDG_DATA_HOME: tmpData});
+
+  assert.deepEqual(linux._parseFileQueryLineSuffix('linux.cjs:120-145'), {
+    pathQuery: 'linux.cjs',
+    lineSuffix: ':120-145',
+  });
+  assert.deepEqual(linux._parseFileQueryLineSuffix('linux.cjs#L42-L50'), {
+    pathQuery: 'linux.cjs',
+    lineSuffix: '#L42-L50',
+  });
+  // Intermediate trailing colon keeps matching the file without emitting incomplete suffix
+  assert.deepEqual(linux._parseFileQueryLineSuffix('linux.cjs:'), {
+    pathQuery: 'linux.cjs',
+    lineSuffix: '',
+  });
+
+  const resLine = await linux.searchConnectedFiles(
+    {query: 'linux.cjs:128', refresh: true},
+    'https://gemini.google.com/app',
+    [tmpProj]
+  );
+  assert.equal(resLine.ok, true);
+  assert.equal(resLine.lineSuffix, ':128');
+  assert.equal(resLine.files[0]?.relPath, 'gemini-desktop-bin/linux.cjs');
+
+  // Repeated query reuses cached index + fzf buffer and boosts basename prefix 'linux' above 'a/linux_notes/doc.txt'
+  const resBase = await linux.searchConnectedFiles(
+    {query: 'linux'},
+    'https://gemini.google.com/app',
+    [tmpProj]
+  );
+  assert.equal(resBase.ok, true);
+  assert.equal(resBase.files[0]?.name, 'linux.cjs');
 });

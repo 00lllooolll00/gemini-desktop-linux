@@ -13,6 +13,19 @@ const MODE_KEY = 'gemini-userscript:file-mention:path-mode';
 const DEBOUNCE_MS = 35;
 const SEARCH_LIMIT = 30;
 const TRIGGER_RE = /(?:^|[\s(\[{"'‘“，。！？：；、])@([^\s@]*)$/;
+const LINE_SUFFIX_RE = /^(.+?)(:\d*(?:[-:]\d*)?|#L?\d*(?:-L?\d*)?)$/i;
+
+function splitQueryLineSuffix(rawQuery) {
+  const trimmed = String(rawQuery || '').trim();
+  if (!trimmed) return {pathQuery: '', lineSuffix: ''};
+  const m = trimmed.match(LINE_SUFFIX_RE);
+  if (!m || !m[1].trim()) return {pathQuery: trimmed, lineSuffix: ''};
+  const rawSuffix = m[2] || '';
+  return {
+    pathQuery: m[1].trim(),
+    lineSuffix: /\d/.test(rawSuffix) ? rawSuffix : '',
+  };
+}
 
 const I18N = {
   title: {
@@ -76,9 +89,9 @@ const I18N = {
     en: 'Path: Absolute',
   },
   hint_keys: {
-    zh_CN: '↑↓ 选择 · Enter/Tab 插入 · Esc 原生@',
-    zh_TW: '↑↓ 選擇 · Enter/Tab 插入 · Esc 原生@',
-    en: '↑↓ Select · Enter/Tab Insert · Esc Native @',
+    zh_CN: '↑↓ 选择 · Enter 插入 · Tab 进目录 · Esc 原生@',
+    zh_TW: '↑↓ 選擇 · Enter 插入 · Tab 進目錄 · Esc 原生@',
+    en: '↑↓ Select · Enter Insert · Tab Drill dir · Esc Native @',
   },
   switch_native: {
     zh_CN: '原生 @',
@@ -337,6 +350,7 @@ const state = {
   items: [],
   folders: [],
   scope: 'none',
+  lineSuffix: '',
   activeIndex: 0,
   loading: false,
   error: '',
@@ -420,7 +434,7 @@ function getTriggerAtCaret(editor) {
   };
 }
 
-function formatInsertion(item) {
+function formatInsertion(item, {drillDir = false} = {}) {
   let chosen;
   if (state.pathMode === 'absolute') {
     chosen = item.absPath;
@@ -429,20 +443,27 @@ function formatInsertion(item) {
   } else {
     chosen = state.folders.length > 1 ? item.absPath : item.relPath;
   }
-  if (item.isDir && typeof chosen === 'string' && chosen && !chosen.endsWith('/')) {
-    chosen += '/';
+  const isDir = item.isDir === true || item.type === 'dir';
+  if (isDir) {
+    if (typeof chosen === 'string' && chosen && !chosen.endsWith('/')) {
+      chosen += '/';
+    }
+    return drillDir ? `@${chosen}` : `@${chosen} `;
   }
-  return `@${chosen} `;
+  const suffix = state.lineSuffix || splitQueryLineSuffix(state.trigger?.query || '').lineSuffix;
+  return `@${chosen}${suffix} `;
 }
 
-function insertSelectedItem(item) {
+function insertSelectedItem(item, {drillDir = false} = {}) {
   const editor = state.editor;
   const trig = state.trigger;
   if (!editor || !trig || !item) {
     closePopup();
     return;
   }
-  const insertion = formatInsertion(item);
+  const isDir = item.isDir === true || item.type === 'dir';
+  const shouldDrill = Boolean(drillDir && isDir);
+  const insertion = formatInsertion(item, {drillDir: shouldDrill});
   try {
     editor.focus();
     const sel = window.getSelection();
@@ -470,6 +491,10 @@ function insertSelectedItem(item) {
     }
   } catch (err) {
     geminiUserscript.warn('Failed to insert file mention:', err);
+  }
+  if (shouldDrill) {
+    setTimeout(() => evaluateCaret(true), 0);
+    return;
   }
   closePopup(100);
 }
@@ -510,7 +535,7 @@ function positionPopup() {
 
 function appendHighlightedText(el, text, query) {
   const str = String(text || '');
-  const q = String(query || '').trim().replace(/\\/g, '/').toLowerCase();
+  const q = splitQueryLineSuffix(query).pathQuery.replace(/\\/g, '/').toLowerCase();
   if (!q) {
     el.textContent = str;
     return;
@@ -767,6 +792,7 @@ function closePopup(unsuppressDelayMs = 0) {
   state.open = false;
   state.trigger = null;
   state.items = [];
+  state.lineSuffix = '';
   state.activeIndex = 0;
   state.loading = false;
   state.error = '';
@@ -800,6 +826,9 @@ async function triggerSearch(forceRefresh = false) {
     }
     state.folders = Array.isArray(res.folders) ? res.folders : [];
     state.scope = res.scope || 'none';
+    state.lineSuffix = typeof res.lineSuffix === 'string'
+      ? res.lineSuffix
+      : splitQueryLineSuffix(state.trigger?.query || '').lineSuffix;
     if (state.folders.length === 0) {
       closePopup(0);
       return;
@@ -864,7 +893,16 @@ function onInput() {
 }
 
 function onKeyUp(ev) {
-  if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'Enter' || ev.key === 'Tab' || ev.key === 'Escape') {
+  if (
+    ev.key === 'ArrowUp' ||
+    ev.key === 'ArrowDown' ||
+    ev.key === 'PageUp' ||
+    ev.key === 'PageDown' ||
+    ev.key === 'Enter' ||
+    ev.key === 'Tab' ||
+    ev.key === 'Escape' ||
+    (ev.ctrlKey && !ev.altKey && !ev.metaKey && (ev.key === 'n' || ev.key === 'p' || ev.key === 'N' || ev.key === 'P'))
+  ) {
     return;
   }
   evaluateCaret(false);
@@ -879,7 +917,9 @@ function onKeyDown(ev) {
     return;
   }
   if (state.items.length === 0) return;
-  if (ev.key === 'ArrowDown') {
+  const isCtrlN = ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey && ev.key.toLowerCase() === 'n';
+  const isCtrlP = ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey && ev.key.toLowerCase() === 'p';
+  if (ev.key === 'ArrowDown' || isCtrlN) {
     ev.preventDefault();
     ev.stopImmediatePropagation();
     state.activeIndex = (state.activeIndex + 1) % state.items.length;
@@ -890,7 +930,7 @@ function onKeyDown(ev) {
     }
     return;
   }
-  if (ev.key === 'ArrowUp') {
+  if (ev.key === 'ArrowUp' || isCtrlP) {
     ev.preventDefault();
     ev.stopImmediatePropagation();
     state.activeIndex = (state.activeIndex - 1 + state.items.length) % state.items.length;
@@ -901,11 +941,33 @@ function onKeyDown(ev) {
     }
     return;
   }
-  if ((ev.key === 'Enter' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) || ev.key === 'Tab') {
+  if (ev.key === 'PageDown' || ev.key === 'PageUp') {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    const delta = ev.key === 'PageDown' ? 6 : -6;
+    state.activeIndex = Math.max(0, Math.min(state.items.length - 1, state.activeIndex + delta));
+    const listEl = popupEl.querySelector('.gdu-fm-list');
+    if (listEl) {
+      updateActiveRow(listEl);
+      scrollActiveRowIntoView(listEl);
+    }
+    return;
+  }
+  if (ev.key === 'Tab' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
     ev.preventDefault();
     ev.stopImmediatePropagation();
     const chosen = state.items[state.activeIndex];
-    if (chosen) insertSelectedItem(chosen);
+    if (chosen) {
+      const isDir = chosen.isDir === true || chosen.type === 'dir';
+      insertSelectedItem(chosen, {drillDir: isDir});
+    }
+    return;
+  }
+  if (ev.key === 'Enter' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    const chosen = state.items[state.activeIndex];
+    if (chosen) insertSelectedItem(chosen, {drillDir: false});
   }
 }
 
