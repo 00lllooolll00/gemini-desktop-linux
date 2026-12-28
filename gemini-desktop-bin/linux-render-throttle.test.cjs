@@ -501,6 +501,10 @@ test('Wayland screen capture generates valid action card PNGs and avoids desktop
       assert.ok(typeof item.name === 'string' && item.name.length > 0);
       assert.ok(item.thumbnailDataUrl.startsWith('data:image/png;base64,'));
     }
+    // After cache invalidation (simulating polling >2.5s later), Spectacle/synthetic source IDs must stay stable
+    linux.stopPortalDaemon();
+    const listC = await linux.listWindowSources();
+    assert.deepEqual(listC.map(item => item.id), listA.map(item => item.id));
   }
   linux.stopPortalDaemon();
 });

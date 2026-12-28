@@ -2093,8 +2093,15 @@ const WAYLAND_FRESH_PREVIEW_MS = 3_000;
 const WAYLAND_LIST_CACHE_MS = 2_500;
 const WAYLAND_PORTAL_CANCEL_COOLDOWN_MS = 4_000;
 
+const STABLE_SYNTHETIC_SOURCE_IDS = {
+  'spectacle-fullscreen': 'window:900001:0',
+  'spectacle-monitor': 'window:900002:0',
+  'spectacle-region': 'window:900003:0',
+  'grim-fullscreen': 'window:900004:0',
+};
 const captureSourceRegistry = new Map();
-let nextSyntheticSourceId = 900000;
+const rawCaptureSourceIds = new Map();
+let nextSyntheticSourceId = 900100;
 let windowCaptureInProgress = false;
 let listSourcesInFlight = null;
 let listSourcesCache = {ts: 0, items: null};
@@ -2420,7 +2427,16 @@ function pruneCaptureRegistry(keepIds) {
 }
 
 function registerSyntheticSource(entry, name, thumbnailDataUrl, appIconDataUrl = '') {
-  const exposedId = `window:${++nextSyntheticSourceId}:0`;
+  let exposedId = STABLE_SYNTHETIC_SOURCE_IDS[entry?.kind] || '';
+  if (!exposedId && entry?.rawId) {
+    exposedId = rawCaptureSourceIds.get(entry.rawId) || '';
+  }
+  if (!exposedId) {
+    exposedId = `window:${++nextSyntheticSourceId}:0`;
+    if (entry?.rawId) {
+      rawCaptureSourceIds.set(entry.rawId, exposedId);
+    }
+  }
   captureSourceRegistry.set(exposedId, entry);
   return {
     id: exposedId,
@@ -2628,7 +2644,7 @@ async function listSpectacleWindowSources() {
 async function listWindowSources(frame) {
   // Prefer zero-popup KDE Spectacle capture when available unless Portal capture is explicitly forced.
   if (!isTruthyEnv('GEMINI_USE_PORTAL_CAPTURE') && Boolean(getSpectaclePath())) {
-    if (listSourcesCache.items && Date.now() - listSourcesCache.ts < WAYLAND_LIST_CACHE_MS) {
+    if (listSourcesCache.items && (windowCaptureInProgress || Date.now() - listSourcesCache.ts < WAYLAND_LIST_CACHE_MS)) {
       return listSourcesCache.items;
     }
     if (listSourcesInFlight) return listSourcesInFlight;
