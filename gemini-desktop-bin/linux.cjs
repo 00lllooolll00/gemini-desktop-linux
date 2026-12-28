@@ -15,6 +15,11 @@ const stateDir = () => path.join((process.env.XDG_STATE_HOME || '').trim() || pa
 const cacheDir = () => path.join((process.env.XDG_CACHE_HOME || '').trim() || path.join(os.homedir(), '.cache'), 'gemini-desktop');
 const usageCacheFile = () => path.join(cacheDir(), 'usage-cache.json');
 const dataDir = () => path.join((process.env.XDG_DATA_HOME || '').trim() || path.join(os.homedir(), '.local', 'share'), 'gemini-desktop');
+const memoryDir = () => {
+  const envDir = (process.env.GEMINI_MEMORY_DIR || '').trim();
+  if (envDir) return path.resolve(envDir);
+  return path.join(dataDir(), 'memory');
+};
 const tasksDir = () => path.join(dataDir(), 'tasks');
 const configDir = () => path.join((process.env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config'), 'gemini-desktop');
 const electronUserDataDir = () => path.join(configDir(), 'electron');
@@ -5180,14 +5185,16 @@ async function openFolderInFileManager(folderPath) {
   }
 }
 
-const MAX_PROJECT_MEMORY_ENTRIES = 100;
+const MAX_PROJECT_MEMORY_ENTRIES = 200;
 const MAX_PROJECT_MEMORY_TITLE_LEN = 120;
-const MAX_PROJECT_MEMORY_BODY_LEN = 8000;
-const MAX_PROJECT_MEMORY_NOTES_LEN = 24000;
+const MAX_PROJECT_MEMORY_DESC_LEN = 240;
+const MAX_PROJECT_MEMORY_BODY_LEN = 16000;
+const MAX_PROJECT_MEMORY_FILE_BYTES = 256 * 1024;
 
 function normalizeMemoryScopeKey(rawKey) {
   if (typeof rawKey !== 'string') return '';
   const trimmed = rawKey.trim();
+  if (trimmed === 'global') return 'global';
   if (trimmed.startsWith('local:')) {
     const p = normalizeFolderDirPath(trimmed.slice(6), {requireExists: false});
     return p ? `local:${p}` : '';
@@ -5199,17 +5206,25 @@ function normalizeMemoryScopeKey(rawKey) {
   return '';
 }
 
-function resolveBasicMemoryRoot(opts = {}) {
+function resolveMemoryRoot(opts = {}) {
+  if (typeof opts.memoryRoot === 'string' && opts.memoryRoot.trim()) {
+    return path.resolve(opts.memoryRoot.trim());
+  }
+  if (typeof opts.dataDir === 'string' && opts.dataDir.trim()) {
+    return path.join(path.resolve(opts.dataDir.trim()), 'memory');
+  }
+  return memoryDir();
+}
+
+function resolveLegacyBasicMemoryRoot(opts = {}) {
+  if (typeof opts.legacyBasicMemoryRoot === 'string' && opts.legacyBasicMemoryRoot.trim()) {
+    return path.resolve(opts.legacyBasicMemoryRoot.trim());
+  }
   if (typeof opts.basicMemoryRoot === 'string' && opts.basicMemoryRoot.trim()) {
-    return {
-      rootDir: path.resolve(opts.basicMemoryRoot.trim()),
-      defaultProject: 'main',
-    };
+    return path.resolve(opts.basicMemoryRoot.trim());
   }
   const envRoot = (process.env.GEMINI_BASIC_MEMORY_ROOT || '').trim();
-  if (envRoot) {
-    return {rootDir: path.resolve(envRoot), defaultProject: 'main'};
-  }
+  if (envRoot) return path.resolve(envRoot);
   const cfgPath = path.join(os.homedir(), '.basic-memory', 'config.json');
   try {
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
@@ -5221,248 +5236,445 @@ function resolveBasicMemoryRoot(opts = {}) {
       ? projCfg
       : (typeof projCfg?.path === 'string' ? projCfg.path : '');
     if (projPath && projPath.trim()) {
-      return {
-        rootDir: path.resolve(projPath.trim()),
-        defaultProject: defName,
-      };
+      return path.resolve(projPath.trim());
     }
   } catch {}
-  return {
-    rootDir: path.join(os.homedir(), 'basic-memory'),
-    defaultProject: 'main',
-  };
+  return path.join(os.homedir(), 'basic-memory');
 }
 
-function sanitizeSlugSegment(raw, fallback = 'note') {
-  const cleaned = String(raw || '')
-    .trim()
-    .replace(/[\/\\:*?"<>|\x00-\x1f]+/g, '-')
-    .replace(/\s+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
-  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
-  return cleaned;
+function truncateRunes(str, maxRunes) {
+  const s = String(str || '');
+  if (maxRunes <= 0) return '';
+  const arr = Array.from(s);
+  return arr.length <= maxRunes ? s : arr.slice(0, maxRunes).join('');
 }
 
-function readScopeOwnerFolderPath(dirPath) {
-  try {
-    const raw = fs.readFileSync(path.join(dirPath, 'index.md'), 'utf8');
-    const fmMatch = raw.replace(/\r\n/g, '\n').match(/^---\n([\s\S]*?)\n---/);
-    if (!fmMatch) return '';
-    for (const line of fmMatch[1].split('\n')) {
-      const m = line.match(/^folder_path\s*:\s*(.*)$/i);
-      if (!m) continue;
-      let v = m[1].trim();
-      if (v.startsWith('"') && v.endsWith('"')) {
-        try { v = JSON.parse(v); } catch { v = v.slice(1, -1); }
-      } else if (v.startsWith("'") && v.endsWith("'")) {
-        v = v.slice(1, -1);
+function sanitizeMemorySlug(raw, fallback = 'note', maxRunes = 64) {
+  const s = String(raw || '').trim();
+  let out = '';
+  let prevDash = false;
+  for (const ch of s) {
+    const code = ch.codePointAt(0);
+    if (code >= 0x41 && code <= 0x5a) {
+      out += String.fromCodePoint(code + 32);
+      prevDash = false;
+    } else if (code < 0x20 || /\s/.test(ch) || '/\\:*?"<>|[]'.includes(ch)) {
+      if (!prevDash && out.length > 0) {
+        out += '-';
+        prevDash = true;
       }
-      return normalizeFolderDirPath(v, {requireExists: false}) || '';
+    } else if (ch === '-') {
+      if (!prevDash && out.length > 0) {
+        out += '-';
+        prevDash = true;
+      }
+    } else {
+      out += ch;
+      prevDash = false;
+    }
+  }
+  out = out.replace(/^[-.]+|[-.]+$/g, '');
+  out = truncateRunes(out, maxRunes);
+  out = out.replace(/^[-.]+|[-.]+$/g, '');
+  if (!out || out === '.' || out === '..') return fallback;
+  return out;
+}
+
+function sanitizeMemoryEntryId(raw, fallback = 'note') {
+  let s = String(raw || '').trim();
+  if (s.length > 3 && s.toLowerCase().endsWith('.md')) {
+    s = s.slice(0, -3);
+  }
+  return sanitizeMemorySlug(s, fallback, 64);
+}
+
+function resolveGitFileRoot(dir, gitFilePath) {
+  let raw = '';
+  try {
+    const buf = fs.readFileSync(gitFilePath);
+    raw = buf.subarray(0, 4096).toString('utf8');
+  } catch {
+    return '';
+  }
+  let gitDir = '';
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.length > 7 && trimmed.slice(0, 7).toLowerCase() === 'gitdir:') {
+      gitDir = trimmed.slice(7).trim();
+      break;
+    }
+  }
+  if (!gitDir) return '';
+  if (!path.isAbsolute(gitDir)) {
+    gitDir = path.resolve(dir, gitDir);
+  } else {
+    gitDir = path.resolve(gitDir);
+  }
+  try { gitDir = fs.realpathSync(gitDir); } catch {}
+
+  try {
+    const commonRel = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+    if (commonRel) {
+      let commonDir = path.isAbsolute(commonRel) ? path.resolve(commonRel) : path.resolve(gitDir, commonRel);
+      try { commonDir = fs.realpathSync(commonDir); } catch {}
+      if (path.basename(commonDir) === '.git') {
+        const mainRoot = path.dirname(commonDir);
+        if (mainRoot && mainRoot !== '/') return mainRoot;
+      }
     }
   } catch {}
+
+  const slashed = gitDir.replace(/\\/g, '/');
+  const idx = slashed.indexOf('/.git/worktrees/');
+  if (idx > 0) {
+    let mainRoot = slashed.slice(0, idx);
+    try { mainRoot = fs.realpathSync(mainRoot); } catch {}
+    return mainRoot;
+  }
   return '';
 }
 
-function resolveBasicMemoryScopeDir(scopeKey, rootDir, mountedDirs = []) {
+function resolveProjectCanonicalRoot(dirPath) {
+  const norm = normalizeFolderDirPath(dirPath, {requireExists: false});
+  if (!norm) return '';
+  let cur = norm;
+  try { cur = fs.realpathSync(cur); } catch {}
+  const orig = cur;
+  for (let depth = 0; depth < 64; depth++) {
+    const gitPath = path.join(cur, '.git');
+    try {
+      const st = fs.lstatSync(gitPath);
+      if (st.isDirectory()) return cur;
+      if (st.isFile()) {
+        const root = resolveGitFileRoot(cur, gitPath);
+        return root || cur;
+      }
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return orig;
+}
+
+function computeProjectKey(canonicalRoot) {
+  const clean = path.resolve(String(canonicalRoot || ''));
+  const base = clean === '/' ? 'root' : path.basename(clean);
+  const slug = sanitizeMemorySlug(base, 'workspace', 48);
+  const hash8 = crypto.createHash('sha256').update(clean).digest('hex').slice(0, 8);
+  return `${slug}-${hash8}`;
+}
+
+function resolveMemoryScopeDir(scopeKey, memoryRoot) {
   const normKey = normalizeMemoryScopeKey(scopeKey);
   if (!normKey) return null;
+  if (normKey === 'global') {
+    return {
+      scopeKey: 'global',
+      layer: 'global',
+      kind: 'global',
+      folderPath: '',
+      canonicalRoot: '',
+      projectKey: '',
+      sharedWithGitRoot: false,
+      dirPath: path.join(memoryRoot, 'global'),
+    };
+  }
   if (normKey.startsWith('local:')) {
     const folderPath = normKey.slice(6);
-    const base = folderPath === '/' ? 'root' : path.basename(folderPath);
-    const baseSlug = sanitizeSlugSegment(base, 'workspace');
-    const plainDir = path.join(rootDir, 'projects', baseSlug);
-    const ownerPath = readScopeOwnerFolderPath(plainDir);
-    const hasMountedCollision = Array.isArray(mountedDirs) && mountedDirs.some(d => {
-      if (typeof d !== 'string' || d === folderPath) return false;
-      const otherBase = d === '/' ? 'root' : path.basename(d);
-      return sanitizeSlugSegment(otherBase, 'workspace') === baseSlug;
-    });
-    let slug = baseSlug;
-    if ((ownerPath && ownerPath !== folderPath) || (hasMountedCollision && ownerPath !== folderPath)) {
-      const hash = crypto.createHash('sha1').update(folderPath).digest('hex').slice(0, 6);
-      slug = `${baseSlug.slice(0, 57)}-${hash}`;
-    }
-    const bmDirectory = `projects/${slug}`;
+    const canonicalRoot = resolveProjectCanonicalRoot(folderPath);
+    const projectKey = computeProjectKey(canonicalRoot);
     return {
       scopeKey: normKey,
+      layer: 'project',
       kind: 'local',
       folderPath,
-      bmDirectory,
-      dirPath: path.join(rootDir, 'projects', slug),
+      canonicalRoot,
+      projectKey,
+      sharedWithGitRoot: Boolean(canonicalRoot && canonicalRoot !== folderPath),
+      dirPath: path.join(memoryRoot, 'projects', projectKey),
     };
   }
   const id = normKey.slice(8);
-  const slug = sanitizeSlugSegment(id, 'group');
-  const bmDirectory = `groups/${slug}`;
+  const slug = sanitizeMemorySlug(id, 'group', 64);
   return {
     scopeKey: normKey,
+    layer: 'virtual',
     kind: 'virtual',
     folderPath: '',
-    bmDirectory,
-    dirPath: path.join(rootDir, 'groups', slug),
+    canonicalRoot: '',
+    projectKey: slug,
+    sharedWithGitRoot: false,
+    dirPath: path.join(memoryRoot, 'groups', slug),
   };
 }
 
-function parseMarkdownNote(rawText, fallbackTitle = '', maxLen = MAX_PROJECT_MEMORY_BODY_LEN) {
+function collapseSingleLine(str) {
+  return String(str || '').replace(/\r\n/g, '\n').trim().replace(/\s+/g, ' ');
+}
+
+function deriveMemoryDescription(body, fallback) {
+  for (const line of String(body || '').replace(/\r\n/g, '\n').split('\n')) {
+    const clean = line.trim().replace(/^[#>*•\-\s]+/, '').trim();
+    if (clean) return truncateRunes(collapseSingleLine(clean), 140);
+  }
+  return truncateRunes(collapseSingleLine(fallback), 140);
+}
+
+function parseFrontmatterScalar(raw) {
+  const s = String(raw || '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try { return JSON.parse(s); } catch { return s.slice(1, -1); }
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  return s;
+}
+
+function parseKettuMemoryMarkdown(rawText, fallbackId, layer, stat = null) {
   const text = String(rawText || '').replace(/\r\n/g, '\n');
-  let title = fallbackTitle;
-  let source = 'assistant';
+  const mtimeMs = Math.floor(stat?.mtimeMs || Date.now());
+  const ctimeMs = Math.floor(stat?.birthtimeMs || mtimeMs);
+  let title = fallbackId;
+  let description = '';
+  let source = 'user';
+  let pinned = false;
+  let createdAtIso = new Date(ctimeMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  let updatedAtIso = new Date(mtimeMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
   let body = text;
 
-  const fmMatch = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  const fmMatch = text.match(/^---\n([\s\S]*?)\n---(?:\n([\s\S]*))?$/);
   if (fmMatch) {
     const fmBlock = fmMatch[1];
     body = fmMatch[2] || '';
     for (const line of fmBlock.split('\n')) {
-      const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
-      if (!m) continue;
-      const k = m[1].trim().toLowerCase();
-      let v = m[2].trim();
-      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-        v = v.slice(1, -1);
-      }
+      const colon = line.indexOf(':');
+      if (colon <= 0) continue;
+      const k = line.slice(0, colon).trim().toLowerCase();
+      const v = parseFrontmatterScalar(line.slice(colon + 1));
       if (k === 'title' && v) title = v;
-      if (k === 'source' && (v === 'user' || v === 'assistant')) source = v;
+      else if (k === 'description' && v) description = v;
+      else if (k === 'source' && (v === 'user' || v === 'assistant')) source = v;
+      else if (k === 'pinned') pinned = v.toLowerCase() === 'true' || v === '1';
+      else if (k === 'created_at' && v) createdAtIso = v;
+      else if (k === 'updated_at' && v) updatedAtIso = v;
     }
   } else {
     const h1 = text.match(/^\s*#\s+(.+)\n?/);
-    if (h1 && h1[1].trim()) {
-      title = h1[1].trim();
-    }
+    if (h1 && h1[1].trim()) title = h1[1].trim();
   }
 
+  const cleanBody = truncateRunes(body.trim(), MAX_PROJECT_MEMORY_BODY_LEN);
+  const cleanTitle = truncateRunes(String(title || fallbackId || 'Untitled').trim(), MAX_PROJECT_MEMORY_TITLE_LEN) || fallbackId;
+  const cleanDesc = truncateRunes(collapseSingleLine(description), MAX_PROJECT_MEMORY_DESC_LEN) || deriveMemoryDescription(cleanBody, cleanTitle);
+
+  const parsedCreated = Date.parse(createdAtIso);
+  const parsedUpdated = Date.parse(updatedAtIso);
+
   return {
-    title: String(title || fallbackTitle || 'Untitled').trim().slice(0, MAX_PROJECT_MEMORY_TITLE_LEN),
+    id: fallbackId,
+    fileName: `${fallbackId}.md`,
+    layer,
+    title: cleanTitle,
+    description: cleanDesc,
+    content: cleanBody,
     source,
-    content: body.trim().slice(0, maxLen),
+    pinned,
+    createdAt: Number.isFinite(parsedCreated) ? parsedCreated : ctimeMs,
+    updatedAt: Number.isFinite(parsedUpdated) ? parsedUpdated : mtimeMs,
+    createdAtIso,
+    updatedAtIso,
   };
 }
 
-function formatMarkdownNote({title, content, type = 'note', source = 'user', extraMeta = {}}) {
-  const safeVal = v => JSON.stringify(String(v || '').replace(/[\r\n]+/g, ' ').trim());
+function formatKettuMemoryMarkdown(entry) {
+  const quote = v => JSON.stringify(collapseSingleLine(v));
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const lines = [
     '---',
-    `title: ${safeVal(title)}`,
-    `type: ${type}`,
-    `source: ${source === 'assistant' ? 'assistant' : 'user'}`,
+    `id: ${quote(entry.id)}`,
+    `title: ${quote(entry.title)}`,
+    `description: ${quote(entry.description || deriveMemoryDescription(entry.content, entry.title))}`,
+    `source: ${quote(entry.source === 'assistant' ? 'assistant' : 'user')}`,
+    `pinned: ${entry.pinned === true ? 'true' : 'false'}`,
+    `created_at: ${quote(entry.createdAtIso || nowIso)}`,
+    `updated_at: ${quote(entry.updatedAtIso || nowIso)}`,
+    '---',
+    '',
   ];
-  for (const [k, v] of Object.entries(extraMeta || {})) {
-    if (v) lines.push(`${k}: ${safeVal(v)}`);
-  }
-  lines.push('---', '');
-  const trimmedBody = String(content || '').trim();
+  const trimmedBody = String(entry.content || '').trim();
   if (trimmedBody) lines.push(trimmedBody, '');
   return lines.join('\n');
 }
 
-function listMarkdownFilesShallow(dirPath, maxDepth = 2) {
-  const out = [];
-  const walk = (cur, relPrefix, depth) => {
-    let dirents;
-    try {
-      dirents = fs.readdirSync(cur, {withFileTypes: true});
-    } catch {
-      return;
-    }
-    for (const d of dirents) {
-      if (d.name.startsWith('.')) continue;
-      const abs = path.join(cur, d.name);
-      const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
-      if (d.isDirectory()) {
-        if (depth < maxDepth) walk(abs, rel, depth + 1);
-      } else if (d.isFile() && d.name.toLowerCase().endsWith('.md')) {
-        out.push({abs, rel, name: d.name});
-      }
-    }
-  };
-  walk(dirPath, '', 0);
-  return out;
-}
-
-function readBasicMemoryScopeFromDisk(scopeInfo, fallbackLabel = '') {
-  if (!scopeInfo) return null;
-  const {scopeKey, kind, folderPath, bmDirectory, dirPath} = scopeInfo;
-  const defaultLabel = fallbackLabel || (kind === 'local'
-    ? (folderPath === '/' ? '/' : path.basename(folderPath))
-    : scopeKey.slice(8));
-
-  const mdFiles = listMarkdownFilesShallow(dirPath, 2);
-  if (mdFiles.length === 0) return null;
-
-  let notes = '';
-  let latestMtime = 0;
+function readMemoryDirEntries(dirPath, layer) {
+  let dirents;
+  try {
+    dirents = fs.readdirSync(dirPath, {withFileTypes: true});
+  } catch {
+    return {entries: [], latestMtime: 0};
+  }
   const entries = [];
-
-  for (const f of mdFiles) {
+  let latestMtime = 0;
+  for (const d of dirents) {
+    if (d.name.startsWith('.') || !d.isFile() || !d.name.toLowerCase().endsWith('.md')) continue;
+    const abs = path.join(dirPath, d.name);
     let stat;
     let raw;
     try {
-      stat = fs.statSync(f.abs);
-      if (stat.size > 256 * 1024) continue;
-      raw = fs.readFileSync(f.abs, 'utf8');
+      stat = fs.statSync(abs);
+      if (stat.size > MAX_PROJECT_MEMORY_FILE_BYTES) continue;
+      raw = fs.readFileSync(abs, 'utf8');
     } catch {
       continue;
     }
-    const mtime = Math.floor(stat.mtimeMs || 0);
-    if (mtime > latestMtime) latestMtime = mtime;
-
-    if (f.rel.toLowerCase() === 'index.md') {
-      const parsed = parseMarkdownNote(raw, defaultLabel, MAX_PROJECT_MEMORY_NOTES_LEN);
-      notes = parsed.content;
-      continue;
-    }
-
-    const baseNoExt = f.name.replace(/\.md$/i, '');
-    const parsed = parseMarkdownNote(raw, baseNoExt);
+    const id = d.name.slice(0, -3);
+    const parsed = parseKettuMemoryMarkdown(raw, id, layer, stat);
     if (!parsed.content && !parsed.title) continue;
-    entries.push({
-      id: f.rel,
-      fileName: f.rel,
-      title: parsed.title,
-      content: parsed.content,
-      source: parsed.source,
-      createdAt: Math.floor(stat.birthtimeMs || mtime),
-      updatedAt: mtime,
-    });
+    if (parsed.updatedAt > latestMtime) latestMtime = parsed.updatedAt;
+    entries.push(parsed);
     if (entries.length >= MAX_PROJECT_MEMORY_ENTRIES) break;
   }
+  entries.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return a.id.localeCompare(b.id);
+  });
+  return {entries, latestMtime};
+}
 
-  entries.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  if (!notes && entries.length === 0) return null;
+function listLegacyBasicMemoryFiles(scopeKey, opts = {}) {
+  const normKey = normalizeMemoryScopeKey(scopeKey);
+  if (!normKey || normKey === 'global') return {dirPath: '', files: []};
+  const legacyRoot = resolveLegacyBasicMemoryRoot(opts);
+  const candidates = [];
+  if (normKey.startsWith('local:')) {
+    const folderPath = normKey.slice(6);
+    const base = folderPath === '/' ? 'root' : path.basename(folderPath);
+    const baseSlug = String(base || 'workspace').trim().replace(/[\/\\:*?"<>|\x00-\x1f]+/g, '-').replace(/\s+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'workspace';
+    const hash6 = crypto.createHash('sha1').update(folderPath).digest('hex').slice(0, 6);
+    candidates.push(path.join(legacyRoot, 'projects', `${baseSlug.slice(0, 57)}-${hash6}`));
+    candidates.push(path.join(legacyRoot, 'projects', baseSlug));
+  } else if (normKey.startsWith('virtual:')) {
+    const id = normKey.slice(8);
+    const slug = sanitizeMemorySlug(id, 'group', 64);
+    candidates.push(path.join(legacyRoot, 'groups', slug));
+  }
 
-  return {
-    scopeKey,
-    kind,
-    label: defaultLabel,
-    ...(kind === 'local' ? {folderPath} : {}),
-    bmDirectory,
-    memoryDir: dirPath,
-    notes,
-    entries,
-    updatedAt: latestMtime,
-  };
+  for (const dirPath of candidates) {
+    try {
+      if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) continue;
+      const files = [];
+      const walk = (cur, relPrefix, depth) => {
+        let dirents;
+        try { dirents = fs.readdirSync(cur, {withFileTypes: true}); } catch { return; }
+        for (const d of dirents) {
+          if (d.name.startsWith('.')) continue;
+          const abs = path.join(cur, d.name);
+          const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+          if (d.isDirectory() && depth < 2) walk(abs, rel, depth + 1);
+          else if (d.isFile() && d.name.toLowerCase().endsWith('.md')) files.push({abs, rel, name: d.name});
+        }
+      };
+      walk(dirPath, '', 0);
+      if (files.length > 0) return {dirPath, files};
+    } catch {}
+  }
+  return {dirPath: '', files: []};
+}
+
+function safeResolveMemoryFile(scopeDir, rawIdOrFile) {
+  let clean = String(rawIdOrFile || '').trim().replace(/\\/g, '/');
+  if (!clean || clean.includes('..') || clean.includes('/') || clean.includes('\0') || clean.startsWith('.')) {
+    return null;
+  }
+  if (clean.toLowerCase().endsWith('.md')) clean = clean.slice(0, -3);
+  if (!clean || clean.startsWith('.')) return null;
+  const abs = path.resolve(scopeDir, `${clean}.md`);
+  const baseWithSep = scopeDir.endsWith(path.sep) ? scopeDir : scopeDir + path.sep;
+  if (!abs.startsWith(baseWithSep)) return null;
+  return {id: clean, abs};
+}
+
+function writeScopeMetadataFile(info, label) {
+  if (!info || info.kind === 'global') return;
+  try {
+    fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
+    const metaPath = path.join(info.dirPath, '.scope.json');
+    let prev = null;
+    try { prev = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch {}
+    const folders = Array.isArray(prev?.folders) ? [...prev.folders] : [];
+    const targetFolder = info.canonicalRoot || info.folderPath;
+    if (targetFolder && !folders.includes(targetFolder)) folders.push(targetFolder);
+    if (info.folderPath && !folders.includes(info.folderPath)) folders.push(info.folderPath);
+    const meta = {
+      scopeKey: info.scopeKey,
+      ...(info.canonicalRoot ? {canonicalRoot: info.canonicalRoot} : {}),
+      ...(info.projectKey ? {projectKey: info.projectKey} : {}),
+      label: label || prev?.label || '',
+      ...(folders.length > 0 ? {folders} : {}),
+    };
+    const tmp = `${metaPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(meta, null, 2) + '\n', {mode: 0o600});
+    fs.renameSync(tmp, metaPath);
+  } catch {}
 }
 
 function getProjectMemoryState(opts = {}) {
   const snap = readConnectedFoldersSnapshot(opts.dataDir || '');
   const folderStore = readChatFoldersStore(opts.configFile || '');
   const prefs = sanitizeAccountFolderPrefs(folderStore.accounts[snap.accountKey]);
-  const {rootDir, defaultProject} = resolveBasicMemoryRoot(opts);
+  const rootDir = resolveMemoryRoot(opts);
+
+  const globalInfo = resolveMemoryScopeDir('global', rootDir);
+  const globalData = readMemoryDirEntries(globalInfo.dirPath, 'global');
+  const globalScope = {
+    scopeKey: 'global',
+    layer: 'global',
+    kind: 'global',
+    label: 'Global',
+    memoryDir: globalInfo.dirPath,
+    entries: globalData.entries,
+    updatedAt: globalData.latestMtime,
+  };
 
   const scopes = {};
-  const scopeMeta = {};
+  const scopeMeta = {
+    global: {
+      layer: 'global',
+      memoryDir: globalInfo.dirPath,
+    },
+  };
 
   const inspectScope = (scopeKey, label) => {
-    const info = resolveBasicMemoryScopeDir(scopeKey, rootDir, snap.mounted);
+    const info = resolveMemoryScopeDir(scopeKey, rootDir);
     if (!info) return;
+    const legacy = listLegacyBasicMemoryFiles(scopeKey, opts);
     scopeMeta[scopeKey] = {
-      bmDirectory: info.bmDirectory,
+      layer: info.layer,
       memoryDir: info.dirPath,
+      ...(info.canonicalRoot ? {canonicalRoot: info.canonicalRoot} : {}),
+      ...(info.projectKey ? {projectKey: info.projectKey} : {}),
+      sharedWithGitRoot: info.sharedWithGitRoot,
+      legacyBasicMemoryCount: legacy.files.length,
+      ...(legacy.dirPath ? {legacyBasicMemoryDir: legacy.dirPath} : {}),
     };
-    const loaded = readBasicMemoryScopeFromDisk(info, label);
-    if (loaded) {
-      scopes[scopeKey] = loaded;
+    const data = readMemoryDirEntries(info.dirPath, info.layer);
+    if (data.entries.length > 0) {
+      scopes[scopeKey] = {
+        scopeKey,
+        layer: info.layer,
+        kind: info.kind,
+        label: label || (info.kind === 'local' ? (info.folderPath === '/' ? '/' : path.basename(info.folderPath)) : scopeKey.slice(8)),
+        ...(info.folderPath ? {folderPath: info.folderPath} : {}),
+        ...(info.canonicalRoot ? {canonicalRoot: info.canonicalRoot} : {}),
+        ...(info.projectKey ? {projectKey: info.projectKey} : {}),
+        sharedWithGitRoot: info.sharedWithGitRoot,
+        memoryDir: info.dirPath,
+        entries: data.entries,
+        updatedAt: data.latestMtime,
+      };
     }
   };
 
@@ -5477,24 +5689,13 @@ function getProjectMemoryState(opts = {}) {
   return {
     ok: true,
     accountKey: snap.accountKey,
-    backend: 'basic-memory',
-    bmRoot: rootDir,
-    bmProject: defaultProject,
+    backend: 'kettu-markdown',
+    memoryRoot: rootDir,
     autoInjectOnFirstMessage: prefs.autoInjectMemory !== false,
+    global: globalScope,
     scopes,
     scopeMeta,
   };
-}
-
-function safeResolveNoteFile(scopeDir, rawRel) {
-  const rel = String(rawRel || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!rel || rel.includes('..') || rel.includes('\0') || !rel.toLowerCase().endsWith('.md')) {
-    return '';
-  }
-  const abs = path.resolve(scopeDir, rel);
-  const baseWithSep = scopeDir.endsWith(path.sep) ? scopeDir : scopeDir + path.sep;
-  if (!abs.startsWith(baseWithSep)) return '';
-  return abs;
 }
 
 function saveProjectMemoryScope(payload = {}, opts = {}) {
@@ -5505,115 +5706,144 @@ function saveProjectMemoryScope(payload = {}, opts = {}) {
   if (!scopeKey) {
     return {ok: false, error: 'invalid_scope_key'};
   }
-  const snap = readConnectedFoldersSnapshot(opts.dataDir || '');
-  const {rootDir} = resolveBasicMemoryRoot(opts);
-  const info = resolveBasicMemoryScopeDir(scopeKey, rootDir, snap.mounted);
+  const rootDir = resolveMemoryRoot(opts);
+  const info = resolveMemoryScopeDir(scopeKey, rootDir);
   if (!info) return {ok: false, error: 'invalid_scope'};
 
   const label = typeof payload.label === 'string' && payload.label.trim()
     ? payload.label.trim().slice(0, MAX_FOLDER_ALIAS_LEN)
-    : (info.kind === 'local' ? path.basename(info.folderPath) : scopeKey.slice(8));
+    : (info.kind === 'global'
+      ? 'Global'
+      : (info.kind === 'local' ? path.basename(info.folderPath) : scopeKey.slice(8)));
 
   try {
-    // 1. Update index.md (free-form project notes)
+    const keptAbs = new Set();
+    const entriesList = Array.isArray(payload.entries) ? payload.entries : [];
+
+    // Optional backward compatibility if a caller passes legacy `notes` string without entries
     if (typeof payload.notes === 'string') {
-      const notesClean = payload.notes.trim().slice(0, MAX_PROJECT_MEMORY_NOTES_LEN);
-      const indexPath = path.join(info.dirPath, 'index.md');
+      const notesClean = payload.notes.trim().slice(0, MAX_PROJECT_MEMORY_BODY_LEN);
+      const overviewAbs = path.join(info.dirPath, 'project-overview.md');
       if (notesClean) {
-        let shouldWriteNotes = true;
-        if (fs.existsSync(indexPath)) {
+        fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
+        const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+        let createdAtIso = nowIso;
+        let shouldWrite = true;
+        if (fs.existsSync(overviewAbs)) {
           try {
-            const cur = parseMarkdownNote(fs.readFileSync(indexPath, 'utf8'), label, MAX_PROJECT_MEMORY_NOTES_LEN);
-            const curOwner = readScopeOwnerFolderPath(info.dirPath);
-            if (cur.title === label && cur.content === notesClean && (!info.folderPath || curOwner === info.folderPath)) {
-              shouldWriteNotes = false;
+            const st = fs.statSync(overviewAbs);
+            const cur = parseKettuMemoryMarkdown(fs.readFileSync(overviewAbs, 'utf8'), 'project-overview', info.layer, st);
+            createdAtIso = cur.createdAtIso || nowIso;
+            if (cur.content === notesClean) shouldWrite = false;
+          } catch {}
+        }
+        keptAbs.add(overviewAbs);
+        if (shouldWrite) {
+          const md = formatKettuMemoryMarkdown({
+            id: 'project-overview',
+            title: `${label} Overview`,
+            description: deriveMemoryDescription(notesClean, `${label} Overview`),
+            content: notesClean,
+            source: 'user',
+            pinned: true,
+            createdAtIso,
+            updatedAtIso: nowIso,
+          });
+          const tmp = `${overviewAbs}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, md, {mode: 0o600});
+          fs.renameSync(tmp, overviewAbs);
+          writeScopeMetadataFile(info, label);
+        }
+      } else if (fs.existsSync(overviewAbs) && !entriesList.some(e => e && (e.id === 'project-overview' || e.fileName === 'project-overview.md'))) {
+        try { fs.unlinkSync(overviewAbs); } catch {}
+      }
+    }
+
+    if (entriesList.length > 0) {
+      fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
+      const usedIds = new Set();
+      let wroteAny = false;
+
+      for (const item of entriesList.slice(0, MAX_PROJECT_MEMORY_ENTRIES)) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const title = truncateRunes(String(item.title || '').trim(), MAX_PROJECT_MEMORY_TITLE_LEN);
+        const content = truncateRunes(String(item.content ?? item.body ?? '').trim(), MAX_PROJECT_MEMORY_BODY_LEN);
+        if (!title || !content) continue;
+        const description = truncateRunes(collapseSingleLine(item.description || ''), MAX_PROJECT_MEMORY_DESC_LEN) ||
+          deriveMemoryDescription(content, title);
+        const pinned = item.pinned === true;
+        const source = item.source === 'assistant' ? 'assistant' : 'user';
+
+        let resolved = null;
+        const rawExisting = typeof item.fileName === 'string' && item.fileName.trim()
+          ? item.fileName.trim()
+          : (typeof item.id === 'string' && item.id.trim() && !item.id.startsWith('mem_') ? item.id.trim() : '');
+        if (rawExisting) {
+          resolved = safeResolveMemoryFile(info.dirPath, rawExisting);
+        }
+        if (!resolved) {
+          const baseSlug = sanitizeMemoryEntryId(title, `mem-${crypto.randomBytes(3).toString('hex')}`);
+          let candId = baseSlug;
+          let suffix = 2;
+          while (usedIds.has(candId) || fs.existsSync(path.join(info.dirPath, `${candId}.md`))) {
+            candId = `${truncateRunes(baseSlug, 56)}-${suffix++}`;
+          }
+          resolved = safeResolveMemoryFile(info.dirPath, candId);
+        }
+        if (!resolved) continue;
+
+        usedIds.add(resolved.id);
+        keptAbs.add(resolved.abs);
+
+        const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+        let createdAtIso = nowIso;
+        let shouldWrite = true;
+        if (fs.existsSync(resolved.abs)) {
+          try {
+            const st = fs.statSync(resolved.abs);
+            const cur = parseKettuMemoryMarkdown(fs.readFileSync(resolved.abs, 'utf8'), resolved.id, info.layer, st);
+            createdAtIso = cur.createdAtIso || nowIso;
+            if (
+              cur.title === title &&
+              cur.description === description &&
+              cur.content === content &&
+              cur.pinned === pinned
+            ) {
+              shouldWrite = false;
             }
           } catch {}
         }
-        if (shouldWriteNotes) {
-          fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
-          const md = formatMarkdownNote({
-            title: label,
-            content: notesClean,
-            type: 'project-memory',
-            source: 'user',
-            extraMeta: info.folderPath ? {folder_path: info.folderPath} : {},
-          });
-          const tmp = `${indexPath}.tmp.${process.pid}.${Date.now()}`;
-          fs.writeFileSync(tmp, md, {mode: 0o600});
-          fs.renameSync(tmp, indexPath);
-        }
-      } else if (fs.existsSync(indexPath)) {
-        fs.unlinkSync(indexPath);
-      }
-    }
 
-    // 2. Sync structured entry notes (.md files inside scope dir) when provided
-    const keptAbs = new Set();
-    if (Array.isArray(payload.entries)) {
-      const usedRel = new Set();
-
-      if (payload.entries.length > 0) {
-        fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
-      }
-
-      for (const item of payload.entries.slice(0, MAX_PROJECT_MEMORY_ENTRIES)) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-        const title = typeof item.title === 'string' ? item.title.trim().slice(0, MAX_PROJECT_MEMORY_TITLE_LEN) : '';
-        const content = typeof item.content === 'string' ? item.content.trim().slice(0, MAX_PROJECT_MEMORY_BODY_LEN) : '';
-        if (!title || !content) continue;
-
-        let relFile = typeof item.fileName === 'string' && item.fileName.trim() ? item.fileName.trim() : '';
-        let targetAbs = (relFile && relFile.toLowerCase() !== 'index.md')
-          ? safeResolveNoteFile(info.dirPath, relFile)
-          : '';
-        if (!targetAbs) {
-          let baseSlug = sanitizeSlugSegment(title, `note-${crypto.randomBytes(2).toString('hex')}`);
-          if (baseSlug.toLowerCase() === 'index') baseSlug = 'index-note';
-          relFile = `${baseSlug}.md`;
-          let suffix = 2;
-          while (usedRel.has(relFile) || fs.existsSync(path.join(info.dirPath, relFile))) {
-            relFile = `${baseSlug}-${suffix++}.md`;
-          }
-          targetAbs = safeResolveNoteFile(info.dirPath, relFile);
-        }
-        if (!targetAbs) continue;
-        const normRel = path.relative(info.dirPath, targetAbs).replace(/\\/g, '/');
-        usedRel.add(normRel);
-        keptAbs.add(targetAbs);
-
-        // Only rewrite if file doesn't exist or content/title changed
-        let shouldWrite = true;
-        if (fs.existsSync(targetAbs)) {
-          try {
-            const cur = parseMarkdownNote(fs.readFileSync(targetAbs, 'utf8'), title);
-            if (cur.title === title && cur.content === content) shouldWrite = false;
-          } catch {}
-        }
         if (shouldWrite) {
-          fs.mkdirSync(path.dirname(targetAbs), {recursive: true, mode: 0o700});
-          const md = formatMarkdownNote({
+          const md = formatKettuMemoryMarkdown({
+            id: resolved.id,
             title,
+            description,
             content,
-            type: 'memory',
-            source: item.source === 'assistant' ? 'assistant' : 'user',
+            source,
+            pinned,
+            createdAtIso,
+            updatedAtIso: nowIso,
           });
-          const tmp = `${targetAbs}.tmp.${process.pid}.${Date.now()}`;
+          const tmp = `${resolved.abs}.tmp.${process.pid}.${Date.now()}`;
           fs.writeFileSync(tmp, md, {mode: 0o600});
-          fs.renameSync(tmp, targetAbs);
+          fs.renameSync(tmp, resolved.abs);
+          wroteAny = true;
         }
       }
+      if (wroteAny) writeScopeMetadataFile(info, label);
     }
 
-    // 3. Remove only explicitly deleted entry .md files (never touch unseen/external MCP notes)
-    if (Array.isArray(payload.deletedFiles)) {
-      for (const rawRel of payload.deletedFiles.slice(0, MAX_PROJECT_MEMORY_ENTRIES)) {
-        if (typeof rawRel !== 'string') continue;
-        const delAbs = safeResolveNoteFile(info.dirPath, rawRel);
-        if (!delAbs || keptAbs.has(delAbs)) continue;
-        if (path.relative(info.dirPath, delAbs).replace(/\\/g, '/').toLowerCase() === 'index.md') continue;
-        try { fs.unlinkSync(delAbs); } catch {}
-      }
+    // Explicitly deleted files/IDs only (never remove unseen concurrent AI notes or >256KB files)
+    const toDelete = [
+      ...(Array.isArray(payload.deletedFiles) ? payload.deletedFiles : []),
+      ...(Array.isArray(payload.deletedIds) ? payload.deletedIds : []),
+    ];
+    for (const rawDel of toDelete.slice(0, MAX_PROJECT_MEMORY_ENTRIES)) {
+      if (typeof rawDel !== 'string') continue;
+      const resolved = safeResolveMemoryFile(info.dirPath, rawDel);
+      if (!resolved || keptAbs.has(resolved.abs)) continue;
+      try { fs.unlinkSync(resolved.abs); } catch {}
     }
   } catch (err) {
     return {ok: false, error: err?.message || 'write_failed'};
@@ -5623,6 +5853,84 @@ function saveProjectMemoryScope(payload = {}, opts = {}) {
     broadcastChatFoldersChanged(opts.senderId ?? null);
   }
   return getProjectMemoryState(opts);
+}
+
+function importLegacyBasicMemoryScope(payload = {}, opts = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {ok: false, error: 'invalid_payload'};
+  }
+  const scopeKey = normalizeMemoryScopeKey(payload.scopeKey || '');
+  if (!scopeKey || scopeKey === 'global') {
+    return {ok: false, error: 'invalid_scope_key'};
+  }
+  const rootDir = resolveMemoryRoot(opts);
+  const info = resolveMemoryScopeDir(scopeKey, rootDir);
+  if (!info) return {ok: false, error: 'invalid_scope'};
+
+  const legacy = listLegacyBasicMemoryFiles(scopeKey, opts);
+  if (!legacy.files.length) {
+    return {ok: true, importedCount: 0, skippedCount: 0, state: getProjectMemoryState(opts)};
+  }
+
+  let importedCount = 0;
+  let skippedCount = 0;
+  try {
+    fs.mkdirSync(info.dirPath, {recursive: true, mode: 0o700});
+    for (const f of legacy.files.slice(0, MAX_PROJECT_MEMORY_ENTRIES)) {
+      let stat;
+      let raw;
+      try {
+        stat = fs.statSync(f.abs);
+        if (stat.size > MAX_PROJECT_MEMORY_FILE_BYTES) continue;
+        raw = fs.readFileSync(f.abs, 'utf8');
+      } catch {
+        continue;
+      }
+      const isIndex = f.rel.toLowerCase() === 'index.md';
+      const rawStem = isIndex ? 'project-overview' : f.rel.replace(/\.md$/i, '').replace(/\//g, '-');
+      const targetId = sanitizeMemoryEntryId(rawStem, `imported-${crypto.randomBytes(2).toString('hex')}`);
+      const resolved = safeResolveMemoryFile(info.dirPath, targetId);
+      if (!resolved) continue;
+      if (fs.existsSync(resolved.abs)) {
+        skippedCount += 1;
+        continue;
+      }
+      const parsed = parseKettuMemoryMarkdown(raw, resolved.id, info.layer, stat);
+      if (!parsed.content) continue;
+      const md = formatKettuMemoryMarkdown({
+        id: resolved.id,
+        title: isIndex ? `${parsed.title || 'Project'} Overview` : parsed.title,
+        description: parsed.description,
+        content: parsed.content,
+        source: parsed.source,
+        pinned: isIndex ? true : parsed.pinned,
+        createdAtIso: parsed.createdAtIso,
+        updatedAtIso: parsed.updatedAtIso,
+      });
+      const tmp = `${resolved.abs}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, md, {mode: 0o600});
+      fs.renameSync(tmp, resolved.abs);
+      importedCount += 1;
+    }
+    if (importedCount > 0) {
+      const label = typeof payload.label === 'string' && payload.label.trim()
+        ? payload.label.trim()
+        : (info.kind === 'local' ? path.basename(info.folderPath) : scopeKey.slice(8));
+      writeScopeMetadataFile(info, label);
+    }
+  } catch (err) {
+    return {ok: false, error: err?.message || 'import_failed'};
+  }
+
+  if (!opts.silent && importedCount > 0) {
+    broadcastChatFoldersChanged(opts.senderId ?? null);
+  }
+  return {
+    ok: true,
+    importedCount,
+    skippedCount,
+    state: getProjectMemoryState(opts),
+  };
 }
 
 function setProjectMemorySettings(patch = {}, opts = {}) {
@@ -5656,6 +5964,7 @@ module.exports = {
   crashDir,
   stateDir,
   dataDir,
+  memoryDir,
   tasksDir,
   configDir,
   electronUserDataDir,
@@ -5680,7 +5989,10 @@ module.exports = {
   openFolderInFileManager,
   getProjectMemoryState,
   saveProjectMemoryScope,
+  importLegacyBasicMemoryScope,
   setProjectMemorySettings,
+  resolveProjectCanonicalRoot,
+  computeProjectKey,
   extractChatIdFromUrl,
   normalizeConnectorChatId,
   autostartStatus,

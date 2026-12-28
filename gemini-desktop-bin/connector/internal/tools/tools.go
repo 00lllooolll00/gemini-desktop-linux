@@ -261,7 +261,7 @@ func (d *Dispatcher) handleExecuteMcp(ctx context.Context, execCtx ExecContext, 
 	if d.MCP == nil {
 		return SoftError("Unknown MCP server: '%s'. Use list_mcp to see available servers.", strings.TrimSpace(serverName))
 	}
-	return d.MCP.ExecuteTool(ctx, execCtx.ChatID, strings.TrimSpace(serverName), strings.TrimSpace(toolName), mcpArgs, destructiveHint)
+	return d.MCP.ExecuteToolWithExecContext(ctx, execCtx, strings.TrimSpace(serverName), strings.TrimSpace(toolName), mcpArgs, destructiveHint)
 }
 
 func parseMcpArguments(args map[string]any) (map[string]any, error) {

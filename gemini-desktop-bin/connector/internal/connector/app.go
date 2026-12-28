@@ -174,6 +174,17 @@ func NewApp(opts Options) (*App, error) {
 	app.mcp = tools.NewMcpManager(resolveMcpConfigPath(opts, stateDir, policyStore.UseAntigravityMcp()), logger)
 	app.mcp.SetStateDir(stateDir)
 	app.mcp.SetAttachments(app.attachments)
+	memoryDir := filepath.Join(stateDir, "memory")
+	if strings.TrimSpace(opts.StateDir) == "" {
+		if envMemDir := strings.TrimSpace(os.Getenv("GEMINI_MEMORY_DIR")); envMemDir != "" {
+			memoryDir = envMemDir
+		}
+	}
+	if memStore, merr := tools.NewMemoryStore(memoryDir, folders, logger); merr == nil {
+		app.mcp.SetMemoryStore(memStore)
+	} else {
+		logger.Printf("[connector] Failed to initialize built-in memory store: %v", merr)
+	}
 
 	browserCfgPath := ""
 	if strings.TrimSpace(opts.StateDir) != "" {

@@ -800,18 +800,17 @@ test('prepareDraftFolderForWebContents overrides default /tmp immediately in dra
   assert.equal(linux.resolveDefaultDraftFolder(9003, mounted), '');
 });
 
-test('project memory integrates directly with basic-memory Markdown directories and settings', t => {
+test('Kettu-style centralized memory supports global + project layers, pinning, concurrent AI writes, and legacy import', t => {
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-bm-mem-test-'));
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-kettu-mem-test-'));
   const projDir = path.join(tmpBase, 'my-repo');
   const dataRoot = path.join(tmpBase, 'data');
   const cfgFile = path.join(tmpBase, 'config', 'chat-folders.json');
-  const bmRoot = path.join(tmpBase, 'basic-memory');
-  fs.mkdirSync(projDir, {recursive: true});
+  const legacyBmRoot = path.join(tmpBase, 'basic-memory');
+  fs.mkdirSync(path.join(projDir, '.git'), {recursive: true});
   fs.mkdirSync(dataRoot, {recursive: true});
-  fs.mkdirSync(bmRoot, {recursive: true});
 
   t.after(() => {
     try { fs.rmSync(tmpBase, {recursive: true, force: true}); } catch {}
@@ -825,110 +824,167 @@ test('project memory integrates directly with basic-memory Markdown directories 
     },
   }));
 
-  const opts = {dataDir: dataRoot, configFile: cfgFile, basicMemoryRoot: bmRoot, silent: true};
+  // Place legacy basic-memory notes to verify detection & idempotent one-click import
+  const legacyProjDir = path.join(legacyBmRoot, 'projects', 'my-repo');
+  fs.mkdirSync(legacyProjDir, {recursive: true});
+  fs.writeFileSync(path.join(legacyProjDir, 'index.md'), '---\ntitle: my-repo\n---\n\nLegacy overview content.\n');
+  fs.writeFileSync(path.join(legacyProjDir, 'legacy-note.md'), '---\ntitle: Legacy Note\n---\n\nImported from old vault.\n');
+
+  const opts = {dataDir: dataRoot, configFile: cfgFile, legacyBasicMemoryRoot: legacyBmRoot, silent: true};
   const linux = loadLinuxWithMockElectron(t);
   const init = linux.getProjectMemoryState(opts);
   assert.equal(init.ok, true);
-  assert.equal(init.backend, 'basic-memory');
+  assert.equal(init.backend, 'kettu-markdown');
+  assert.equal(init.memoryRoot, path.join(dataRoot, 'memory'));
   assert.equal(init.accountKey, 'acct_mem');
   assert.equal(init.autoInjectOnFirstMessage, true);
   assert.deepEqual(init.scopes, {});
-  const scopeKey = `local:${realProj}`;
-  assert.equal(init.scopeMeta[scopeKey]?.bmDirectory, 'projects/my-repo');
+  assert.deepEqual(init.global.entries, []);
 
-  // Simulate an external basic-memory bm_write creating a Markdown note directly on disk
-  const diskProjMemDir = path.join(bmRoot, 'projects', 'my-repo');
-  fs.mkdirSync(diskProjMemDir, {recursive: true});
-  fs.writeFileSync(path.join(diskProjMemDir, 'architecture.md'), '---\ntitle: Architecture\n---\n\nUses Electron + Go connector.\n');
-  // Also place a >256KB file that readBasicMemoryScopeFromDisk skips; saving must never delete it
+  const scopeKey = `local:${realProj}`;
+  const meta = init.scopeMeta[scopeKey];
+  assert.ok(meta?.projectKey?.startsWith('my-repo-'));
+  assert.equal(meta.canonicalRoot, realProj);
+  assert.equal(meta.legacyBasicMemoryCount, 2);
+
+  // Import legacy basic-memory notes without modifying originals
+  const imp = linux.importLegacyBasicMemoryScope({scopeKey, label: 'my-repo'}, opts);
+  assert.equal(imp.ok, true);
+  assert.equal(imp.importedCount, 2);
+  assert.equal(imp.state.scopes[scopeKey]?.entries?.length, 2);
+  assert.equal(imp.state.scopes[scopeKey]?.entries?.[0]?.pinned, true); // project-overview pinned first
+  // Second import is idempotent
+  const impAgain = linux.importLegacyBasicMemoryScope({scopeKey, label: 'my-repo'}, opts);
+  assert.equal(impAgain.importedCount, 0);
+  assert.equal(impAgain.skippedCount, 2);
+
+  // Simulate built-in Go MCP `memory.remember` writing directly to the same XDG memory dir
+  const diskProjMemDir = meta.memoryDir;
+  fs.writeFileSync(
+    path.join(diskProjMemDir, 'architecture.md'),
+    '---\nid: "architecture"\ntitle: "Architecture"\ndescription: "Electron + Go connector"\nsource: "assistant"\npinned: false\ncreated_at: "2026-12-28T00:00:00Z"\nupdated_at: "2026-12-28T00:00:00Z"\n---\n\nUses Electron + Go connector.\n'
+  );
+  // Also place a >256KB file that reader skips; saving must never delete it
   const bigNotePath = path.join(diskProjMemDir, 'large-reference.md');
   fs.writeFileSync(bigNotePath, 'x'.repeat(260 * 1024));
 
-  const afterBmWrite = linux.getProjectMemoryState(opts);
-  assert.equal(afterBmWrite.scopes[scopeKey]?.entries?.length, 1);
-  assert.equal(afterBmWrite.scopes[scopeKey]?.entries?.[0]?.title, 'Architecture');
-  assert.match(afterBmWrite.scopes[scopeKey]?.entries?.[0]?.content || '', /Electron \+ Go connector/);
+  const afterMcpWrite = linux.getProjectMemoryState(opts);
+  assert.equal(afterMcpWrite.scopes[scopeKey]?.entries?.length, 3);
+  const arch = afterMcpWrite.scopes[scopeKey].entries.find(e => e.id === 'architecture');
+  assert.equal(arch?.description, 'Electron + Go connector');
+  assert.equal(arch?.source, 'assistant');
 
   // Simulate another concurrent MCP write before saving the stale modal snapshot
   const concurrentNotePath = path.join(diskProjMemDir, 'concurrent-mcp.md');
-  fs.writeFileSync(concurrentNotePath, '---\ntitle: Concurrent\n---\n\nWritten while modal open.\n');
+  fs.writeFileSync(concurrentNotePath, '---\ntitle: "Concurrent"\ndescription: "Live write"\n---\n\nWritten while modal open.\n');
 
-  // Save overview notes > 8000 chars (up to 24000) + keep existing entry + add a user entry
-  const longNotes = 'Use strict semver.\n' + 'A'.repeat(10000);
+  // Save a pinned user entry in project + a global user preference
   const saved = linux.saveProjectMemoryScope({
     scopeKey,
     label: 'my-repo',
-    notes: longNotes,
     entries: [
-      ...afterBmWrite.scopes[scopeKey].entries,
-      {title: 'Build', content: 'make build-arch', source: 'user'},
+      ...afterMcpWrite.scopes[scopeKey].entries,
+      {title: 'Build', description: 'Run make test before commit', content: 'make test && make build-arch', source: 'user', pinned: true},
     ],
   }, opts);
   assert.equal(saved.ok, true);
-  assert.equal(saved.scopes[scopeKey]?.notes.length, longNotes.length);
-  assert.equal(saved.scopes[scopeKey]?.entries?.length, 3);
-  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'index.md')), true);
-  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'Build.md')), true);
+  assert.equal(saved.scopes[scopeKey]?.entries?.length, 5);
+  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'build.md')), true);
   assert.equal(fs.existsSync(concurrentNotePath), true);
   assert.equal(fs.existsSync(bigNotePath), true);
+
+  const savedGlobal = linux.saveProjectMemoryScope({
+    scopeKey: 'global',
+    entries: [
+      {title: 'C Zero Style', description: 'Use if (x) / if (!x)', content: 'Prefer if (x) over x != 0', source: 'user', pinned: true},
+    ],
+  }, opts);
+  assert.equal(savedGlobal.ok, true);
+  assert.equal(savedGlobal.global.entries.length, 1);
+  assert.equal(savedGlobal.global.entries[0].id, 'c-zero-style');
+  assert.equal(savedGlobal.global.entries[0].pinned, true);
 
   const toggled = linux.setProjectMemorySettings({autoInjectOnFirstMessage: false}, opts);
   assert.equal(toggled.ok, true);
   assert.equal(toggled.autoInjectOnFirstMessage, false);
 
-  // Explicit deletion removes only the named files and leaves unseen/concurrent files intact
+  // Explicit deletion removes only named files and leaves concurrent/unseen files intact
   const cleared = linux.saveProjectMemoryScope({
     scopeKey,
-    notes: '',
     entries: [],
-    deletedFiles: ['architecture.md', 'Build.md'],
+    deletedFiles: ['architecture.md', 'build.md'],
   }, opts);
   assert.equal(cleared.ok, true);
-  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'index.md')), false);
   assert.equal(fs.existsSync(path.join(diskProjMemDir, 'architecture.md')), false);
-  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'Build.md')), false);
+  assert.equal(fs.existsSync(path.join(diskProjMemDir, 'build.md')), false);
   assert.equal(fs.existsSync(concurrentNotePath), true);
   assert.equal(fs.existsSync(bigNotePath), true);
 });
 
-test('project memory isolates mounted folders sharing the same basename', t => {
+test('Kettu memory shares Git root across subdirs/worktrees and isolates non-Git folders with same basename', t => {
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-bm-dup-test-'));
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-kettu-git-test-'));
+  const repoRoot = path.join(tmpBase, 'mono-repo');
+  const repoSub = path.join(repoRoot, 'packages', 'api');
+  const wtGitDir = path.join(repoRoot, '.git', 'worktrees', 'feat');
+  const wtDir = path.join(tmpBase, 'mono-repo-feat');
   const dirA = path.join(tmpBase, 'work', 'frontend');
   const dirB = path.join(tmpBase, 'personal', 'frontend');
   const dataRoot = path.join(tmpBase, 'data');
   const cfgFile = path.join(tmpBase, 'config', 'chat-folders.json');
-  const bmRoot = path.join(tmpBase, 'basic-memory');
+  fs.mkdirSync(wtGitDir, {recursive: true});
+  fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n');
+  fs.mkdirSync(repoSub, {recursive: true});
+  fs.mkdirSync(wtDir, {recursive: true});
+  fs.writeFileSync(path.join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`);
   fs.mkdirSync(dirA, {recursive: true});
   fs.mkdirSync(dirB, {recursive: true});
   fs.mkdirSync(dataRoot, {recursive: true});
-  fs.mkdirSync(bmRoot, {recursive: true});
 
   t.after(() => {
     try { fs.rmSync(tmpBase, {recursive: true, force: true}); } catch {}
   });
 
+  const realRepo = fs.realpathSync(repoRoot);
+  const realSub = fs.realpathSync(repoSub);
+  const realWt = fs.realpathSync(wtDir);
   const realA = fs.realpathSync(dirA);
   const realB = fs.realpathSync(dirB);
   fs.writeFileSync(path.join(dataRoot, 'connected_folders.json'), JSON.stringify({
     version: 2,
-    accounts: {acct_dup: {mounted: [realA, realB], byChat: {}}},
+    accounts: {acct_dup: {mounted: [realSub, realWt, realA, realB], byChat: {}}},
   }));
 
-  const opts = {dataDir: dataRoot, configFile: cfgFile, basicMemoryRoot: bmRoot, silent: true};
+  const opts = {dataDir: dataRoot, configFile: cfgFile, silent: true};
   const linux = loadLinuxWithMockElectron(t);
   const init = linux.getProjectMemoryState(opts);
-  const bmDirA = init.scopeMeta[`local:${realA}`]?.bmDirectory;
-  const bmDirB = init.scopeMeta[`local:${realB}`]?.bmDirectory;
-  assert.ok(bmDirA && bmDirB);
-  assert.notEqual(bmDirA, bmDirB);
 
-  linux.saveProjectMemoryScope({scopeKey: `local:${realA}`, label: 'work-fe', notes: 'Work notes'}, opts);
-  const after = linux.saveProjectMemoryScope({scopeKey: `local:${realB}`, label: 'personal-fe', notes: 'Personal notes'}, opts);
-  assert.equal(after.scopes[`local:${realA}`]?.notes, 'Work notes');
-  assert.equal(after.scopes[`local:${realB}`]?.notes, 'Personal notes');
+  // Subdir and worktree resolve to the exact same Git root & memory directory
+  assert.equal(init.scopeMeta[`local:${realSub}`]?.canonicalRoot, realRepo);
+  assert.equal(init.scopeMeta[`local:${realWt}`]?.canonicalRoot, realRepo);
+  assert.equal(init.scopeMeta[`local:${realSub}`]?.sharedWithGitRoot, true);
+  assert.equal(init.scopeMeta[`local:${realSub}`]?.memoryDir, init.scopeMeta[`local:${realWt}`]?.memoryDir);
+
+  // Saving via subdir is immediately visible via worktree
+  const sharedAfter = linux.saveProjectMemoryScope({
+    scopeKey: `local:${realSub}`,
+    entries: [{title: 'Repo Rule', description: 'Shared across worktrees', content: 'Always lint.'}],
+  }, opts);
+  assert.equal(sharedAfter.scopes[`local:${realWt}`]?.entries?.length, 1);
+  assert.equal(sharedAfter.scopes[`local:${realWt}`]?.entries?.[0]?.title, 'Repo Rule');
+
+  // Non-Git folders sharing basename 'frontend' get distinct deterministic keys
+  const keyA = init.scopeMeta[`local:${realA}`]?.projectKey;
+  const keyB = init.scopeMeta[`local:${realB}`]?.projectKey;
+  assert.ok(keyA && keyB);
+  assert.notEqual(keyA, keyB);
+
+  linux.saveProjectMemoryScope({scopeKey: `local:${realA}`, entries: [{title: 'Work', description: 'Work note', content: 'Work notes'}]}, opts);
+  const after = linux.saveProjectMemoryScope({scopeKey: `local:${realB}`, entries: [{title: 'Personal', description: 'Personal note', content: 'Personal notes'}]}, opts);
+  assert.equal(after.scopes[`local:${realA}`]?.entries?.[0]?.content, 'Work notes');
+  assert.equal(after.scopes[`local:${realB}`]?.entries?.[0]?.content, 'Personal notes');
 });
 
 test('preload patch exposes project memory methods on geminiLinuxFolders (not geminiLinuxModel)', () => {

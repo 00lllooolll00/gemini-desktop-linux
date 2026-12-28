@@ -273,50 +273,115 @@ const I18N = {
     zh_TW: '專案記憶 ($1)',
     en: 'Project memory ($1)',
   },
+  btn_open_memory: {
+    zh_CN: '跨会话记忆（全局 / 项目）',
+    zh_TW: '跨對話記憶（全域 / 專案）',
+    en: 'Cross-session memory (Global / Project)',
+  },
   memory_badge_title: {
-    zh_CN: '已配置项目共享记忆',
-    zh_TW: '已設定專案共享記憶',
-    en: 'Has shared project memory',
+    zh_CN: '已配置跨会话共享记忆',
+    zh_TW: '已設定跨對話共享記憶',
+    en: 'Has shared cross-session memory',
   },
   memory_modal_title: {
-    zh_CN: '项目共享记忆 · $1',
-    zh_TW: '專案共享記憶 · $1',
-    en: 'Project Memory · $1',
+    zh_CN: '跨会话记忆 · $1',
+    zh_TW: '跨對話記憶 · $1',
+    en: 'Memory · $1',
+  },
+  memory_tab_project: {
+    zh_CN: '项目记忆 · $1 ($2)',
+    zh_TW: '專案記憶 · $1 ($2)',
+    en: 'Project · $1 ($2)',
+  },
+  memory_tab_global: {
+    zh_CN: '全局记忆 ($1)',
+    zh_TW: '全域記憶 ($1)',
+    en: 'Global ($1)',
+  },
+  memory_global_label: {
+    zh_CN: '全局记忆',
+    zh_TW: '全域記憶',
+    en: 'Global Memory',
   },
   memory_modal_subtitle: {
-    zh_CN: '由开源 basic-memory 驱动（纯 Markdown）；模型可通过 basic-memory MCP 的 bm_read / bm_search / bm_write 读写目录 "$1"。',
-    zh_TW: '由開源 basic-memory 驅動（純 Markdown）；模型可透過 basic-memory MCP 的 bm_read / bm_search / bm_write 讀寫目錄 "$1"。',
-    en: 'Backed by basic-memory (plain Markdown). Gemini can read/write directory "$1" via basic-memory MCP (bm_read / bm_search / bm_write).',
+    zh_CN: '内置 memory MCP（纯 Markdown 集中存储，不污染项目目录）；新对话仅注入紧凑薄索引，AI 可自主调用 remember / read_memory / list_memories / update_memory / forget_memory。',
+    zh_TW: '內建 memory MCP（純 Markdown 集中儲存，不污染專案目錄）；新對話僅注入精簡薄索引，AI 可自主呼叫 remember / read_memory / list_memories / update_memory / forget_memory。',
+    en: 'Powered by built-in `memory` MCP (centralized Markdown, zero repo intrusion). New chats inject only a thin index; Gemini autonomously calls remember / read_memory / list_memories / update_memory / forget_memory.',
   },
-  memory_notes_label: {
-    zh_CN: '项目总览笔记（index.md）',
-    zh_TW: '專案總覽筆記（index.md）',
-    en: 'Project overview (index.md)',
+  memory_git_root_shared: {
+    zh_CN: '已自动归并至 Git 仓库根目录共享：$1',
+    zh_TW: '已自動歸併至 Git 儲存庫根目錄共享：$1',
+    en: 'Automatically shared via Git repository root: $1',
   },
-  memory_notes_placeholder: {
-    zh_CN: '记录项目架构、编码约定、常用构建命令、注意事项…（切勿保存密钥/密码）',
-    zh_TW: '記錄專案架構、開發約定、常用建置指令、注意事項…（請勿儲存金鑰/密碼）',
-    en: 'Write architecture notes, conventions, commands, or preferences… (never store secrets)',
+  memory_legacy_banner: {
+    zh_CN: '检测到旧版 basic-memory 目录中有 $1 篇笔记，可一键无损导入',
+    zh_TW: '偵測到舊版 basic-memory 目錄中有 $1 篇筆記，可一鍵無損匯入',
+    en: 'Found $1 note(s) in legacy basic-memory folder — import without modifying originals',
+  },
+  memory_btn_import_legacy: {
+    zh_CN: '一键导入',
+    zh_TW: '一鍵匯入',
+    en: 'Import now',
+  },
+  memory_import_done_toast: {
+    zh_CN: '已导入 $1 篇旧版记忆笔记',
+    zh_TW: '已匯入 $1 篇舊版記憶筆記',
+    en: 'Imported $1 legacy memory note(s)',
+  },
+  memory_import_none_toast: {
+    zh_CN: '没有需要新导入的旧版笔记（已全部存在）',
+    zh_TW: '沒有需要新匯入的舊版筆記（已全部存在）',
+    en: 'No new legacy notes to import (already imported)',
+  },
+  memory_search_ph: {
+    zh_CN: '搜索标题、ID、摘要或正文…',
+    zh_TW: '搜尋標題、ID、摘要或正文…',
+    en: 'Search title, id, summary, or body…',
   },
   memory_entries_label: {
-    zh_CN: 'Markdown 记忆笔记 ($1)',
-    zh_TW: 'Markdown 記憶筆記 ($1)',
-    en: 'Markdown notes ($1)',
+    zh_CN: '记忆条目 ($1)',
+    zh_TW: '記憶條目 ($1)',
+    en: 'Memory entries ($1)',
   },
   memory_entries_empty: {
-    zh_CN: '暂无条目。可在下方新建 .md 笔记，或在对话中让 Gemini 用 basic-memory 的 bm_write 写入。',
-    zh_TW: '尚無條目。可在下方新建 .md 筆記，或在對話中讓 Gemini 用 basic-memory 的 bm_write 寫入。',
-    en: 'No notes yet. Add one below or ask Gemini to write via basic-memory bm_write.',
+    zh_CN: '暂无条目。可在下方添加，或在对话中让 Gemini 调用内置 memory MCP 的 remember 保存。',
+    zh_TW: '尚無條目。可在下方新增，或在對話中讓 Gemini 呼叫內建 memory MCP 的 remember 儲存。',
+    en: 'No entries yet. Add one below or ask Gemini to save via built-in `memory` MCP (`remember`).',
+  },
+  memory_entries_no_match: {
+    zh_CN: '没有匹配的记忆条目',
+    zh_TW: '沒有符合的記憶條目',
+    en: 'No matching memory entries',
   },
   memory_entry_title_ph: {
-    zh_CN: '记忆标题（如：打包命令）',
-    zh_TW: '記憶標題（如：打包指令）',
-    en: 'Title (e.g. Build command)',
+    zh_CN: '记忆标题（如：构建与测试命令）',
+    zh_TW: '記憶標題（如：建置與測試指令）',
+    en: 'Title (e.g. Build & test commands)',
   },
-  memory_entry_body_ph: {
-    zh_CN: '具体事实、约定或背景说明…',
-    zh_TW: '具體事實、約定或背景說明…',
-    en: 'Durable fact, rule, or decision…',
+  memory_entry_desc_ph: {
+    zh_CN: '一句话索引摘要（注入薄索引，留空自动取正文首行）',
+    zh_TW: '一句話索引摘要（注入薄索引，留空自動取正文首行）',
+    en: 'One-line index summary (shown in thin index; auto-derived if empty)',
+  },
+  memory_pin_checkbox: {
+    zh_CN: '置顶并保护（防止 AI 覆盖或删除）',
+    zh_TW: '置頂並保護（防止 AI 覆寫或刪除）',
+    en: 'Pin & protect from AI edits/deletion',
+  },
+  memory_pinned_badge: {
+    zh_CN: '置顶 · AI 只读',
+    zh_TW: '置頂 · AI 唯讀',
+    en: 'Pinned · AI read-only',
+  },
+  memory_btn_pin: {
+    zh_CN: '置顶并保护（防止 AI 修改）',
+    zh_TW: '置頂並保護（防止 AI 修改）',
+    en: 'Pin & protect from AI',
+  },
+  memory_btn_unpin: {
+    zh_CN: '取消置顶保护',
+    zh_TW: '取消置頂保護',
+    en: 'Unpin',
   },
   memory_btn_add_entry: {
     zh_CN: '添加条目',
@@ -344,9 +409,9 @@ const I18N = {
     en: 'Insert summarize prompt',
   },
   memory_auto_inject: {
-    zh_CN: '新对话首轮自动携带项目记忆',
-    zh_TW: '新對話首輪自動帶入專案記憶',
-    en: 'Auto-include project memory on first message of new chats',
+    zh_CN: '新对话首轮自动注入记忆薄索引（项目 + 全局）',
+    zh_TW: '新對話首輪自動注入記憶薄索引（專案 + 全域）',
+    en: 'Auto-inject thin memory index on first message of new chats (project + global)',
   },
   memory_src_ai: {
     zh_CN: 'AI',
@@ -359,14 +424,14 @@ const I18N = {
     en: 'Manual',
   },
   memory_saved_toast: {
-    zh_CN: '已保存「$1」的项目记忆',
-    zh_TW: '已儲存「$1」的專案記憶',
-    en: 'Saved project memory for "$1"',
+    zh_CN: '已保存「$1」的记忆',
+    zh_TW: '已儲存「$1」的記憶',
+    en: 'Saved memory for "$1"',
   },
   memory_save_failed: {
-    zh_CN: '保存项目记忆失败：$1',
-    zh_TW: '儲存專案記憶失敗：$1',
-    en: 'Failed to save project memory: $1',
+    zh_CN: '保存记忆失败：$1',
+    zh_TW: '儲存記憶失敗：$1',
+    en: 'Failed to save memory: $1',
   },
   memory_prompt_inserted: {
     zh_CN: '已将总结写入记忆指令填入输入框',
@@ -379,9 +444,29 @@ const I18N = {
     en: 'Chat input box not found',
   },
   memory_injected_toast: {
-    zh_CN: '已自动带入项目记忆：$1',
-    zh_TW: '已自動帶入專案記憶：$1',
-    en: 'Included project memory: $1',
+    zh_CN: '已自动注入记忆薄索引：$1',
+    zh_TW: '已自動注入記憶薄索引：$1',
+    en: 'Injected thin memory index: $1',
+  },
+  memory_btn_edit_entry: {
+    zh_CN: '编辑条目',
+    zh_TW: '編輯條目',
+    en: 'Edit entry',
+  },
+  memory_btn_update_entry: {
+    zh_CN: '更新条目',
+    zh_TW: '更新條目',
+    en: 'Update entry',
+  },
+  memory_btn_cancel_edit: {
+    zh_CN: '取消编辑',
+    zh_TW: '取消編輯',
+    en: 'Cancel',
+  },
+  memory_entry_body_multi_ph: {
+    zh_CN: '具体事实、原因与应用方式（支持多行 Markdown，Ctrl+Enter 添加/更新，Ctrl+S 保存）…',
+    zh_TW: '具體事實、原因與應用方式（支援多行 Markdown，Ctrl+Enter 新增/更新，Ctrl+S 儲存）…',
+    en: 'Durable fact, why it holds, and how to apply it (Markdown; Ctrl+Enter to add/update, Ctrl+S to save)…',
   },
 };
 
@@ -458,6 +543,7 @@ const ICONS = {
   close: 'm256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z',
   bookmarkAdd: 'M200-120v-640q0-33 23.5-56.5T280-840h240v80H280v518l200-86 200 86v-278h80v400L480-240 200-120Zm80-640h240-240Zm400 160v-80h-80v-80h80v-80h80v80h80v80h-80v80h-80Z',
   memory: 'M240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520ZM240-800v200-200 640-640Z',
+  edit: 'M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z',
 };
 
 const CSS = `
@@ -617,6 +703,13 @@ const CSS = `
   color: var(--gcf-muted);
 }
 #${ROOT_ID} .gcf-folder-row.gcf-pinned .gcf-folder-ico {
+  color: var(--gcf-accent);
+}
+#${ROOT_ID} .gcf-folder-row.gcf-has-active {
+  background: color-mix(in srgb, var(--gcf-active-bg) 56%, transparent);
+  color: var(--gcf-active-text);
+}
+#${ROOT_ID} .gcf-folder-row.gcf-has-active .gcf-folder-ico {
   color: var(--gcf-accent);
 }
 #${ROOT_ID} .gcf-folder-name {
@@ -913,13 +1006,62 @@ const CSS = `
   color: #ffffff;
 }
 #${MODAL_ID} .gcf-dialog.gcf-dialog-wide {
-  width: min(560px, calc(100vw - 32px));
-  max-height: min(680px, calc(100vh - 40px));
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(740px, calc(100vh - 36px));
 }
 #${MODAL_ID} .gcf-dialog-hdr {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+#${MODAL_ID} .gcf-mem-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#${MODAL_ID} .gcf-mem-tab {
+  border: 1px solid var(--gcf-border);
+  background: transparent;
+  color: var(--gcf-muted);
+  border-radius: 9999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#${MODAL_ID} .gcf-mem-tab:hover {
+  background: var(--gcf-hover);
+  color: var(--gcf-text);
+}
+#${MODAL_ID} .gcf-mem-tab.gcf-active {
+  background: var(--gcf-accent);
+  color: #062e6f;
+  border-color: transparent;
+}
+#${MODAL_ID}:not(.gcf-dark) .gcf-mem-tab.gcf-active {
+  color: #ffffff;
+}
+#${MODAL_ID} .gcf-mem-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--gcf-border);
+  background: color-mix(in srgb, var(--gcf-accent) 8%, var(--gcf-input-bg));
+  font-size: 11.5px;
+  color: var(--gcf-text);
+}
+#${MODAL_ID} .gcf-mem-search-row {
+  display: flex;
+  align-items: center;
   gap: 8px;
 }
 #${MODAL_ID} .gcf-mem-label {
@@ -928,31 +1070,12 @@ const CSS = `
   color: var(--gcf-muted);
   margin-top: 2px;
 }
-#${MODAL_ID} .gcf-mem-textarea {
-  width: 100%;
-  box-sizing: border-box;
-  min-height: 96px;
-  max-height: 190px;
-  resize: vertical;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--gcf-border);
-  background: var(--gcf-input-bg);
-  color: var(--gcf-text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.45;
-  outline: none;
-}
-#${MODAL_ID} .gcf-mem-textarea:focus {
-  border-color: var(--gcf-accent);
-}
 #${MODAL_ID} .gcf-mem-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
   overflow-y: auto;
-  max-height: 200px;
+  max-height: 270px;
   padding-right: 2px;
 }
 #${MODAL_ID} .gcf-mem-card {
@@ -963,6 +1086,33 @@ const CSS = `
   display: flex;
   flex-direction: column;
   gap: 4px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+#${MODAL_ID} .gcf-mem-card.gcf-pinned {
+  border-left: 3px solid var(--gcf-accent);
+}
+#${MODAL_ID} .gcf-mem-card.gcf-editing {
+  border-color: var(--gcf-accent);
+  background: color-mix(in srgb, var(--gcf-accent) 10%, var(--gcf-input-bg));
+}
+#${MODAL_ID} .gcf-mem-entry-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 68px;
+  max-height: 170px;
+  resize: vertical;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--gcf-border);
+  background: var(--gcf-input-bg);
+  color: var(--gcf-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+}
+#${MODAL_ID} .gcf-mem-entry-textarea:focus {
+  border-color: var(--gcf-accent);
 }
 #${MODAL_ID} .gcf-mem-card-hdr {
   display: flex;
@@ -979,6 +1129,28 @@ const CSS = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#${MODAL_ID} .gcf-mem-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--gcf-hover);
+  color: var(--gcf-muted);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#${MODAL_ID} .gcf-mem-pin-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--gcf-accent) 18%, transparent);
+  color: var(--gcf-accent);
+  font-weight: 600;
+  flex-shrink: 0;
+}
 #${MODAL_ID} .gcf-mem-src {
   font-size: 10.5px;
   padding: 1px 6px;
@@ -987,18 +1159,33 @@ const CSS = `
   color: var(--gcf-muted);
   flex-shrink: 0;
 }
-#${MODAL_ID} .gcf-mem-card-body {
+#${MODAL_ID} .gcf-mem-card-desc {
   font-size: 12px;
   color: var(--gcf-text);
+  line-height: 1.35;
+}
+#${MODAL_ID} .gcf-mem-card-body {
+  font-size: 11.5px;
+  color: var(--gcf-muted);
   white-space: pre-wrap;
   word-break: break-word;
+  cursor: pointer;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+#${MODAL_ID} .gcf-mem-card-body.gcf-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  color: var(--gcf-text);
   opacity: 0.92;
 }
 #${MODAL_ID} .gcf-mem-add-box {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-top: 4px;
+  padding-top: 6px;
   border-top: 1px solid var(--gcf-border);
 }
 #${MODAL_ID} .gcf-mem-footer-wrap {
@@ -1058,12 +1245,13 @@ const state = {
   confirmDeleteGroupId: '',
   memory: {
     autoInjectOnFirstMessage: true,
-    bmRoot: '',
-    bmProject: 'main',
+    memoryRoot: '',
+    global: {scopeKey: 'global', layer: 'global', label: 'Global', memoryDir: '', entries: []},
     scopes: {},
     scopeMeta: {},
   },
   activeDraftFolders: [],
+  pendingDraftTarget: null, // { path: string, until: number } | null
 };
 
 function trackTimeout(fn, delayMs) {
@@ -1289,16 +1477,46 @@ async function refreshActiveDraftFolders() {
   if (disposed || typeof window.geminiNative?.listConnectedFolders !== 'function') return;
   try {
     const cid = currentChatId();
+    const pending = state.pendingDraftTarget;
+    const pendingAlive = Boolean(pending && pending.path && Date.now() < pending.until);
     if (cid) {
-      state.activeDraftFolders = [];
+      if (pendingAlive) {
+        // SPA transition from /app/<id> -> /app is still in flight; preserve pre-selected folder.
+        state.activeDraftFolders = [pending.path];
+      } else {
+        state.pendingDraftTarget = null;
+        state.activeDraftFolders = [];
+      }
       return;
     }
     const res = await window.geminiNative.listConnectedFolders('');
     if (disposed) return;
     if (res && Array.isArray(res.attached)) {
-      state.activeDraftFolders = res.attached.filter(p => typeof p === 'string' && p.trim());
+      const attached = res.attached.filter(p => typeof p === 'string' && p.trim());
+      if (attached.length > 0) {
+        state.activeDraftFolders = attached;
+        if (pendingAlive && attached.includes(pending.path)) {
+          state.pendingDraftTarget = null;
+        }
+      } else if (pendingAlive) {
+        state.activeDraftFolders = [pending.path];
+      } else {
+        state.activeDraftFolders = [];
+      }
     }
   } catch {}
+}
+
+function applyMemoryStateResponse(mres) {
+  if (!mres || !mres.ok) return;
+  const fallbackGlobal = {scopeKey: 'global', layer: 'global', label: 'Global', memoryDir: '', entries: []};
+  state.memory = {
+    autoInjectOnFirstMessage: mres.autoInjectOnFirstMessage !== false,
+    memoryRoot: typeof mres.memoryRoot === 'string' ? mres.memoryRoot : (state.memory.memoryRoot || ''),
+    global: mres.global && typeof mres.global === 'object' ? mres.global : fallbackGlobal,
+    scopes: mres.scopes && typeof mres.scopes === 'object' ? mres.scopes : {},
+    scopeMeta: mres.scopeMeta && typeof mres.scopeMeta === 'object' ? mres.scopeMeta : {},
+  };
 }
 
 async function refreshMemoryState() {
@@ -1307,13 +1525,7 @@ async function refreshMemoryState() {
     const mres = await window.geminiLinuxFolders.getMemoryState();
     if (disposed) return;
     if (mres && mres.ok) {
-      state.memory = {
-        autoInjectOnFirstMessage: mres.autoInjectOnFirstMessage !== false,
-        bmRoot: typeof mres.bmRoot === 'string' ? mres.bmRoot : '',
-        bmProject: typeof mres.bmProject === 'string' && mres.bmProject ? mres.bmProject : 'main',
-        scopes: mres.scopes && typeof mres.scopes === 'object' ? mres.scopes : {},
-        scopeMeta: mres.scopeMeta && typeof mres.scopeMeta === 'object' ? mres.scopeMeta : {},
-      };
+      applyMemoryStateResponse(mres);
       scheduleRender(20);
     }
   } catch (err) {
@@ -1599,13 +1811,15 @@ async function startNewChatInLocalFolder(dirPath, displayName) {
       showToast(t('toast_draft_failed', res?.error || 'unknown'));
       return;
     }
+    const targetDir = res.folderPath || dirPath;
+    state.pendingDraftTarget = {path: targetDir, until: Date.now() + 4500};
     if (!res.appliedImmediately) {
       triggerNewChatNavigation();
       trackTimeout(ensureTasksModeSelected, 220);
     } else {
       ensureTasksModeSelected();
     }
-    state.activeDraftFolders = [res.folderPath || dirPath];
+    state.activeDraftFolders = [targetDir];
     showToast(t('toast_draft_ready', displayName || baseDirName(dirPath)));
   } catch (err) {
     showToast(t('toast_draft_failed', err?.message || err));
@@ -1677,17 +1891,25 @@ function removeChatFromVirtualFolder(groupId, chatId) {
   savePrefsPatch({virtualFolders: list});
 }
 
-function positionPopover(anchorEl) {
-  if (!popoverEl || !anchorEl) return;
+function positionPopover(anchorEl, point = null) {
+  if (!popoverEl || (!anchorEl && !point)) return;
   syncThemeClasses();
   popoverEl.style.display = 'flex';
-  const rect = anchorEl.getBoundingClientRect();
   const popRect = popoverEl.getBoundingClientRect();
   const w = popRect.width || 190;
   const h = popRect.height || 140;
-  let left = Math.min(rect.right + 4, window.innerWidth - w - 8);
-  if (left < 8) left = Math.max(8, rect.left);
-  let top = rect.top;
+  let left;
+  let top;
+  if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+    left = Math.min(point.x + 2, window.innerWidth - w - 8);
+    top = point.y + 2;
+  } else {
+    const rect = anchorEl.getBoundingClientRect();
+    left = Math.min(rect.right + 4, window.innerWidth - w - 8);
+    if (left < 8) left = Math.max(8, rect.left);
+    top = rect.top;
+  }
+  if (left < 8) left = 8;
   if (top + h > window.innerHeight - 8) {
     top = Math.max(8, window.innerHeight - h - 8);
   }
@@ -1977,6 +2199,7 @@ function openManageGroupChatsModal(groupId) {
 }
 
 function getMemoryScope(scopeKey) {
+  if (scopeKey === 'global') return state.memory?.global || null;
   return state.memory?.scopes?.[scopeKey] || null;
 }
 
@@ -1984,12 +2207,16 @@ function scopeMemoryCount(scopeKey) {
   const sc = getMemoryScope(scopeKey);
   if (!sc) return 0;
   const entryCount = Array.isArray(sc.entries) ? sc.entries.length : 0;
-  const hasNotes = typeof sc.notes === 'string' && sc.notes.trim().length > 0;
-  return entryCount + (hasNotes ? 1 : 0);
+  const hasLegacyNotes = typeof sc.notes === 'string' && sc.notes.trim().length > 0;
+  return entryCount + (hasLegacyNotes ? 1 : 0);
 }
 
 function hasScopeMemory(scopeKey) {
   return scopeMemoryCount(scopeKey) > 0;
+}
+
+function globalMemoryCount() {
+  return scopeMemoryCount('global');
 }
 
 function findMainChatEditor() {
@@ -2029,65 +2256,104 @@ function setEditorText(editor, fullText) {
   }
 }
 
+function formatThinIndexEntryLine(entry) {
+  const id = String(entry.id || entry.fileName || 'note').replace(/\.md$/i, '');
+  const title = String(entry.title || id).replace(/\s+/g, ' ').trim();
+  const rawDesc = typeof entry.description === 'string' && entry.description.trim()
+    ? entry.description.trim()
+    : String(entry.content || '').split('\n').map(l => l.trim().replace(/^[#>*•\-\s]+/, '')).find(Boolean) || '';
+  const desc = rawDesc.replace(/\s+/g, ' ').trim().slice(0, 180);
+  const pinMark = entry.pinned ? ' [pinned]' : '';
+  return desc && desc !== title
+    ? `- [${id}] ${title}: ${desc}${pinMark}`
+    : `- [${id}] ${title}${pinMark}`;
+}
+
 function buildMemoryPrefixForDraft() {
   if (!state.memory?.autoInjectOnFirstMessage) return null;
   if (currentChatId()) return null;
   if (document.querySelector('user-query, .user-query-container, [data-test-id="user-query"]')) return null;
 
   const folders = Array.isArray(state.activeDraftFolders) ? state.activeDraftFolders : [];
-  if (folders.length === 0) return null;
-
   const nonTmp = folders.filter(p => !isTmpFolder(p));
   const ordered = [...nonTmp, ...folders.filter(p => isTmpFolder(p))];
-  const matchedScopes = [];
+
+  const seenProjectKeys = new Set();
+  const projectBlocks = [];
   for (const dirPath of ordered) {
-    const sc = getMemoryScope(`local:${dirPath}`);
+    const scopeKey = `local:${dirPath}`;
+    const sc = getMemoryScope(scopeKey);
     if (!sc) continue;
-    const notes = typeof sc.notes === 'string' ? sc.notes.trim() : '';
-    const entries = Array.isArray(sc.entries) ? sc.entries : [];
-    if (!notes && entries.length === 0) continue;
-    matchedScopes.push({
+    const entries = Array.isArray(sc.entries) ? [...sc.entries] : [];
+    const legacyNotes = typeof sc.notes === 'string' ? sc.notes.trim() : '';
+    if (entries.length === 0 && !legacyNotes) continue;
+
+    const meta = state.memory?.scopeMeta?.[scopeKey] || {};
+    const dedupKey = meta.projectKey || sc.projectKey || sc.canonicalRoot || scopeKey;
+    if (seenProjectKeys.has(dedupKey)) continue;
+    seenProjectKeys.add(dedupKey);
+
+    if (legacyNotes && entries.length === 0) {
+      entries.push({
+        id: 'project-overview',
+        title: state.prefs.aliases?.[dirPath] || sc.label || baseDirName(dirPath),
+        description: legacyNotes.split('\n').map(l => l.trim()).find(Boolean) || legacyNotes.slice(0, 140),
+      });
+    }
+    projectBlocks.push({
       label: state.prefs.aliases?.[dirPath] || sc.label || baseDirName(dirPath),
-      scopeKey: sc.scopeKey,
-      notes,
       entries,
     });
   }
-  if (matchedScopes.length === 0) return null;
 
-  const MAX_CHARS = 2800;
-  const parts = [];
+  const globalEntries = Array.isArray(state.memory?.global?.entries) ? state.memory.global.entries : [];
+  if (projectBlocks.length === 0 && globalEntries.length === 0) return null;
+
+  const MAX_INDEX_CHARS = 3200;
+  const header = '[Memory Index | MCP: memory]';
+  const footer = '(Built-in MCP `memory`: call `read_memory(layer, id)` for full details, `list_memories` to search, `remember`/`update_memory`/`forget_memory` to maintain durable facts; never save secrets.)';
+  let budget = MAX_INDEX_CHARS - header.length - footer.length - 16;
+
+  const lines = [header];
   const labels = [];
-  const bmDirs = [];
-  let truncated = false;
 
-  for (const item of matchedScopes) {
-    labels.push(item.label);
-    const meta = state.memory?.scopeMeta?.[item.scopeKey];
-    const bmDir = meta?.bmDirectory || getMemoryScope(item.scopeKey)?.bmDirectory || '';
-    if (bmDir) bmDirs.push(bmDir);
-    const lines = [`[项目共享记忆: ${item.label}${bmDir ? ` · basic-memory: ${bmDir}` : ''}]`];
-    if (item.notes) {
-      lines.push(item.notes);
+  const appendSection = (heading, entries) => {
+    if (budget < 48 || entries.length === 0) return false;
+    lines.push(heading);
+    budget -= heading.length + 1;
+    let shown = 0;
+    for (const e of entries) {
+      const line = formatThinIndexEntryLine(e);
+      if (line.length + 1 > budget) break;
+      lines.push(line);
+      budget -= line.length + 1;
+      shown += 1;
     }
-    for (const e of item.entries) {
-      lines.push(`- ${e.title}: ${e.content}`);
+    const omitted = entries.length - shown;
+    if (omitted > 0) {
+      const moreLine = `  (+${omitted} more; call memory.list_memories)`;
+      lines.push(moreLine);
+      budget -= moreLine.length + 1;
     }
-    parts.push(lines.join('\n'));
+    return shown > 0;
+  };
+
+  for (const pb of projectBlocks) {
+    if (appendSection(`Project (${pb.label}):`, pb.entries)) {
+      labels.push(pb.label);
+    }
+  }
+  if (globalEntries.length > 0) {
+    if (appendSection('Global:', globalEntries)) {
+      labels.push(t('memory_global_label'));
+    }
   }
 
-  let body = parts.join('\n\n');
-  const dirHint = bmDirs.length > 0 ? `（目录：${bmDirs.join(', ')}）` : '';
-  if (body.length > MAX_CHARS) {
-    body = body.slice(0, MAX_CHARS) + `\n…（已截断，完整内容可调用 MCP \`basic-memory\` 的 \`bm_list\` / \`bm_search\` / \`bm_read\` 读取${dirHint}）`;
-    truncated = true;
-  }
-  const hint = truncated
-    ? ''
-    : `\n（提示：可通过 MCP \`basic-memory\` 的 \`bm_read\` / \`bm_search\` / \`bm_write\` 读写本项目持久化 Markdown 记忆${dirHint}）`;
+  if (labels.length === 0) return null;
+  lines.push(footer);
   return {
     labels,
-    prefix: `${body}${hint}\n\n---\n`,
+    prefix: `${lines.join('\n')}\n\n---\n`,
   };
 }
 
@@ -2099,7 +2365,11 @@ function maybeAutoInjectProjectMemory() {
   if (!editor) return false;
   const currentText = (editor.innerText || editor.textContent || '').trim();
   if (!currentText) return false;
-  if (currentText.includes('[项目共享记忆:') || currentText.includes('[Project Shared Memory:')) {
+  if (
+    currentText.includes('[Memory Index | MCP: memory]') ||
+    currentText.includes('[项目共享记忆:') ||
+    currentText.includes('[Project Shared Memory:')
+  ) {
     return false;
   }
   const ok = setEditorText(editor, built.prefix + currentText);
@@ -2109,87 +2379,149 @@ function maybeAutoInjectProjectMemory() {
   return ok;
 }
 
-async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
+async function openProjectMemoryModal({scopeKey = 'global', label = '', folderPath = ''} = {}) {
   closePopover();
   ensureStyleAndOverlays();
   syncThemeClasses();
 
-  // Pull latest state from disk in case the model recently wrote via MCP
+  // Pull latest state from disk in case the AI recently wrote via built-in `memory` MCP
   await refreshMemoryState();
   if (disposed) return;
 
-  const existing = getMemoryScope(scopeKey);
-  let draftNotes = existing?.notes || '';
-  let draftEntries = Array.isArray(existing?.entries) ? existing.entries.map(e => ({...e})) : [];
-  const deletedFiles = new Set();
-  let newTitle = '';
-  let newBody = '';
+  // Build tabs: optional project/group tab + Global tab
+  const tabs = [];
+  if (scopeKey && scopeKey !== 'global') {
+    tabs.push({
+      scopeKey,
+      label: label || (folderPath ? baseDirName(folderPath) : scopeKey),
+      folderPath,
+      isGlobal: false,
+    });
+  } else {
+    // Opened from header: include active draft folder or first mounted project as a convenient tab
+    const activeNonTmp = (state.activeDraftFolders || []).find(p => !isTmpFolder(p));
+    const defaultProjDir = activeNonTmp || (state.mounted || []).find(p => !isTmpFolder(p)) || '';
+    if (defaultProjDir) {
+      tabs.push({
+        scopeKey: `local:${defaultProjDir}`,
+        label: state.prefs.aliases?.[defaultProjDir] || baseDirName(defaultProjDir),
+        folderPath: defaultProjDir,
+        isGlobal: false,
+      });
+    }
+  }
+  tabs.push({
+    scopeKey: 'global',
+    label: t('memory_global_label'),
+    folderPath: '',
+    isGlobal: true,
+  });
 
-  const persist = async ({silent = false} = {}) => {
+  let activeTabKey = scopeKey === 'global'
+    ? 'global'
+    : (tabs.find(tb => tb.scopeKey === scopeKey)?.scopeKey || tabs[0].scopeKey);
+
+  const makeTabDraft = key => {
+    const existing = getMemoryScope(key);
+    return {
+      entries: Array.isArray(existing?.entries) ? existing.entries.map(e => ({...e})) : [],
+      deletedFiles: new Set(),
+      dirty: false,
+      searchQuery: '',
+      expandedIds: new Set(),
+      editingIdx: -1,
+      newTitle: '',
+      newDesc: '',
+      newBody: '',
+      newPinned: false,
+    };
+  };
+
+  const drafts = new Map();
+  const getDraft = key => {
+    if (!drafts.has(key)) drafts.set(key, makeTabDraft(key));
+    return drafts.get(key);
+  };
+  for (const tb of tabs) drafts.set(tb.scopeKey, makeTabDraft(tb.scopeKey));
+
+  const persistAll = async ({silent = false} = {}) => {
     if (typeof window.geminiLinuxFolders?.saveMemoryScope !== 'function') {
       showToast(t('bridge_unavailable'));
       return false;
     }
-    try {
-      const res = await window.geminiLinuxFolders.saveMemoryScope({
-        scopeKey,
-        label,
-        folderPath,
-        notes: draftNotes,
-        entries: draftEntries,
-        deletedFiles: [...deletedFiles],
-      });
-      if (res && res.ok) {
-        deletedFiles.clear();
-        state.memory = {
-          autoInjectOnFirstMessage: res.autoInjectOnFirstMessage !== false,
-          bmRoot: typeof res.bmRoot === 'string' ? res.bmRoot : state.memory.bmRoot,
-          bmProject: typeof res.bmProject === 'string' && res.bmProject ? res.bmProject : state.memory.bmProject,
-          scopes: res.scopes && typeof res.scopes === 'object' ? res.scopes : {},
-          scopeMeta: res.scopeMeta && typeof res.scopeMeta === 'object' ? res.scopeMeta : state.memory.scopeMeta,
-        };
-        scheduleRender(0);
-        if (!silent) showToast(t('memory_saved_toast', label));
-        return true;
+    const dirtyTabs = tabs.filter(tb => getDraft(tb.scopeKey).dirty);
+    const toSave = dirtyTabs.length > 0 ? dirtyTabs : [tabs.find(tb => tb.scopeKey === activeTabKey) || tabs[0]];
+    const savedLabels = [];
+    for (const tb of toSave) {
+      const dr = getDraft(tb.scopeKey);
+      try {
+        const res = await window.geminiLinuxFolders.saveMemoryScope({
+          scopeKey: tb.scopeKey,
+          label: tb.label,
+          folderPath: tb.folderPath,
+          entries: dr.entries,
+          deletedFiles: [...dr.deletedFiles],
+        });
+        if (!res || !res.ok) {
+          showToast(t('memory_save_failed', res?.error || 'unknown'));
+          return false;
+        }
+        dr.deletedFiles.clear();
+        dr.dirty = false;
+        applyMemoryStateResponse(res);
+        savedLabels.push(tb.label);
+      } catch (err) {
+        showToast(t('memory_save_failed', err?.message || err));
+        return false;
       }
-      showToast(t('memory_save_failed', res?.error || 'unknown'));
-      return false;
-    } catch (err) {
-      showToast(t('memory_save_failed', err?.message || err));
-      return false;
     }
+    scheduleRender(0);
+    if (!silent && savedLabels.length > 0) {
+      showToast(t('memory_saved_toast', savedLabels.join(', ')));
+    }
+    return true;
   };
 
   const renderMemDialog = () => {
+    const activeTab = tabs.find(tb => tb.scopeKey === activeTabKey) || tabs[0];
+    const dr = getDraft(activeTab.scopeKey);
+    const scopeInfo = state.memory?.scopeMeta?.[activeTab.scopeKey] || getMemoryScope(activeTab.scopeKey) || {};
+    const diskMemDir = scopeInfo.memoryDir || state.memory.memoryRoot || '';
+
     modalEl.textContent = '';
     const dialog = document.createElement('div');
     dialog.className = 'gcf-dialog gcf-dialog-wide';
+    dialog.addEventListener('keydown', ev => {
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 's') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        persistAll().then(ok => {
+          if (ok) closeModal();
+        });
+      }
+    });
 
-    const scopeInfo = state.memory?.scopeMeta?.[scopeKey] || getMemoryScope(scopeKey) || {};
-    const bmDir = scopeInfo.bmDirectory || `projects/${baseDirName(folderPath || label)}`;
-    const diskMemDir = scopeInfo.memoryDir || '';
-
+    // Header row
     const hdrRow = document.createElement('div');
     hdrRow.className = 'gcf-dialog-hdr';
     const h = document.createElement('h3');
     h.className = 'gcf-dialog-title';
-    h.textContent = t('memory_modal_title', label);
+    h.textContent = t('memory_modal_title', activeTab.label);
     hdrRow.appendChild(h);
 
     const hdrBtns = document.createElement('div');
     hdrBtns.style.display = 'flex';
     hdrBtns.style.gap = '6px';
 
-    if (window.geminiLinuxFolders?.openInFileManager && (diskMemDir || state.memory.bmRoot)) {
+    if (window.geminiLinuxFolders?.openInFileManager && diskMemDir) {
       const openDirBtn = document.createElement('button');
       openDirBtn.type = 'button';
       openDirBtn.className = 'gcf-btn';
       openDirBtn.textContent = t('memory_btn_open_dir');
       openDirBtn.addEventListener('click', async () => {
-        const targetDir = diskMemDir || state.memory.bmRoot;
-        const r = await window.geminiLinuxFolders.openInFileManager(targetDir);
-        if (!r?.ok && state.memory.bmRoot && targetDir !== state.memory.bmRoot) {
-          await window.geminiLinuxFolders.openInFileManager(state.memory.bmRoot);
+        const r = await window.geminiLinuxFolders.openInFileManager(diskMemDir);
+        if (!r?.ok && state.memory.memoryRoot && diskMemDir !== state.memory.memoryRoot) {
+          await window.geminiLinuxFolders.openInFileManager(state.memory.memoryRoot);
         }
       });
       hdrBtns.appendChild(openDirBtn);
@@ -2201,53 +2533,137 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
     refreshBtn.textContent = t('memory_btn_refresh');
     refreshBtn.addEventListener('click', async () => {
       await refreshMemoryState();
-      const latest = getMemoryScope(scopeKey);
-      draftNotes = latest?.notes || '';
-      draftEntries = Array.isArray(latest?.entries) ? latest.entries.map(e => ({...e})) : [];
-      deletedFiles.clear();
+      drafts.set(activeTab.scopeKey, makeTabDraft(activeTab.scopeKey));
       renderMemDialog();
     });
     hdrBtns.appendChild(refreshBtn);
     hdrRow.appendChild(hdrBtns);
     dialog.appendChild(hdrRow);
 
+    // Tab bar (Project <-> Global)
+    const tabRow = document.createElement('div');
+    tabRow.className = 'gcf-mem-tabs';
+    for (const tb of tabs) {
+      const tbDraft = getDraft(tb.scopeKey);
+      const tabBtn = document.createElement('button');
+      tabBtn.type = 'button';
+      tabBtn.className = 'gcf-mem-tab' + (tb.scopeKey === activeTab.scopeKey ? ' gcf-active' : '');
+      tabBtn.textContent = tb.isGlobal
+        ? t('memory_tab_global', tbDraft.entries.length)
+        : t('memory_tab_project', tb.label, tbDraft.entries.length);
+      tabBtn.title = tb.folderPath || tb.label;
+      tabBtn.addEventListener('click', () => {
+        activeTabKey = tb.scopeKey;
+        renderMemDialog();
+      });
+      tabRow.appendChild(tabBtn);
+    }
+    dialog.appendChild(tabRow);
+
     const sub = document.createElement('div');
     sub.className = 'gcf-dialog-hint';
-    sub.textContent = t('memory_modal_subtitle', bmDir);
+    sub.textContent = t('memory_modal_subtitle');
     dialog.appendChild(sub);
 
-    // Free-form Markdown notes
-    const notesLbl = document.createElement('div');
-    notesLbl.className = 'gcf-mem-label';
-    notesLbl.textContent = t('memory_notes_label');
-    dialog.appendChild(notesLbl);
+    // Git root sharing pill
+    if (!activeTab.isGlobal && scopeInfo.sharedWithGitRoot && scopeInfo.canonicalRoot) {
+      const gitBanner = document.createElement('div');
+      gitBanner.className = 'gcf-mem-banner';
+      gitBanner.textContent = t('memory_git_root_shared', scopeInfo.canonicalRoot);
+      dialog.appendChild(gitBanner);
+    }
 
-    const notesArea = document.createElement('textarea');
-    notesArea.className = 'gcf-mem-textarea';
-    notesArea.placeholder = t('memory_notes_placeholder');
-    notesArea.value = draftNotes;
-    notesArea.addEventListener('input', () => {
-      draftNotes = notesArea.value;
+    // Optional one-click legacy basic-memory import banner
+    const legacyCnt = Number(scopeInfo.legacyBasicMemoryCount || 0);
+    if (!activeTab.isGlobal && legacyCnt > 0 && typeof window.geminiLinuxFolders?.importLegacyMemory === 'function') {
+      const legacyBar = document.createElement('div');
+      legacyBar.className = 'gcf-mem-banner';
+      const legacyText = document.createElement('span');
+      legacyText.textContent = t('memory_legacy_banner', legacyCnt);
+      const importBtn = document.createElement('button');
+      importBtn.type = 'button';
+      importBtn.className = 'gcf-btn';
+      importBtn.textContent = t('memory_btn_import_legacy');
+      importBtn.addEventListener('click', async () => {
+        try {
+          const res = await window.geminiLinuxFolders.importLegacyMemory({
+            scopeKey: activeTab.scopeKey,
+            label: activeTab.label,
+          });
+          if (res && res.ok) {
+            if (res.state) applyMemoryStateResponse(res.state);
+            drafts.set(activeTab.scopeKey, makeTabDraft(activeTab.scopeKey));
+            scheduleRender(0);
+            showToast(res.importedCount > 0 ? t('memory_import_done_toast', res.importedCount) : t('memory_import_none_toast'));
+            renderMemDialog();
+          }
+        } catch {}
+      });
+      legacyBar.appendChild(legacyText);
+      legacyBar.appendChild(importBtn);
+      dialog.appendChild(legacyBar);
+    }
+
+    // Search + entry count row
+    const searchRow = document.createElement('div');
+    searchRow.className = 'gcf-mem-search-row';
+    const searchInput = document.createElement('input');
+    searchInput.type = 'text';
+    searchInput.className = 'gcf-dialog-input';
+    searchInput.placeholder = t('memory_search_ph');
+    searchInput.value = dr.searchQuery;
+    searchInput.addEventListener('input', () => {
+      dr.searchQuery = searchInput.value;
+      renderEntryList();
     });
-    dialog.appendChild(notesArea);
+    searchRow.appendChild(searchInput);
+    dialog.appendChild(searchRow);
 
-    // Structured entries
     const entriesLbl = document.createElement('div');
     entriesLbl.className = 'gcf-mem-label';
-    entriesLbl.textContent = t('memory_entries_label', draftEntries.length);
+    entriesLbl.textContent = t('memory_entries_label', dr.entries.length);
     dialog.appendChild(entriesLbl);
 
     const listWrap = document.createElement('div');
     listWrap.className = 'gcf-mem-list';
-    if (draftEntries.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'gcf-dialog-hint';
-      empty.textContent = t('memory_entries_empty');
-      listWrap.appendChild(empty);
-    } else {
-      draftEntries.forEach((item, idx) => {
+
+    const renderEntryList = () => {
+      listWrap.textContent = '';
+      const q = dr.searchQuery.trim().toLowerCase();
+      const sortedIndices = dr.entries
+        .map((item, idx) => ({item, idx}))
+        .sort((a, b) => {
+          if (Boolean(a.item.pinned) !== Boolean(b.item.pinned)) return a.item.pinned ? -1 : 1;
+          return (b.item.updatedAt || 0) - (a.item.updatedAt || 0);
+        });
+
+      const visible = q
+        ? sortedIndices.filter(({item}) => {
+            const hay = `${item.id || ''}\n${item.title || ''}\n${item.description || ''}\n${item.content || ''}`.toLowerCase();
+            return hay.includes(q);
+          })
+        : sortedIndices;
+
+      if (dr.entries.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'gcf-dialog-hint';
+        empty.textContent = t('memory_entries_empty');
+        listWrap.appendChild(empty);
+        return;
+      }
+      if (visible.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'gcf-dialog-hint';
+        empty.textContent = t('memory_entries_no_match');
+        listWrap.appendChild(empty);
+        return;
+      }
+
+      for (const {item, idx} of visible) {
         const card = document.createElement('div');
-        card.className = 'gcf-mem-card';
+        card.className = 'gcf-mem-card' +
+          (item.pinned ? ' gcf-pinned' : '') +
+          (dr.editingIdx === idx ? ' gcf-editing' : '');
 
         const cardHdr = document.createElement('div');
         cardHdr.className = 'gcf-mem-card-hdr';
@@ -2258,10 +2674,69 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
         titleEl.title = item.title;
         cardHdr.appendChild(titleEl);
 
+        if (item.id && !String(item.id).startsWith('mem_')) {
+          const idBadge = document.createElement('span');
+          idBadge.className = 'gcf-mem-id';
+          idBadge.textContent = `[${item.id}]`;
+          idBadge.title = item.id;
+          cardHdr.appendChild(idBadge);
+        }
+
+        if (item.pinned) {
+          const pinBadge = document.createElement('span');
+          pinBadge.className = 'gcf-mem-pin-badge';
+          pinBadge.textContent = t('memory_pinned_badge');
+          cardHdr.appendChild(pinBadge);
+        }
+
         const srcBadge = document.createElement('span');
         srcBadge.className = 'gcf-mem-src';
         srcBadge.textContent = item.source === 'assistant' ? t('memory_src_ai') : t('memory_src_user');
         cardHdr.appendChild(srcBadge);
+
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = 'gcf-icon-btn' + (item.pinned ? ' gcf-on gcf-accent' : '');
+        pinBtn.title = item.pinned ? t('memory_btn_unpin') : t('memory_btn_pin');
+        pinBtn.appendChild(makeSvgIcon(ICONS.pin, 13));
+        pinBtn.addEventListener('click', () => {
+          dr.entries[idx] = {...dr.entries[idx], pinned: !item.pinned};
+          dr.dirty = true;
+          renderEntryList();
+        });
+        cardHdr.appendChild(pinBtn);
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'gcf-icon-btn' + (dr.editingIdx === idx ? ' gcf-on gcf-accent' : '');
+        editBtn.title = t('memory_btn_edit_entry');
+        editBtn.appendChild(makeSvgIcon(ICONS.edit, 13));
+        editBtn.addEventListener('click', () => {
+          if (dr.editingIdx === idx) {
+            dr.editingIdx = -1;
+            dr.newTitle = '';
+            dr.newDesc = '';
+            dr.newBody = '';
+            dr.newPinned = false;
+          } else {
+            dr.editingIdx = idx;
+            dr.newTitle = item.title || '';
+            dr.newDesc = item.description || '';
+            dr.newBody = item.content || '';
+            dr.newPinned = item.pinned === true;
+          }
+          renderMemDialog();
+          if (dr.editingIdx === idx) {
+            trackTimeout(() => {
+              const ta = modalEl?.querySelector('.gcf-mem-entry-textarea');
+              if (ta) {
+                ta.focus();
+                ta.selectionStart = ta.selectionEnd = ta.value.length;
+              }
+            }, 15);
+          }
+        });
+        cardHdr.appendChild(editBtn);
 
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
@@ -2269,25 +2744,50 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
         delBtn.title = t('btn_remove_from_group');
         delBtn.appendChild(makeSvgIcon(ICONS.close, 13));
         delBtn.addEventListener('click', () => {
-          const [removed] = draftEntries.splice(idx, 1);
-          if (removed?.fileName) deletedFiles.add(removed.fileName);
+          const [removed] = dr.entries.splice(idx, 1);
+          if (removed?.fileName) dr.deletedFiles.add(removed.fileName);
+          else if (removed?.id && !String(removed.id).startsWith('mem_')) dr.deletedFiles.add(`${removed.id}.md`);
+          dr.dirty = true;
+          if (dr.editingIdx === idx) {
+            dr.editingIdx = -1;
+            dr.newTitle = '';
+            dr.newDesc = '';
+            dr.newBody = '';
+            dr.newPinned = false;
+          } else if (dr.editingIdx > idx) {
+            dr.editingIdx -= 1;
+          }
           renderMemDialog();
         });
         cardHdr.appendChild(delBtn);
-
         card.appendChild(cardHdr);
 
+        if (item.description && item.description !== item.title) {
+          const descEl = document.createElement('div');
+          descEl.className = 'gcf-mem-card-desc';
+          descEl.textContent = item.description;
+          card.appendChild(descEl);
+        }
+
+        const expandKey = item.id || `${idx}`;
         const bodyEl = document.createElement('div');
-        bodyEl.className = 'gcf-mem-card-body';
+        bodyEl.className = 'gcf-mem-card-body' + (dr.expandedIds.has(expandKey) ? ' gcf-expanded' : '');
         bodyEl.textContent = item.content;
+        bodyEl.addEventListener('click', () => {
+          if (dr.expandedIds.has(expandKey)) dr.expandedIds.delete(expandKey);
+          else dr.expandedIds.add(expandKey);
+          bodyEl.classList.toggle('gcf-expanded', dr.expandedIds.has(expandKey));
+        });
         card.appendChild(bodyEl);
 
         listWrap.appendChild(card);
-      });
-    }
+      }
+    };
+
+    renderEntryList();
     dialog.appendChild(listWrap);
 
-    // Quick add manual entry
+    // Quick add / inline edit box
     const addBox = document.createElement('div');
     addBox.className = 'gcf-mem-add-box';
 
@@ -2297,87 +2797,160 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
     titleInput.type = 'text';
     titleInput.className = 'gcf-dialog-input';
     titleInput.placeholder = t('memory_entry_title_ph');
-    titleInput.value = newTitle;
+    titleInput.value = dr.newTitle;
     titleInput.addEventListener('input', () => {
-      newTitle = titleInput.value;
+      dr.newTitle = titleInput.value;
     });
+
+    const isEditing = dr.editingIdx >= 0 && dr.editingIdx < dr.entries.length;
+    let cancelEditBtn = null;
+    if (isEditing) {
+      cancelEditBtn = document.createElement('button');
+      cancelEditBtn.type = 'button';
+      cancelEditBtn.className = 'gcf-btn';
+      cancelEditBtn.textContent = t('memory_btn_cancel_edit');
+      cancelEditBtn.addEventListener('click', () => {
+        dr.editingIdx = -1;
+        dr.newTitle = '';
+        dr.newDesc = '';
+        dr.newBody = '';
+        dr.newPinned = false;
+        renderMemDialog();
+      });
+    }
 
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
-    addBtn.className = 'gcf-btn';
-    addBtn.textContent = t('memory_btn_add_entry');
+    addBtn.className = 'gcf-btn' + (isEditing ? ' gcf-btn-primary' : '');
+    addBtn.textContent = isEditing ? t('memory_btn_update_entry') : t('memory_btn_add_entry');
 
-    const bodyInput = document.createElement('input');
-    bodyInput.type = 'text';
-    bodyInput.className = 'gcf-dialog-input';
-    bodyInput.placeholder = t('memory_entry_body_ph');
-    bodyInput.value = newBody;
-    bodyInput.addEventListener('input', () => {
-      newBody = bodyInput.value;
+    const descInput = document.createElement('input');
+    descInput.type = 'text';
+    descInput.className = 'gcf-dialog-input';
+    descInput.placeholder = t('memory_entry_desc_ph');
+    descInput.value = dr.newDesc;
+    descInput.addEventListener('input', () => {
+      dr.newDesc = descInput.value;
     });
 
+    const bodyInput = document.createElement('textarea');
+    bodyInput.className = 'gcf-mem-entry-textarea';
+    bodyInput.rows = 3;
+    bodyInput.placeholder = t('memory_entry_body_multi_ph');
+    bodyInput.value = dr.newBody;
+    bodyInput.addEventListener('input', () => {
+      dr.newBody = bodyInput.value;
+    });
+
+    const pinCheckRow = document.createElement('label');
+    pinCheckRow.className = 'gcf-check-row';
+    pinCheckRow.style.padding = '2px 4px';
+    const pinChk = document.createElement('input');
+    pinChk.type = 'checkbox';
+    pinChk.checked = dr.newPinned === true;
+    pinChk.addEventListener('change', () => {
+      dr.newPinned = pinChk.checked;
+    });
+    const pinLbl = document.createElement('span');
+    pinLbl.className = 'gcf-check-label';
+    pinLbl.textContent = t('memory_pin_checkbox');
+    pinCheckRow.appendChild(pinChk);
+    pinCheckRow.appendChild(pinLbl);
+
     const doAddEntry = () => {
-      const tt = newTitle.trim();
-      const bb = newBody.trim();
+      const tt = dr.newTitle.trim();
+      const bb = dr.newBody.trim();
       if (!tt || !bb) return;
+      const dd = dr.newDesc.trim() ||
+        bb.split('\n').map(l => l.trim().replace(/^[#>*•\-\s]+/, '')).find(Boolean)?.slice(0, 140) || tt;
       const now = Date.now();
-      const lower = tt.toLowerCase();
-      const hitIdx = draftEntries.findIndex(e => String(e.title || '').trim().toLowerCase() === lower);
-      if (hitIdx >= 0) {
-        if (draftEntries[hitIdx]?.fileName) deletedFiles.delete(draftEntries[hitIdx].fileName);
-        draftEntries[hitIdx] = {...draftEntries[hitIdx], title: tt, content: bb, source: 'user', updatedAt: now};
-      } else {
-        draftEntries.push({
-          id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      if (dr.editingIdx >= 0 && dr.editingIdx < dr.entries.length) {
+        if (dr.entries[dr.editingIdx]?.fileName) dr.deletedFiles.delete(dr.entries[dr.editingIdx].fileName);
+        dr.entries[dr.editingIdx] = {
+          ...dr.entries[dr.editingIdx],
           title: tt,
+          description: dd,
           content: bb,
+          pinned: dr.newPinned === true,
           source: 'user',
-          createdAt: now,
           updatedAt: now,
-        });
+        };
+      } else {
+        const lower = tt.toLowerCase();
+        const hitIdx = dr.entries.findIndex(e => String(e.title || '').trim().toLowerCase() === lower);
+        if (hitIdx >= 0) {
+          if (dr.entries[hitIdx]?.fileName) dr.deletedFiles.delete(dr.entries[hitIdx].fileName);
+          dr.entries[hitIdx] = {
+            ...dr.entries[hitIdx],
+            title: tt,
+            description: dd,
+            content: bb,
+            pinned: dr.newPinned === true,
+            source: 'user',
+            updatedAt: now,
+          };
+        } else {
+          dr.entries.push({
+            id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            title: tt,
+            description: dd,
+            content: bb,
+            pinned: dr.newPinned === true,
+            source: 'user',
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
       }
-      newTitle = '';
-      newBody = '';
+      dr.dirty = true;
+      dr.editingIdx = -1;
+      dr.newTitle = '';
+      dr.newDesc = '';
+      dr.newBody = '';
+      dr.newPinned = false;
       renderMemDialog();
     };
     addBtn.addEventListener('click', doAddEntry);
-    bodyInput.addEventListener('keydown', ev => {
-      if (ev.key === 'Enter') {
-        ev.preventDefault();
-        doAddEntry();
-      }
-    });
+    for (const inp of [titleInput, descInput, bodyInput]) {
+      inp.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+          ev.preventDefault();
+          doAddEntry();
+        }
+      });
+    }
 
     titleRow.appendChild(titleInput);
+    if (cancelEditBtn) titleRow.appendChild(cancelEditBtn);
     titleRow.appendChild(addBtn);
     addBox.appendChild(titleRow);
+    addBox.appendChild(descInput);
     addBox.appendChild(bodyInput);
+    addBox.appendChild(pinCheckRow);
     dialog.appendChild(addBox);
 
     // Footer with auto-inject toggle, summarize prompt helper, and save
     const footerWrap = document.createElement('div');
     footerWrap.className = 'gcf-mem-footer-wrap';
 
-    if (folderPath) {
-      const autoRow = document.createElement('label');
-      autoRow.className = 'gcf-check-row';
-      autoRow.style.padding = '2px 4px';
-      const autoChk = document.createElement('input');
-      autoChk.type = 'checkbox';
-      autoChk.checked = state.memory.autoInjectOnFirstMessage !== false;
-      autoChk.addEventListener('change', async () => {
-        state.memory.autoInjectOnFirstMessage = autoChk.checked;
-        try {
-          await window.geminiLinuxFolders?.setMemorySettings?.({autoInjectOnFirstMessage: autoChk.checked});
-        } catch {}
-      });
-      const autoSpan = document.createElement('span');
-      autoSpan.className = 'gcf-check-label';
-      autoSpan.textContent = t('memory_auto_inject');
-      autoRow.appendChild(autoChk);
-      autoRow.appendChild(autoSpan);
-      footerWrap.appendChild(autoRow);
-    }
+    const autoRow = document.createElement('label');
+    autoRow.className = 'gcf-check-row';
+    autoRow.style.padding = '2px 4px';
+    const autoChk = document.createElement('input');
+    autoChk.type = 'checkbox';
+    autoChk.checked = state.memory.autoInjectOnFirstMessage !== false;
+    autoChk.addEventListener('change', async () => {
+      state.memory.autoInjectOnFirstMessage = autoChk.checked;
+      try {
+        await window.geminiLinuxFolders?.setMemorySettings?.({autoInjectOnFirstMessage: autoChk.checked});
+      } catch {}
+    });
+    const autoSpan = document.createElement('span');
+    autoSpan.className = 'gcf-check-label';
+    autoSpan.textContent = t('memory_auto_inject');
+    autoRow.appendChild(autoChk);
+    autoRow.appendChild(autoSpan);
+    footerWrap.appendChild(autoRow);
 
     const btnRow = document.createElement('div');
     btnRow.className = 'gcf-mem-footer-row';
@@ -2392,7 +2965,9 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
         showToast(t('memory_no_input'));
         return;
       }
-      const promptText = `请提炼当前对话中值得长期保留的项目约定、架构结论或避坑要点（不要包含密钥或临时过程日志），调用 MCP 工具 \`basic-memory\` 的 \`bm_write\` 保存到目录 \`${bmDir}\` 下（project 使用默认项目 \`${state.memory.bmProject || 'main'}\`）。`;
+      const promptText = activeTab.isGlobal
+        ? '请提炼当前对话中适用于所有项目的个人偏好或通用工作约定（不要包含密钥或过程日志），调用内置 MCP `memory` 的 `remember`（layer: "global"）或 `update_memory` 保存。'
+        : '请提炼当前对话中值得长期保留的项目约定、架构结论或避坑要点（不要包含密钥或过程日志），调用内置 MCP `memory` 的 `remember`（layer: "project"）或 `update_memory` 保存。';
       closeModal();
       setEditorText(editor, promptText);
       showToast(t('memory_prompt_inserted'));
@@ -2413,7 +2988,11 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
     saveBtn.className = 'gcf-btn gcf-btn-primary';
     saveBtn.textContent = t('memory_btn_save');
     saveBtn.addEventListener('click', async () => {
-      const ok = await persist();
+      // Auto-commit pending text in the add/edit box if the user filled it out before clicking Save
+      if (dr.newTitle.trim() && dr.newBody.trim()) {
+        doAddEntry();
+      }
+      const ok = await persistAll();
       if (ok) closeModal();
     });
 
@@ -2431,7 +3010,7 @@ async function openProjectMemoryModal({scopeKey, label, folderPath = ''}) {
   modalEl.style.display = 'flex';
 }
 
-function openLocalFolderMenu(anchorEl, entry) {
+function openLocalFolderMenu(anchorEl, entry, point = null) {
   ensureStyleAndOverlays();
   popoverEl.textContent = '';
 
@@ -2500,10 +3079,10 @@ function openLocalFolderMenu(anchorEl, entry) {
     savePrefsPatch({hiddenLocal: [...set]});
   });
 
-  positionPopover(anchorEl);
+  positionPopover(anchorEl, point);
 }
 
-function openVirtualFolderMenu(anchorEl, entry) {
+function openVirtualFolderMenu(anchorEl, entry, point = null) {
   ensureStyleAndOverlays();
   popoverEl.textContent = '';
 
@@ -2567,7 +3146,7 @@ function openVirtualFolderMenu(anchorEl, entry) {
     savePrefsPatch({virtualFolders: next});
   }, true);
 
-  positionPopover(anchorEl);
+  positionPopover(anchorEl, point);
 }
 
 function renderChatRow(meta, activeCid, {virtualGroupId = ''} = {}) {
@@ -2650,6 +3229,17 @@ function render() {
 
   const actions = document.createElement('div');
   actions.className = 'gcf-section-actions';
+
+  const globalMemBtn = document.createElement('button');
+  globalMemBtn.type = 'button';
+  globalMemBtn.className = 'gcf-icon-btn' + (globalMemoryCount() > 0 ? ' gcf-accent' : '');
+  globalMemBtn.title = t('btn_open_memory');
+  globalMemBtn.appendChild(makeSvgIcon(ICONS.memory, 14));
+  globalMemBtn.addEventListener('click', ev => {
+    ev.stopPropagation();
+    openProjectMemoryModal({scopeKey: 'global'});
+  });
+  actions.appendChild(globalMemBtn);
 
   const searchBtn = document.createElement('button');
   searchBtn.type = 'button';
@@ -2805,13 +3395,15 @@ function render() {
         for (const entry of filteredLocal) {
           const defaultCollapsed = entry.isTmp || entry.chats.length === 0;
           const collapsed = isFolderCollapsed(entry.key, defaultCollapsed);
+          const containsActive = Boolean(collapsed && activeCid && entry.chats.some(c => c.chatId === activeCid));
           const block = document.createElement('div');
           block.className = 'gcf-folder-block';
 
           const row = document.createElement('div');
           row.className = 'gcf-folder-row' +
             (entry.pinned ? ' gcf-pinned' : '') +
-            (entry.hidden ? ' gcf-hidden-item' : '');
+            (entry.hidden ? ' gcf-hidden-item' : '') +
+            (containsActive ? ' gcf-has-active' : '');
           row.title = entry.dirPath;
 
           const chev = document.createElement('span');
@@ -2888,6 +3480,11 @@ function render() {
 
           row.appendChild(rowActions);
           row.addEventListener('click', () => toggleFolderCollapsed(entry.key, defaultCollapsed));
+          row.addEventListener('contextmenu', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openLocalFolderMenu(moreBtn, entry, {x: ev.clientX, y: ev.clientY});
+          });
           block.appendChild(row);
 
           if (!collapsed) {
@@ -2918,11 +3515,14 @@ function render() {
 
         for (const entry of filteredVirtual) {
           const collapsed = isFolderCollapsed(entry.key, false);
+          const containsActive = Boolean(collapsed && activeCid && entry.chats.some(c => c.chatId === activeCid));
           const block = document.createElement('div');
           block.className = 'gcf-folder-block';
 
           const row = document.createElement('div');
-          row.className = 'gcf-folder-row' + (entry.pinned ? ' gcf-pinned' : '');
+          row.className = 'gcf-folder-row' +
+            (entry.pinned ? ' gcf-pinned' : '') +
+            (containsActive ? ' gcf-has-active' : '');
           row.title = entry.name;
 
           const chev = document.createElement('span');
@@ -3009,6 +3609,11 @@ function render() {
 
           row.appendChild(rowActions);
           row.addEventListener('click', () => toggleFolderCollapsed(entry.key, false));
+          row.addEventListener('contextmenu', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openVirtualFolderMenu(moreBtn, entry, {x: ev.clientX, y: ev.clientY});
+          });
           block.appendChild(row);
 
           if (!collapsed) {
@@ -3085,6 +3690,24 @@ function onDocClick(ev) {
   }
 }
 
+function isAutocompletePopupOpen() {
+  const fmPopup = document.getElementById('gdu-file-mention-popup');
+  if (fmPopup && fmPopup.style.display && fmPopup.style.display !== 'none') {
+    return true;
+  }
+  if (!document.documentElement?.classList?.contains('gdu-fm-suppress-native')) {
+    const nativePanels = document.querySelectorAll(
+      '.cdk-overlay-container .mat-mdc-autocomplete-panel, .cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="menu"]'
+    );
+    for (const panel of nativePanels) {
+      if (!panel || !panel.isConnected) continue;
+      const rect = typeof panel.getBoundingClientRect === 'function' ? panel.getBoundingClientRect() : null;
+      if (rect && rect.width > 4 && rect.height > 4) return true;
+    }
+  }
+  return false;
+}
+
 function onDocKeyDown(ev) {
   if (ev.key === 'Escape') {
     closePopover();
@@ -3100,7 +3723,7 @@ function onDocKeyDown(ev) {
     !ev.isComposing
   ) {
     const editor = findMainChatEditor();
-    if (editor && (ev.target === editor || editor.contains(ev.target))) {
+    if (editor && (ev.target === editor || editor.contains(ev.target)) && !isAutocompletePopupOpen()) {
       maybeAutoInjectProjectMemory();
     }
   }
@@ -3201,7 +3824,15 @@ if (typeof window.geminiLinuxFolders?.onChanged === 'function') {
   } catch {}
 }
 
-hrefPollTimer = setInterval(checkHrefChange, 600);
+const hasNavigationApi = typeof window.navigation?.addEventListener === 'function';
+if (hasNavigationApi) {
+  window.navigation.addEventListener('currententrychange', checkHrefChange);
+  unsubscribers.push(() => {
+    try { window.navigation.removeEventListener('currententrychange', checkHrefChange); } catch {}
+  });
+} else {
+  hrefPollTimer = setInterval(checkHrefChange, 600);
+}
 startObservers();
 ensureMounted();
 refreshState();

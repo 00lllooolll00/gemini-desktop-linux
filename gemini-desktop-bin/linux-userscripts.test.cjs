@@ -992,7 +992,7 @@ function createMiniDomStub() {
     if (!rest) return false;
 
     const attrMatches = [];
-    rest = rest.replace(/\[([A-Za-z0-9_-]+)(?:([^*]?=)"([^"]*)")?\]/g, (_m, k, op, v) => {
+    rest = rest.replace(/\[([A-Za-z0-9_-]+)(?:([\^*]?=)"([^"]*)")?\]/g, (_m, k, op, v) => {
       attrMatches.push([k.trim(), op || '', v]);
       return '';
     });
@@ -1122,6 +1122,14 @@ function createMiniDomStub() {
           const s = getSet();
           for (const c of clss) s.delete(c);
           self.className = [...s].join(' ');
+        },
+        toggle: (cls, force) => {
+          const s = getSet();
+          const next = force === undefined ? !s.has(cls) : Boolean(force);
+          if (next) s.add(cls);
+          else s.delete(cls);
+          self.className = [...s].join(' ');
+          return next;
         },
       };
     }
@@ -3308,4 +3316,161 @@ test('built-in continue-in-new-task.js orders above export-chat, loads full hist
     assert.match(clipboardText, /Hello task/);
     assert.match(document.querySelector('#gdu-continue-task-toast')?.textContent || '', /copied 1 turns to clipboard/);
   }
+});
+
+test('chat-folders.js skips Enter project-memory auto-injection while @file popup is open and injects cleanly once closed', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'zh_CN';
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['chat-folders.js']});
+
+  const wc = makeVmWebContents('https://gemini.google.com/app');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+  const {document} = createMiniDomStub();
+  document.getElementById = id => document.querySelector(`#${id}`);
+  const h = (tag, attrs = {}, children = []) => {
+    const el = document.createElement(tag);
+    el.isConnected = true;
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    for (const c of children) {
+      el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    }
+    return el;
+  };
+  const editor = h('div', {class: 'ql-editor', contenteditable: 'true'}, ['@linux']);
+  editor.focus = () => {};
+  const fmPopup = h('div', {id: 'gdu-file-mention-popup'});
+  fmPopup.style.display = 'flex';
+  const chatsSec = h('expandable-section', {'data-test-id': 'chats-expandable-section'});
+  const sidenavContent = h('side-navigation-content', {}, [chatsSec]);
+  document.body.appendChild(sidenavContent);
+  document.body.appendChild(h('rich-textarea', {}, [editor]));
+  document.body.appendChild(fmPopup);
+
+  Object.assign(wc._ctx, {
+    document,
+    addEventListener() {},
+    removeEventListener() {},
+    clearInterval,
+    setInterval,
+    Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+    InputEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    location: {href: 'https://gemini.google.com/app', pathname: '/app'},
+    navigation: {addEventListener() {}, removeEventListener() {}},
+    getSelection: () => null,
+    geminiNative: {
+      async listConnectedFolders() {
+        return {mounted: ['/work/proj'], attached: ['/work/proj']};
+      },
+      onConnectedFoldersChanged: () => () => {},
+    },
+    geminiLinuxFolders: {
+      async getState() {
+        return {
+          ok: true,
+          mounted: ['/work/proj'],
+          byChat: {},
+          prefs: {aliases: {}, virtualFolders: [], chatIndex: {}},
+        };
+      },
+      async getMemoryState() {
+        return {
+          ok: true,
+          backend: 'kettu-markdown',
+          autoInjectOnFirstMessage: true,
+          memoryRoot: '/tmp/mem',
+          global: {
+            scopeKey: 'global',
+            layer: 'global',
+            label: 'Global',
+            entries: [
+              {
+                id: 'c-style',
+                title: 'C Style',
+                description: 'Prefer if (x) over != 0',
+                content: 'DETAILED_GLOBAL_BODY_MUST_NOT_BE_DUMPED',
+                pinned: true,
+              },
+            ],
+          },
+          scopes: {
+            'local:/work/proj': {
+              scopeKey: 'local:/work/proj',
+              layer: 'project',
+              label: 'proj',
+              projectKey: 'proj-12345678',
+              entries: [
+                {
+                  id: 'build-cmd',
+                  title: 'Build',
+                  description: 'Use make test before commit.',
+                  content: 'DETAILED_PROJECT_BODY_MUST_NOT_BE_DUMPED',
+                  pinned: false,
+                },
+              ],
+            },
+          },
+          scopeMeta: {
+            global: {layer: 'global', memoryDir: '/tmp/mem/global'},
+            'local:/work/proj': {layer: 'project', projectKey: 'proj-12345678', memoryDir: '/tmp/mem/projects/proj-12345678'},
+          },
+        };
+      },
+      onChanged: () => () => {},
+    },
+  });
+
+  await mgr.injectIntoWebContents(wc);
+  assert.equal(mgr.getState().scripts.find(s => s.filename === 'chat-folders.js').lastError, null);
+  await new Promise(r => setTimeout(r, 80));
+
+  const dispatchEnterOnEditor = () => {
+    const ev = {
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      target: editor,
+      preventDefault() {},
+      stopPropagation() {},
+    };
+    for (const fn of [...(document._listeners?.get('keydown') || [])]) {
+      fn(ev);
+    }
+  };
+
+  // While @file popup is open, pressing Enter must NOT mutate editor text with memory index
+  dispatchEnterOnEditor();
+  assert.equal(editor.textContent, '@linux');
+
+  // Once @file popup closes and user presses Enter to send message, compact thin index is prepended (without full bodies)
+  fmPopup.style.display = 'none';
+  editor.textContent = '请检查 @gemini-desktop-bin/linux.cjs ';
+  dispatchEnterOnEditor();
+  assert.match(editor.textContent, /\[Memory Index \| MCP: memory\]/);
+  assert.match(editor.textContent, /Project \(proj\):/);
+  assert.match(editor.textContent, /- \[build-cmd\] Build: Use make test before commit\./);
+  assert.match(editor.textContent, /Global:/);
+  assert.match(editor.textContent, /- \[c-style\] C Style: Prefer if \(x\) over != 0 \[pinned\]/);
+  assert.match(editor.textContent, /read_memory\(layer, id\)/);
+  assert.equal(editor.textContent.includes('DETAILED_PROJECT_BODY_MUST_NOT_BE_DUMPED'), false);
+  assert.equal(editor.textContent.includes('DETAILED_GLOBAL_BODY_MUST_NOT_BE_DUMPED'), false);
+  assert.match(editor.textContent, /请检查 @gemini-desktop-bin\/linux\.cjs/);
+
+  wc._window.__geminiUserscripts.cleanupAll();
 });

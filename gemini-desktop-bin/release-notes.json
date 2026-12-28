@@ -3,6 +3,85 @@
   "repoUrl": "https://github.com/00lllooolll00/gemini-desktop-linux",
   "releases": [
     {
+      "tag": "v1.28.7-4",
+      "version": "1.28.7",
+      "pkgrel": 4,
+      "previousTag": "v1.27.2-1",
+      "date": "2026-12-28",
+      "title": {
+        "zh_CN": "Kettu 风格内置跨会话记忆、窗口与脚本体验升级",
+        "zh_TW": "Kettu 風格內建跨對話記憶、視窗與腳本體驗升級",
+        "en": "Built-in Kettu-Style Cross-Session Memory & UX Improvements"
+      },
+      "summary": {
+        "zh_CN": "重构项目记忆为 Kettu 架构：零侵入集中存储（~/.local/share/gemini-desktop/memory/）、Git 仓库根目录自动归并、Go connector 原生内置 memory 虚拟 MCP、新对话首轮仅注入薄索引与全局/项目分层管理弹窗；并优化缩放快捷键、X11 托盘交互、@行号路径引用与内置脚本筛选。",
+        "zh_TW": "重構專案記憶為 Kettu 架構：零侵入集中儲存（~/.local/share/gemini-desktop/memory/）、Git 儲存庫根目錄自動歸併、Go connector 原生內建 memory 虛擬 MCP、新對話首輪僅注入薄索引與全域/專案分層管理彈窗；並最佳化縮放快捷鍵、X11 系統匣互動、@行號路徑引用與內建腳本篩選。",
+        "en": "Replaces external basic-memory coupling with a built-in Kettu-style memory system: zero-intrusion XDG Markdown storage, automatic Git root/worktree merging, native Go connector `memory` virtual MCP server, compact first-turn thin index injection, and Global/Project layered UI; plus zoom shortcuts, X11 tray refinements, `@file:line` mentions, and userscript filtering."
+      },
+      "highlights": [
+        {
+          "title": {
+            "zh_CN": "Go Connector 原生内置 memory 虚拟 MCP（零配置）",
+            "zh_TW": "Go Connector 原生內建 memory 虛擬 MCP（零設定）",
+            "en": "Built-in `memory` Virtual MCP Server in Go Connector"
+          },
+          "desc": {
+            "zh_CN": "无需外挂 basic-memory 或配置 mcp_config.json，直接暴露 remember / read_memory / list_memories / update_memory / forget_memory 五个工具，按当前会话绑定的目录自动归并至 Git 仓库根目录，并支持用户置顶防 AI 修改。",
+            "zh_TW": "無需外掛 basic-memory 或設定 mcp_config.json，直接提供 remember / read_memory / list_memories / update_memory / forget_memory 五個工具，依目前對話綁定目錄自動歸併至 Git 儲存庫根目錄，並支援使用者置頂防 AI 修改。",
+            "en": "Exposes remember, read_memory, list_memories, update_memory, and forget_memory with zero configuration, auto-resolves the active chat's Git repository root (including worktrees), and protects user-pinned entries from AI edits or deletion."
+          },
+          "location": {
+            "zh_CN": "左侧边栏 → 文件夹 → 记忆图标",
+            "zh_TW": "左側邊欄 → 資料夾 → 記憶圖示",
+            "en": "Left sidebar → Folders → Memory icon"
+          },
+          "target": {
+            "tab": "userscripts"
+          }
+        },
+        {
+          "title": {
+            "zh_CN": "首轮薄索引注入与全局/项目分层管理（chat-folders.js）",
+            "zh_TW": "首輪薄索引注入與全域/專案分層管理（chat-folders.js）",
+            "en": "Thin Index Injection & Global/Project Memory Modal (chat-folders.js)"
+          },
+          "desc": {
+            "zh_CN": "新对话首轮只注入紧凑索引表（标题与一句话摘要），不再截断污染正文，由 AI 按需调用 read_memory 读取详情；弹窗支持全局/项目 Tab 切换、搜索、置顶保护，以及旧版 basic-memory 笔记一键无损导入。",
+            "zh_TW": "新對話首輪僅注入精簡索引表（標題與一句話摘要），不再截斷污染正文，由 AI 按需呼叫 read_memory 讀取詳情；彈窗支援全域/專案分頁切換、搜尋、置頂保護，以及舊版 basic-memory 筆記一鍵無損匯入。",
+            "en": "New chats prepend only a compact thin index (title + one-line summary) so Gemini fetches full bodies on demand via read_memory; the modal adds Global/Project tabs, search, pin protection, and one-click lossless import from legacy basic-memory folders."
+          },
+          "location": {
+            "zh_CN": "设置 → 脚本 → 内置脚本（chat-folders.js）",
+            "zh_TW": "設定 → 腳本 → 內建腳本（chat-folders.js）",
+            "en": "Settings → Scripts → Built-in scripts (chat-folders.js)"
+          },
+          "target": {
+            "tab": "userscripts"
+          }
+        },
+        {
+          "title": {
+            "zh_CN": "窗口缩放快捷键、@行号路径引用与脚本体验优化",
+            "zh_TW": "視窗縮放快捷鍵、@行號路徑引用與腳本體驗最佳化",
+            "en": "Zoom Shortcuts, `@file:line` Mentions & Userscript Polish"
+          },
+          "desc": {
+            "zh_CN": "新增 Ctrl+=/Ctrl+-/Ctrl+0 缩放持久化与 X11 托盘点击显隐优化；@路径引用支持 :line / #Lline 与精确文件名提权；脚本设置页支持关键词筛选与启用计数，并优化轮次导航、用量条与默认模型的流式渲染性能。",
+            "zh_TW": "新增 Ctrl+=/Ctrl+-/Ctrl+0 縮放持久化與 X11 系統匣點擊顯隱最佳化；@路徑引用支援 :line / #Lline 與精確檔名提權；腳本設定頁支援關鍵字篩選與啟用計數，並最佳化輪次導覽、用量列與預設模型的串流渲染效能。",
+            "en": "Persists Ctrl+=/Ctrl+-/Ctrl+0 UI zoom and refines X11 tray toggle behavior; parses :line/#Lline suffixes with exact basename boosting in file-mention.js; adds search filtering to the Scripts settings tab and optimizes streaming updates across built-in scripts."
+          },
+          "location": {
+            "zh_CN": "桌面设置 → 通用 / 脚本",
+            "zh_TW": "桌面設定 → 一般 / 腳本",
+            "en": "Desktop Settings → General / Scripts"
+          },
+          "target": {
+            "tab": "userscripts"
+          }
+        }
+      ]
+    },
+    {
       "tag": "v1.28.7-1",
       "version": "1.28.7",
       "pkgrel": 1,
@@ -339,9 +418,9 @@
             "en": "14 Built-in Enhancement Scripts"
           },
           "desc": {
-            "zh_CN": "除全宽聊天（wide-chat.js）、导出对话（export-chat.js）、自动允许操作（auto-allow-actions.js，含远程计算机防误触）、默认 Tasks 模式（default-tasks-mode.js）、任务模式思考程度（task-thinking-level.js，@run-at document-start）与带记录新开任务（continue-in-new-task.js）外，本 fork 还内置项目文件夹与 basic-memory 项目记忆（chat-folders.js）、@文件路径模糊引用（file-mention.js）、默认模型（default-model.js）、用量条（usage-bar.js）、MCP 图片预览（mcp-image-preview.js）、对话轮次导航（turn-navigator.js）、自动滚动底部（auto-scroll-bottom.js）与长对话性能优化（perf-long-chat.js）。",
-            "zh_TW": "除全寬聊天（wide-chat.js）、匯出對話（export-chat.js）、自動允許操作（auto-allow-actions.js，含遠端電腦防誤觸）、預設 Tasks 模式（default-tasks-mode.js）、任務模式思考程度（task-thinking-level.js，@run-at document-start）與帶紀錄新開任務（continue-in-new-task.js）外，本 fork 亦內建專案資料夾與 basic-memory 專案記憶（chat-folders.js）、@檔案路徑模糊引用（file-mention.js）、預設模型（default-model.js）、用量列（usage-bar.js）、MCP 圖片預覽（mcp-image-preview.js）、對話輪次導覽（turn-navigator.js）、自動捲動底部（auto-scroll-bottom.js）與長對話效能最佳化（perf-long-chat.js）。",
-            "en": "Includes wide-chat.js, export-chat.js, auto-allow-actions.js (with remote computer guard), default-tasks-mode.js, task-thinking-level.js (@run-at document-start), and continue-in-new-task.js, plus fork-specific scripts: chat-folders.js (sidebar project folders & basic-memory project memory), file-mention.js (@ fuzzy file/folder mention), default-model.js, usage-bar.js, mcp-image-preview.js, turn-navigator.js, auto-scroll-bottom.js, and perf-long-chat.js."
+            "zh_CN": "除全宽聊天（wide-chat.js）、导出对话（export-chat.js）、自动允许操作（auto-allow-actions.js，含远程计算机防误触）、默认 Tasks 模式（default-tasks-mode.js）、任务模式思考程度（task-thinking-level.js，@run-at document-start）与带记录新开任务（continue-in-new-task.js）外，本 fork 还内置项目文件夹与 Kettu 风格跨会话记忆（chat-folders.js，配 Go 内置 memory MCP）、@文件路径模糊引用（file-mention.js）、默认模型（default-model.js）、用量条（usage-bar.js）、MCP 图片预览（mcp-image-preview.js）、对话轮次导航（turn-navigator.js）、自动滚动底部（auto-scroll-bottom.js）与长对话性能优化（perf-long-chat.js）。",
+            "zh_TW": "除全寬聊天（wide-chat.js）、匯出對話（export-chat.js）、自動允許操作（auto-allow-actions.js，含遠端電腦防誤觸）、預設 Tasks 模式（default-tasks-mode.js）、任務模式思考程度（task-thinking-level.js，@run-at document-start）與帶紀錄新開任務（continue-in-new-task.js）外，本 fork 亦內建專案資料夾與 Kettu 風格跨對話記憶（chat-folders.js，配 Go 內建 memory MCP）、@檔案路徑模糊引用（file-mention.js）、預設模型（default-model.js）、用量列（usage-bar.js）、MCP 圖片預覽（mcp-image-preview.js）、對話輪次導覽（turn-navigator.js）、自動捲動底部（auto-scroll-bottom.js）與長對話效能最佳化（perf-long-chat.js）。",
+            "en": "Includes wide-chat.js, export-chat.js, auto-allow-actions.js (with remote computer guard), default-tasks-mode.js, task-thinking-level.js (@run-at document-start), and continue-in-new-task.js, plus fork-specific scripts: chat-folders.js (sidebar project folders & built-in Kettu-style cross-session memory), file-mention.js (@ fuzzy file/folder mention), default-model.js, usage-bar.js, mcp-image-preview.js, turn-navigator.js, auto-scroll-bottom.js, and perf-long-chat.js."
           },
           "location": {
             "zh_CN": "设置 → 脚本 → 内置脚本",

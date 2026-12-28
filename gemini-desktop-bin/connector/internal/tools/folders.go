@@ -832,6 +832,34 @@ func (s *FolderStore) ChatFolders(acct, chat string) []string {
 	return dirs
 }
 
+// AttachedFoldersForChat returns explicitly attached folders for chat, trying both
+// the raw chat ID and toggling the "c_" prefix for connector/web ID alignment.
+func (s *FolderStore) AttachedFoldersForChat(acct, chat string) []string {
+	chat = strings.TrimSpace(chat)
+	if chat == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if acct == "" {
+		acct = s.activeAccount
+	}
+	a := s.ensureAccountLocked(acct)
+	if list := a.ByChat[chat]; len(list) > 0 {
+		return append([]string(nil), list...)
+	}
+	var alt string
+	if strings.HasPrefix(chat, "c_") {
+		alt = chat[2:]
+	} else {
+		alt = "c_" + chat
+	}
+	if list := a.ByChat[alt]; len(list) > 0 {
+		return append([]string(nil), list...)
+	}
+	return nil
+}
+
 // AuthorizePath verifies rawPath is free of traversal and sits inside an authorized folder for chat
 // (or the chat's own task scratch directory). Relative paths resolve against the first chat folder.
 func (s *FolderStore) AuthorizePath(acct, chat, rawPath string) (string, error) {

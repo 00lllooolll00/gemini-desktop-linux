@@ -147,6 +147,7 @@ type McpManager struct {
 
 	mu                sync.Mutex
 	attachments       *AttachmentManager
+	memory            *MemoryStore
 	hasLoaded         bool
 	lastExists        bool
 	lastMod           time.Time
@@ -155,6 +156,7 @@ type McpManager struct {
 	lastOverrideMod   time.Time
 	lastOverrideSize  int64
 	servers           map[string]McpServerConfig
+	overrides         map[string]McpServerOverride
 	clients           map[mcpClientKey]*mcpClientEntry
 	idleTTL           time.Duration
 	idleTimers        map[string]*time.Timer
@@ -305,6 +307,51 @@ func (m *McpManager) SetAttachments(attachments *AttachmentManager) {
 	m.mu.Lock()
 	m.attachments = attachments
 	m.mu.Unlock()
+}
+
+// SetMemoryStore attaches the built-in Kettu-style MemoryStore as virtual MCP server "memory".
+func (m *McpManager) SetMemoryStore(store *MemoryStore) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.memory = store
+	m.mu.Unlock()
+}
+
+func (m *McpManager) getMemoryStore() *MemoryStore {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	store := m.memory
+	m.mu.Unlock()
+	return store
+}
+
+func (m *McpManager) isBuiltinMemoryDisabled() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	ovPath := m.overridesPath
+	cached := m.overrides
+	loaded := m.hasLoaded
+	m.mu.Unlock()
+	if loaded && cached != nil {
+		if ov, ok := cached[MemoryServerName]; ok && ov.Disabled != nil && *ov.Disabled {
+			return true
+		}
+		return false
+	}
+	if ovPath != "" {
+		if overrides, err := loadMcpOverridesFile(ovPath); err == nil {
+			if ov, ok := overrides[MemoryServerName]; ok && ov.Disabled != nil && *ov.Disabled {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *McpManager) getAttachments() *AttachmentManager {
@@ -474,6 +521,11 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 			m.lastOverrideMod = ovMod
 			m.lastOverrideSize = ovSize
 			m.servers = make(map[string]McpServerConfig)
+			if overrides, ovErr := loadMcpOverridesFile(m.overridesPath); ovErr == nil {
+				m.overrides = overrides
+			} else {
+				m.overrides = nil
+			}
 			closeMcpClientsAsync(toClose)
 			return map[string]McpServerConfig{}
 		}
@@ -544,6 +596,7 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 	m.lastOverrideExist = ovExist
 	m.lastOverrideMod = ovMod
 	m.lastOverrideSize = ovSize
+	m.overrides = overrides
 
 	var toClose []*mcpClient
 	for k, ent := range m.clients {
@@ -753,7 +806,7 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 	serversCfg := m.reloadConfig()
 	serverFilter = strings.TrimSpace(serverFilter)
 
-	names := make([]string, 0, len(serversCfg))
+	names := make([]string, 0, len(serversCfg)+1)
 	for name, srv := range serversCfg {
 		if srv.Disabled {
 			continue
@@ -763,6 +816,14 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 		}
 		names = append(names, name)
 	}
+
+	memStore := m.getMemoryStore()
+	_, hasExternalMemory := serversCfg[MemoryServerName]
+	includeBuiltinMemory := memStore != nil && !hasExternalMemory && !m.isBuiltinMemoryDisabled() &&
+		(serverFilter == "" || serverFilter == MemoryServerName)
+	if includeBuiltinMemory {
+		names = append(names, MemoryServerName)
+	}
 	sort.Strings(names)
 
 	if len(names) == 0 {
@@ -770,6 +831,9 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 	}
 
 	listOne := func(name string) map[string]any {
+		if includeBuiltinMemory && name == MemoryServerName {
+			return memStore.ServerEntry()
+		}
 		srv := serversCfg[name]
 		entry := map[string]any{
 			"name":  name,
@@ -900,11 +964,26 @@ func enforceListMcpBudget(entries []map[string]any, maxBytes int) {
 // ExecuteTool implements upstream ExecuteMcpTool: returns {"server", "tool", "output"}
 // (plus any multimodal Attachments) or SoftError.
 func (m *McpManager) ExecuteTool(ctx context.Context, chatID, serverName, toolName string, args map[string]any, destructiveHint bool) ToolResult {
+	return m.ExecuteToolWithExecContext(ctx, ExecContext{ChatID: chatID}, serverName, toolName, args, destructiveHint)
+}
+
+// ExecuteToolWithExecContext executes an MCP tool with full ExecContext (AccountKey + ChatID),
+// handling built-in virtual MCP servers (such as "memory") as well as configured external servers.
+func (m *McpManager) ExecuteToolWithExecContext(ctx context.Context, execCtx ExecContext, serverName, toolName string, args map[string]any, destructiveHint bool) ToolResult {
 	serversCfg := m.reloadConfig()
+	if serverName == MemoryServerName {
+		if _, hasExternal := serversCfg[MemoryServerName]; !hasExternal {
+			if memStore := m.getMemoryStore(); memStore != nil && !m.isBuiltinMemoryDisabled() {
+				m.log.Printf("[McpTools] Calling built-in memory tool '%s' (chat '%s')", toolName, normalizeChatKey(execCtx.ChatID))
+				return memStore.ExecuteTool(ctx, execCtx, toolName, args)
+			}
+		}
+	}
 	srv, ok := serversCfg[serverName]
 	if !ok || srv.Disabled {
 		return SoftError("Unknown MCP server: '%s'. Use list_mcp to see available servers.", serverName)
 	}
+	chatID := execCtx.ChatID
 
 	upstreamToolName := resolveUpstreamMcpToolName(toolName, srv.ToolPrefix)
 	if isMcpToolExcluded(upstreamToolName, srv.ExcludeTools) {
