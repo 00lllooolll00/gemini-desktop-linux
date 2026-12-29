@@ -3,6 +3,81 @@
   "repoUrl": "https://github.com/00lllooolll00/gemini-desktop-linux",
   "releases": [
     {
+      "tag": "v1.30.5-3",
+      "version": "1.30.5",
+      "pkgrel": 3,
+      "previousTag": "v1.30.5-2",
+      "date": "2026-12-29",
+      "title": {
+        "zh_CN": "新增 /btw 右侧分屏旁路提问抽屉（临时对话 + 自动携带主对话上下文）",
+        "zh_TW": "新增 /btw 右側分割畫面旁路提問抽屜（臨時對話 + 自動攜帶主對話上下文）",
+        "en": "New /btw Side-Question Split Drawer (Temporary Chat with Main Context)"
+      },
+      "summary": {
+        "zh_CN": "新增 /btw 旁路提问能力：在主对话输入框输入 /btw <问题>、按 Alt+B 或点击 ✦ BTW 按钮，即可在主窗口右侧打开原生分屏的临时对话抽屉进行多轮旁路追问，完全不打断、不污染主会话路线；首次提问默认自动携带当前主对话最近上下文（可一键开关），并支持抽屉宽度切换、一键新开旁路与收起后 10 分钟空闲自动回收内存。",
+        "zh_TW": "新增 /btw 旁路提問能力：在主對話輸入框輸入 /btw <問題>、按 Alt+B 或點擊 ✦ BTW 按鈕，即可在主視窗右側開啟原生分割畫面的臨時對話抽屜進行多輪旁路追問，完全不打斷、不污染主對話路線；首次提問預設自動攜帶目前主對話最近上下文（可一鍵開關），並支援抽屜寬度切換、一鍵新開旁路與收合後 10 分鐘閒置自動回收記憶體。",
+        "en": "Adds a /btw side-question split-pane drawer powered by a dedicated right-hand WebContentsView in Gemini Temporary Chat mode. Type /btw <question> in the main composer, press Alt+B, or click ✦ BTW to ask side questions without interrupting or polluting the main conversation; automatically attaches recent read-only main chat context on the first turn (toggleable), supports multi-turn follow-ups, drawer width cycling, one-click reset, and automatic 10-minute idle memory teardown."
+      },
+      "highlights": [
+        {
+          "title": {
+            "zh_CN": "原生右侧分屏抽屉（linux-btw.cjs）与 Gemini 临时对话隔离",
+            "zh_TW": "原生右側分割畫面抽屜（linux-btw.cjs）與 Gemini 臨時對話隔離",
+            "en": "Native Right-Side Split Drawer (linux-btw.cjs) with Temporary Chat"
+          },
+          "desc": {
+            "zh_CN": "复用当前登录账号与会话（零 API Key），打开时自动与主视图原生分屏并排对照，自动尝试切换 Gemini 原生临时对话（不污染侧边栏历史列表）；顶栏支持切换「携带上下文 / 独立旁路」、一键新开旁路、按当前窗口宽度动态切换抽屉宽度（↔）以及关闭（× / Alt+B / 空框 Esc），收起空闲 10 分钟自动销毁渲染进程释放内存。",
+            "zh_TW": "複用目前登入帳號與工作階段（零 API Key），開啟時自動與主檢視原生分割畫面並排對照，自動嘗試切換 Gemini 原生臨時對話（不污染側邊欄歷史列表）；頂列支援切換「攜帶上下文 / 獨立旁路」、一鍵新開旁路、依目前視窗寬度動態切換抽屜寬度（↔）以及關閉（× / Alt+B / 空框 Esc），收合閒置 10 分鐘自動銷毀渲染程序釋放記憶體。",
+            "en": "Reuses your existing Gemini web session with zero extra API keys, docks cleanly side-by-side with the main view, and automatically activates Gemini Temporary Chat so side questions stay out of sidebar history. Includes toolbar controls for context toggle, fresh side chat reset, adaptive drawer width cycling (↔), and close (× / Alt+B / Esc), plus automatic 10-minute idle teardown after closing."
+          },
+          "location": {
+            "zh_CN": "主窗口快捷键 Alt+B / 右侧抽屉顶栏",
+            "zh_TW": "主視窗快捷鍵 Alt+B / 右側抽屜頂列",
+            "en": "Main window Alt+B / Right-side BTW toolbar"
+          },
+          "target": {
+            "tab": "userscripts",
+            "elementId": "userscripts-builtin-list"
+          }
+        },
+        {
+          "title": {
+            "zh_CN": "内置脚本：BTW 旁路提问（btw-side-chat.js）与 /btw 命令拦截",
+            "zh_TW": "內建腳本：BTW 旁路提問（btw-side-chat.js）與 /btw 命令攔截",
+            "en": "Built-in Script: BTW Side Question (btw-side-chat.js) & /btw Interception"
+          },
+          "desc": {
+            "zh_CN": "在主输入框输入 /btw <问题> 时弹出模式提示条，回车或点发送会在捕获阶段拦截并清空主输入框，复用共享会话序列化器提取最近上下文（自动排除思考过程与失效 blob: 图库）发往右侧抽屉；同一主对话下的后续追问直接多轮延续，切到新对话时自动刷新旁路上下文；并在输入框旁提供 ✦ BTW 快捷按钮（Shift+单击新开旁路）。",
+            "zh_TW": "在主輸入框輸入 /btw <問題> 時彈出模式提示列，按 Enter 或點傳送會在擷取階段攔截並清空主輸入框，複用共享對話序列化器擷取最近上下文（自動排除思考過程與失效 blob: 圖庫）發往右側抽屜；同一主對話下的後續追問直接多輪延續，切到新對話時自動重新整理旁路上下文；並在輸入框旁提供 ✦ BTW 快捷按鈕（Shift+點擊新開旁路）。",
+            "en": "Shows a floating mode bar when typing /btw <question> in the main composer, intercepts Enter/Send in capture phase before Gemini or memory hooks fire, clears the main input, and forwards recent serialized context (excluding thoughts and dead blob: galleries) to the BTW drawer. Follow-ups stay multi-turn without duplicating context, switching main chats refreshes context automatically, and a ✦ BTW composer button toggles or Shift+Clicks to reset."
+          },
+          "location": {
+            "zh_CN": "设置 → 脚本 → 内置脚本",
+            "zh_TW": "設定 → 腳本 → 內建腳本",
+            "en": "Settings → Scripts → Built-in scripts"
+          },
+          "target": {
+            "tab": "userscripts",
+            "elementId": "userscripts-builtin-list"
+          }
+        }
+      ],
+      "notes": {
+        "zh_CN": [
+          "Alt+B 快捷键开箱即用；主输入框 /btw 命令拦截与 ✦ BTW 按钮请在「设置 → 脚本 → 内置脚本」中开启 btw-side-chat.js。",
+          "BTW 抽屉视图与主窗口脚本及 crashGuard 完全隔离，不会误注入主窗口脚本或触发崩溃保护。"
+        ],
+        "zh_TW": [
+          "Alt+B 快捷鍵開箱即用；主輸入框 /btw 命令攔截與 ✦ BTW 按鈕請在「設定 → 腳本 → 內建腳本」中開啟 btw-side-chat.js。",
+          "BTW 抽屜檢視與主視窗腳本及 crashGuard 完全隔離，不會誤注入主視窗腳本或觸發當機保護。"
+        ],
+        "en": [
+          "Alt+B works out of the box; enable btw-side-chat.js in Settings → Scripts → Built-in scripts for /btw composer interception and the ✦ BTW button.",
+          "The BTW drawer WebContentsView is isolated from main-window userscripts and crashGuard."
+        ]
+      }
+    },
+    {
       "tag": "v1.30.5-2",
       "version": "1.30.5",
       "pkgrel": 2,
