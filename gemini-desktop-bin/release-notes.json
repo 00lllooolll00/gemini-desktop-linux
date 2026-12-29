@@ -3,6 +3,102 @@
   "repoUrl": "https://github.com/00lllooolll00/gemini-desktop-linux",
   "releases": [
     {
+      "tag": "v1.30.5-2",
+      "version": "1.30.5",
+      "pkgrel": 2,
+      "previousTag": "v1.30.5-1",
+      "date": "2026-12-29",
+      "title": {
+        "zh_CN": "虚拟分组独立记忆闭环、全栈内存/子进程泄漏治理与主进程模块化重构",
+        "zh_TW": "虛擬分組獨立記憶閉環、全端記憶體/子程序洩漏治理與主程序模組化重構",
+        "en": "Virtual Folder Memory Isolation, Full-Stack Leak Fixes & Main Process Modularization"
+      },
+      "summary": {
+        "zh_CN": "将默认 /tmp 沙盒与项目记忆作用域彻底解耦并打通无本地目录虚拟分组的独立记忆闭环；一次性修复 Wayland CUA、Session 交接、CDP、GrepSearch、隐藏 /usage 窗口、Python 抓屏与渲染层 Blob/DOM 等全部 P0/P1 内存与子进程泄漏及热路径同步读盘卡顿；将 12 个全局 DOM 观察器收敛为共享中枢、抽离共享会话序列化器并优化中文 IME 搜索与长对话滚动；将 linux.cjs 拆分为 4 个独立模块并清理重复旧版 OAuth 回环实现。",
+        "zh_TW": "將預設 /tmp 沙盒與專案記憶作用域徹底解耦並打通無本機目錄虛擬分組的獨立記憶閉環；一次性修復 Wayland CUA、Session 交接、CDP、GrepSearch、隱藏 /usage 視窗、Python 擷取與渲染層 Blob/DOM 等全部 P0/P1 記憶體與子程序洩漏及熱路徑同步讀盤卡頓；將 12 個全域 DOM 觀察器收斂為共享中樞、抽離共享對話序列化器並最佳化中文 IME 搜尋與長對話捲動；將 linux.cjs 拆分為 4 個獨立模組並清理重複舊版 OAuth 回環實作。",
+        "en": "Decouples the default /tmp sandbox from project memory and completes end-to-end virtual folder memory isolation; eliminates P0/P1 memory/subprocess leaks and hot-path sync I/O stalls across Go connector, Electron main process, Python capture, and renderer userscripts; converges 12 global DOM observers into one shared hub with a shared chat serializer, IME-safe folder search, and O(log N) turn navigation; and splits linux.cjs into 4 focused modules while removing duplicated legacy OAuth loopback code."
+      },
+      "highlights": [
+        {
+          "title": {
+            "zh_CN": "/tmp 记忆解耦与虚拟分组（Virtual Folder）独立记忆闭环",
+            "zh_TW": "/tmp 記憶解耦與虛擬分組（Virtual Folder）獨立記憶閉環",
+            "en": "/tmp Sandbox Isolation & Virtual Folder Independent Memory"
+          },
+          "desc": {
+            "zh_CN": "纯 /tmp 临时对话不再读写或串味项目记忆；在侧边栏虚拟分组点击 + 可直接以该分组启动新对话（命令仍借 /tmp 沙盒执行，零本地目录），首轮自动注入独立 groups/<slug> 记忆索引并同步落盘绑定，Go memory MCP 按「真实本地目录 > 虚拟分组 > 纯 /tmp」三级优先级严格隔离多账号。",
+            "zh_TW": "純 /tmp 臨時對話不再讀寫或串味專案記憶；在側邊欄虛擬分組點擊 + 可直接以該分組啟動新對話（命令仍借 /tmp 沙盒執行，零本機目錄），首輪自動注入獨立 groups/<slug> 記憶索引並同步落盤綁定，Go memory MCP 依「真實本機目錄 > 虛擬分組 > 純 /tmp」三級優先順序嚴格隔離多帳號。",
+            "en": "Ephemeral /tmp chats no longer pollute or inherit project memory. Clicking + on a sidebar virtual folder starts a new draft bound to its own groups/<slug> memory store while running commands in /tmp with zero local directories, backed by 3-tier priority resolution (local directory > virtual folder > /tmp) and strict multi-account isolation in the Go memory MCP."
+          },
+          "location": {
+            "zh_CN": "侧边栏 → 虚拟分组 → + / 记忆管理",
+            "zh_TW": "側邊欄 → 虛擬分組 → + / 記憶管理",
+            "en": "Sidebar → Virtual folders → + / Memory manager"
+          },
+          "target": {
+            "tab": "userscripts",
+            "elementId": "userscripts-builtin-list"
+          }
+        },
+        {
+          "title": {
+            "zh_CN": "Go Connector / Electron / Python 全栈 P0/P1 泄漏与卡顿修复",
+            "zh_TW": "Go Connector / Electron / Python 全端 P0/P1 洩漏與卡頓修復",
+            "en": "Full-Stack P0/P1 Memory, Subprocess & Hot-Path Fixes"
+          },
+          "desc": {
+            "zh_CN": "Wayland CUA 改为按需解码 JPEG 并在停止/空闲时回收 gst-launch 与 AT-SPI2 连接；Session 重连/交接持久保留 chatIDs 防止 MCP 孤儿进程；GrepSearch 流式限流截断、CDP 启用 targetDestroyed 清理、UDS IPC 并发抢占；修复隐藏 /usage 窗口守卫与 userscripts 跳过、fileIndexCache/抓屏缓存 LRU 回收、按键 F12 短路与 /tmp realpath 缓存、What's New 会话锁以及 Python 抓屏粘包/Portal 关闭/GstBus 堆积。",
+            "zh_TW": "Wayland CUA 改為按需解碼 JPEG 並在停止/閒置時回收 gst-launch 與 AT-SPI2 連線；Session 重連/交接持久保留 chatIDs 防止 MCP 孤兒程序；GrepSearch 串流限流截斷、CDP 啟用 targetDestroyed 清理、UDS IPC 並發搶占；修復隱藏 /usage 視窗守衛與 userscripts 略過、fileIndexCache/擷取快取 LRU 回收、按鍵 F12 短路與 /tmp realpath 快取、What's New 工作階段鎖以及 Python 擷取黏包/Portal 關閉/GstBus 堆積。",
+            "en": "Switches Wayland CUA to lazy JPEG decoding with stop/idle teardown for gst-launch and AT-SPI2; preserves SessionManager chatIDs across reconnects/handoffs to reap MCP child processes; adds streaming caps to GrepSearch, Target.setDiscoverTargets to CDP, and concurrent UDS IPC preemption; fixes hidden /usage window guards, bounded LRU caches, keypress/realpath/whats-new sync I/O stalls, and Python capture stdin buffering, Portal close, and GstBus flushing."
+          },
+          "location": {
+            "zh_CN": "设置 → Tasks / 隐私 → 窗口捕获",
+            "zh_TW": "設定 → Tasks / 隱私權 → 視窗擷取",
+            "en": "Settings → Tasks / Privacy → Window capture"
+          },
+          "target": {
+            "tab": "tasks",
+            "elementId": "computer-use-setting-item"
+          }
+        },
+        {
+          "title": {
+            "zh_CN": "12→1 共享 DOM 观察中枢、共享会话序列化器与主进程四模块拆分",
+            "zh_TW": "12→1 共享 DOM 觀察中樞、共享對話序列化器與主程序四模組拆分",
+            "en": "12-to-1 Shared DOM Observer Hub, Chat Serializer & Modular linux.cjs"
+          },
+          "desc": {
+            "zh_CN": "11 个内置脚本收敛至单一共享 MutationObserver / Route 中枢并自动过滤流式打字噪声，Preload 观察器收窄至 .cdk-overlay-container；export-chat 与 continue-in-new-task 共用按需加载的 linux-chat-serializer.js 并排除死链 blob: 图库；修复 mcp-image-preview 跨会话 Blob 释放、auto-allow-actions 后台轮询、file-mention 引用残留、chat-folders 中文 IME 搜索与 turn-navigator 二分滚动；将 linux.cjs 拆分为 linux-window/capture-mgr/workspace/memory.cjs 并清理重复旧版 OAuth 代码。",
+            "zh_TW": "11 個內建腳本收斂至單一共享 MutationObserver / Route 中樞並自動過濾串流打字雜訊，Preload 觀察器收窄至 .cdk-overlay-container；export-chat 與 continue-in-new-task 共用按需載入的 linux-chat-serializer.js 並排除死鏈 blob: 圖庫；修復 mcp-image-preview 跨對話 Blob 釋放、auto-allow-actions 背景輪詢、file-mention 引用殘留、chat-folders 中文 IME 搜尋與 turn-navigator 二分捲動；將 linux.cjs 拆分為 linux-window/capture-mgr/workspace/memory.cjs 並清理重複舊版 OAuth 程式碼。",
+            "en": "Converges 11 built-in userscripts onto one shared DOM/route hub with streaming-text filtering and scopes the preload observer to .cdk-overlay-container; deduplicates export-chat and continue-in-new-task via lazy linux-chat-serializer.js (excluding dead blob: galleries); fixes cross-chat blob URL revocation, detached DOM refs, CJK IME search preservation, and O(log N) turn scroll tracking; and splits linux.cjs into 4 modules while removing duplicated legacy OAuth loopback code."
+          },
+          "location": {
+            "zh_CN": "设置 → 脚本 → 内置脚本",
+            "zh_TW": "設定 → 腳本 → 內建腳本",
+            "en": "Settings → Scripts → Built-in scripts"
+          },
+          "target": {
+            "tab": "userscripts",
+            "elementId": "userscripts-builtin-list"
+          }
+        }
+      ],
+      "notes": {
+        "zh_CN": [
+          "同时包含 Spectacle/grim 合成屏幕共享源 ID 固定与抓屏期间列表缓存复用修复。",
+          "全套 119 项 Node 单测、18 项 Python 单测、7 个 Go 包单测与 Rust crate 校验全部通过。"
+        ],
+        "zh_TW": [
+          "同時包含 Spectacle/grim 合成螢幕共用來源 ID 固定與擷取期間列表快取複用修復。",
+          "全套 119 項 Node 單元測試、18 項 Python 單元測試、7 個 Go 套件單元測試與 Rust crate 校驗全部通過。"
+        ],
+        "en": [
+          "Also includes stable synthetic source IDs and in-flight list caching for Spectacle/grim screen sharing.",
+          "Verified across 119 Node tests, 18 Python tests, all 7 Go connector packages, and Rust cargo check."
+        ]
+      }
+    },
+    {
       "tag": "v1.30.5-1",
       "version": "1.30.5",
       "pkgrel": 1,
