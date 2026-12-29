@@ -52,12 +52,79 @@ type memoryScopeMetadata struct {
 	Folders       []string `json:"folders,omitempty"`
 }
 
+type chatFoldersConfigFile struct {
+	Version  int                               `json:"version"`
+	Accounts map[string]*chatFoldersConfigAcct `json:"accounts"`
+}
+
+type chatFoldersConfigAcct struct {
+	VirtualFolders []virtualFolderConfig `json:"virtualFolders"`
+}
+
+type virtualFolderConfig struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Pinned  bool     `json:"pinned"`
+	ChatIDs []string `json:"chatIds"`
+}
+
+type memoryScopeTarget struct {
+	Layer            string
+	CanonicalRoot    string
+	ProjectKey       string
+	VirtualGroupID   string
+	VirtualGroupName string
+	DirPath          string
+}
+
+func (t memoryScopeTarget) applyResponseMeta(res map[string]any) {
+	if t.CanonicalRoot != "" {
+		res["project_root"] = t.CanonicalRoot
+	}
+	if t.VirtualGroupID != "" {
+		res["virtual_group_id"] = t.VirtualGroupID
+		if t.VirtualGroupName != "" {
+			res["virtual_group_name"] = t.VirtualGroupName
+		}
+	}
+}
+
 // MemoryStore manages zero-intrusion XDG Markdown memories for the built-in "memory" MCP server.
 type MemoryStore struct {
-	mu      sync.Mutex
-	rootDir string
-	folders *FolderStore
-	log     *log.Logger
+	mu                    sync.Mutex
+	rootDir               string
+	folders               *FolderStore
+	log                   *log.Logger
+	chatFoldersConfigPath string
+	chatFoldersModTime    time.Time
+	chatFoldersSize       int64
+	chatFoldersCache      *chatFoldersConfigFile
+}
+
+// DefaultChatFoldersConfigPath returns $XDG_CONFIG_HOME/gemini-desktop/chat-folders.json
+// (or ~/.config/gemini-desktop/chat-folders.json), matching Electron linux.cjs.
+func DefaultChatFoldersConfigPath() string {
+	if cfgHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); cfgHome != "" {
+		return filepath.Join(filepath.Clean(ExpandPath(cfgHome)), "gemini-desktop", "chat-folders.json")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "gemini-desktop", "chat-folders.json")
+}
+
+// SetChatFoldersConfigPath overrides the chat-folders.json path used for virtual project lookup.
+func (s *MemoryStore) SetChatFoldersConfigPath(p string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.chatFoldersConfigPath = strings.TrimSpace(p)
+	s.chatFoldersCache = nil
+	s.chatFoldersModTime = time.Time{}
+	s.chatFoldersSize = 0
 }
 
 // DefaultMemoryDir returns $GEMINI_MEMORY_DIR, or <DefaultStateBaseDir>/memory.
@@ -88,9 +155,10 @@ func NewMemoryStore(rootDir string, folders *FolderStore, logger *log.Logger) (*
 		logger = log.Default()
 	}
 	return &MemoryStore{
-		rootDir: dir,
-		folders: folders,
-		log:     logger,
+		rootDir:               dir,
+		folders:               folders,
+		log:                   logger,
+		chatFoldersConfigPath: DefaultChatFoldersConfigPath(),
 	}, nil
 }
 
@@ -281,52 +349,214 @@ func randomShortHex() string {
 
 func isTmpMemoryDir(p string) bool {
 	c := filepath.Clean(strings.TrimSpace(p))
-	return c == "/tmp" || c == "/var/tmp"
+	if c == "/tmp" || c == "/var/tmp" {
+		return true
+	}
+	if real, err := filepath.EvalSymlinks(c); err == nil && real != "" {
+		real = filepath.Clean(real)
+		if real == "/tmp" || real == "/var/tmp" {
+			return true
+		}
+	}
+	if sysTmp := strings.TrimSpace(os.TempDir()); sysTmp != "" {
+		cleanSysTmp := filepath.Clean(sysTmp)
+		if c == cleanSysTmp {
+			return true
+		}
+		if realSys, err := filepath.EvalSymlinks(cleanSysTmp); err == nil && realSys != "" && c == filepath.Clean(realSys) {
+			return true
+		}
+	}
+	return false
 }
 
-func (s *MemoryStore) resolveProjectForExec(execCtx ExecContext) (canonicalRoot, projectKey, dirPath string, err error) {
-	if s.folders == nil {
-		return "", "", "", errors.New("no project folder store available; use layer='global' instead")
+const errEphemeralTmpProjectMemory = "this chat is only attached to a temporary scratch folder (/tmp) and has no persistent project memory; use layer='global' for cross-project user preferences, attach a real project folder, or start the chat in a virtual project group"
+
+func normalizeBareChatID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) > 2 && strings.HasPrefix(s, "c_") {
+		s = s[2:]
 	}
-	attached := s.folders.AttachedFoldersForChat(execCtx.AccountKey, execCtx.ChatID)
-	if len(attached) == 0 {
-		attached = s.folders.ChatFolders(execCtx.AccountKey, execCtx.ChatID)
+	return s
+}
+
+func (s *MemoryStore) loadChatFoldersConfigLocked() *chatFoldersConfigFile {
+	cfgPath := strings.TrimSpace(s.chatFoldersConfigPath)
+	if cfgPath == "" {
+		return nil
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil || info.IsDir() {
+		s.chatFoldersCache = nil
+		s.chatFoldersModTime = time.Time{}
+		s.chatFoldersSize = 0
+		return nil
+	}
+	if s.chatFoldersCache != nil && info.ModTime().Equal(s.chatFoldersModTime) && info.Size() == s.chatFoldersSize {
+		return s.chatFoldersCache
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return nil
+	}
+	var parsed chatFoldersConfigFile
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	s.chatFoldersCache = &parsed
+	s.chatFoldersModTime = info.ModTime()
+	s.chatFoldersSize = info.Size()
+	return s.chatFoldersCache
+}
+
+func findVirtualGroupInAccount(acct *chatFoldersConfigAcct, bareChatID string) (virtualFolderConfig, bool) {
+	if acct == nil || bareChatID == "" {
+		return virtualFolderConfig{}, false
+	}
+	for _, vf := range acct.VirtualFolders {
+		id := strings.TrimSpace(vf.ID)
+		if id == "" {
+			continue
+		}
+		for _, cid := range vf.ChatIDs {
+			if normalizeBareChatID(cid) == bareChatID {
+				return vf, true
+			}
+		}
+	}
+	return virtualFolderConfig{}, false
+}
+
+func (s *MemoryStore) resolveVirtualGroupForExecLocked(execCtx ExecContext) (memoryScopeTarget, bool) {
+	bareChatID := normalizeBareChatID(execCtx.ChatID)
+	if bareChatID == "" {
+		return memoryScopeTarget{}, false
+	}
+	cfg := s.loadChatFoldersConfigLocked()
+	if cfg == nil || len(cfg.Accounts) == 0 {
+		return memoryScopeTarget{}, false
+	}
+
+	var candidates []string
+	explicitAcct := strings.TrimSpace(execCtx.AccountKey)
+	if explicitAcct != "" && explicitAcct != "default" {
+		candidates = append(candidates, explicitAcct)
+	} else {
+		if explicitAcct != "" {
+			candidates = append(candidates, explicitAcct)
+		}
+		if s.folders != nil {
+			if active := strings.TrimSpace(s.folders.ActiveAccount()); active != "" && !containsString(candidates, active) {
+				candidates = append(candidates, active)
+			}
+		}
+	}
+	for _, acctKey := range candidates {
+		if vf, ok := findVirtualGroupInAccount(cfg.Accounts[acctKey], bareChatID); ok {
+			slug := sanitizeSlug(vf.ID, "group", 64)
+			name := strings.TrimSpace(vf.Name)
+			if name == "" {
+				name = vf.ID
+			}
+			return memoryScopeTarget{
+				Layer:            "project",
+				ProjectKey:       slug,
+				VirtualGroupID:   strings.TrimSpace(vf.ID),
+				VirtualGroupName: name,
+				DirPath:          filepath.Join(s.rootDir, "groups", slug),
+			}, true
+		}
+	}
+
+	// Only scan other account partitions when no explicit signed-in account key is present.
+	if explicitAcct == "" || explicitAcct == "default" {
+		keys := make([]string, 0, len(cfg.Accounts))
+		for k := range cfg.Accounts {
+			if !containsString(candidates, k) {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if vf, ok := findVirtualGroupInAccount(cfg.Accounts[k], bareChatID); ok {
+				slug := sanitizeSlug(vf.ID, "group", 64)
+				name := strings.TrimSpace(vf.Name)
+				if name == "" {
+					name = vf.ID
+				}
+				return memoryScopeTarget{
+					Layer:            "project",
+					ProjectKey:       slug,
+					VirtualGroupID:   strings.TrimSpace(vf.ID),
+					VirtualGroupName: name,
+					DirPath:          filepath.Join(s.rootDir, "groups", slug),
+				}, true
+			}
+		}
+	}
+	return memoryScopeTarget{}, false
+}
+
+func (s *MemoryStore) resolveProjectForExec(execCtx ExecContext) (memoryScopeTarget, error) {
+	var attached []string
+	if s.folders != nil {
+		attached = s.folders.AttachedFoldersForChat(execCtx.AccountKey, execCtx.ChatID)
+		if len(attached) == 0 {
+			attached = s.folders.ChatFolders(execCtx.AccountKey, execCtx.ChatID)
+		}
 	}
 	var chosen string
+	sawTmpOnly := false
 	for _, d := range attached {
 		if strings.TrimSpace(d) == "" {
 			continue
 		}
-		if !isTmpMemoryDir(d) {
-			chosen = d
-			break
+		if isTmpMemoryDir(d) {
+			sawTmpOnly = true
+			continue
 		}
+		chosen = d
+		break
 	}
-	if chosen == "" && len(attached) > 0 {
-		chosen = attached[0]
+	if strings.TrimSpace(chosen) != "" {
+		canonicalRoot := ResolveProjectCanonicalRoot(chosen)
+		if !isTmpMemoryDir(canonicalRoot) {
+			projectKey := ComputeProjectKey(canonicalRoot)
+			return memoryScopeTarget{
+				Layer:         "project",
+				CanonicalRoot: canonicalRoot,
+				ProjectKey:    projectKey,
+				DirPath:       filepath.Join(s.rootDir, "projects", projectKey),
+			}, nil
+		}
+		sawTmpOnly = true
 	}
-	if strings.TrimSpace(chosen) == "" {
-		return "", "", "", errors.New("no project folder is attached to this chat; attach a project folder or use layer='global'")
+
+	if vgTarget, ok := s.resolveVirtualGroupForExecLocked(execCtx); ok {
+		return vgTarget, nil
 	}
-	canonicalRoot = ResolveProjectCanonicalRoot(chosen)
-	projectKey = ComputeProjectKey(canonicalRoot)
-	dirPath = filepath.Join(s.rootDir, "projects", projectKey)
-	return canonicalRoot, projectKey, dirPath, nil
+
+	if s.folders == nil {
+		return memoryScopeTarget{}, errors.New("no project folder store available; use layer='global' instead")
+	}
+	if sawTmpOnly {
+		return memoryScopeTarget{}, errors.New(errEphemeralTmpProjectMemory)
+	}
+	return memoryScopeTarget{}, errors.New("no project folder is attached to this chat; attach a project folder, assign it to a virtual project group, or use layer='global'")
 }
 
-func (s *MemoryStore) resolveLayerDir(execCtx ExecContext, layer string) (normLayer, canonicalRoot, projectKey, dirPath string, err error) {
-	normLayer = strings.ToLower(strings.TrimSpace(layer))
+func (s *MemoryStore) resolveLayerDir(execCtx ExecContext, layer string) (memoryScopeTarget, error) {
+	normLayer := strings.ToLower(strings.TrimSpace(layer))
 	switch normLayer {
 	case "global":
-		return "global", "", "", filepath.Join(s.rootDir, "global"), nil
+		return memoryScopeTarget{
+			Layer:   "global",
+			DirPath: filepath.Join(s.rootDir, "global"),
+		}, nil
 	case "project":
-		canonicalRoot, projectKey, dirPath, err = s.resolveProjectForExec(execCtx)
-		if err != nil {
-			return "", "", "", "", err
-		}
-		return "project", canonicalRoot, projectKey, dirPath, nil
+		return s.resolveProjectForExec(execCtx)
 	default:
-		return "", "", "", "", fmt.Errorf("invalid layer %q: expected 'project' or 'global'", layer)
+		return memoryScopeTarget{}, fmt.Errorf("invalid layer %q: expected 'project' or 'global'", layer)
 	}
 }
 
@@ -517,28 +747,43 @@ func writeFileAtomic0600(targetPath string, content []byte) error {
 	return nil
 }
 
-func (s *MemoryStore) writeScopeMeta(dirPath, canonicalRoot, projectKey string) {
-	if canonicalRoot == "" || projectKey == "" {
+func (s *MemoryStore) writeScopeMeta(target memoryScopeTarget) {
+	if target.DirPath == "" || target.ProjectKey == "" {
 		return
 	}
-	metaPath := filepath.Join(dirPath, ".scope.json")
-	meta := memoryScopeMetadata{
-		ScopeKey:      "local:" + canonicalRoot,
-		CanonicalRoot: canonicalRoot,
-		ProjectKey:    projectKey,
-		Label:         filepath.Base(canonicalRoot),
+	metaPath := filepath.Join(target.DirPath, ".scope.json")
+	var meta memoryScopeMetadata
+	if target.VirtualGroupID != "" {
+		label := target.VirtualGroupName
+		if label == "" {
+			label = target.VirtualGroupID
+		}
+		meta = memoryScopeMetadata{
+			ScopeKey:   "virtual:" + target.VirtualGroupID,
+			ProjectKey: target.ProjectKey,
+			Label:      label,
+		}
+	} else if target.CanonicalRoot != "" {
+		meta = memoryScopeMetadata{
+			ScopeKey:      "local:" + target.CanonicalRoot,
+			CanonicalRoot: target.CanonicalRoot,
+			ProjectKey:    target.ProjectKey,
+			Label:         filepath.Base(target.CanonicalRoot),
+		}
+	} else {
+		return
 	}
 	if raw, err := os.ReadFile(metaPath); err == nil {
 		var prev memoryScopeMetadata
 		if json.Unmarshal(raw, &prev) == nil {
-			if prev.Label != "" {
+			if prev.Label != "" && target.VirtualGroupName == "" {
 				meta.Label = prev.Label
 			}
 			meta.Folders = prev.Folders
 		}
 	}
-	if !containsString(meta.Folders, canonicalRoot) {
-		meta.Folders = append(meta.Folders, canonicalRoot)
+	if target.CanonicalRoot != "" && !containsString(meta.Folders, target.CanonicalRoot) {
+		meta.Folders = append(meta.Folders, target.CanonicalRoot)
 	}
 	if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
 		_ = writeFileAtomic0600(metaPath, append(b, '\n'))
@@ -603,7 +848,7 @@ func (s *MemoryStore) ServerEntry() map[string]any {
 		"tools": []map[string]any{
 			{
 				"name":        "remember",
-				"description": "Save one durable fact that will help future sessions. Default to layer='project' for repo-specific facts; use layer='global' only for cross-project user preferences. Never store secrets, tokens, or temporary work logs.",
+				"description": "Save one durable fact that will help future sessions. Default to layer='project' for repo-specific or virtual-project-group facts (requires a real non-/tmp project folder or an assigned virtual project group); use layer='global' only for cross-project user preferences. Plain temporary /tmp chats have no project memory layer. Never store secrets, tokens, or temporary work logs.",
 				"toolAnnotations": map[string]any{
 					"destructiveHint": false,
 				},
@@ -810,10 +1055,12 @@ func (s *MemoryStore) toolRemember(execCtx ExecContext, args map[string]any) Too
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	layer, canonicalRoot, projectKey, dirPath, err := s.resolveLayerDir(execCtx, layerRaw)
+	target, err := s.resolveLayerDir(execCtx, layerRaw)
 	if err != nil {
 		return SoftError("%v", err)
 	}
+	layer := target.Layer
+	dirPath := target.DirPath
 
 	existingEntries := readEntriesFromDir(dirPath, layer)
 	if len(existingEntries) >= maxMemoryEntriesPerScope {
@@ -884,7 +1131,7 @@ func (s *MemoryStore) toolRemember(execCtx ExecContext, args map[string]any) Too
 		return SoftError("Failed to save memory '%s': %v", normID, err)
 	}
 	if layer == "project" {
-		s.writeScopeMeta(dirPath, canonicalRoot, projectKey)
+		s.writeScopeMeta(target)
 	}
 
 	res := map[string]any{
@@ -895,9 +1142,7 @@ func (s *MemoryStore) toolRemember(execCtx ExecContext, args map[string]any) Too
 		"description": entry.Description,
 		"updated_at":  entry.UpdatedAt,
 	}
-	if canonicalRoot != "" {
-		res["project_root"] = canonicalRoot
-	}
+	target.applyResponseMeta(res)
 	return memoryOK("remember", res)
 }
 
@@ -914,10 +1159,12 @@ func (s *MemoryStore) toolReadMemory(execCtx ExecContext, args map[string]any) T
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	layer, canonicalRoot, _, dirPath, err := s.resolveLayerDir(execCtx, layerRaw)
+	target, err := s.resolveLayerDir(execCtx, layerRaw)
 	if err != nil {
 		return SoftError("%v", err)
 	}
+	layer := target.Layer
+	dirPath := target.DirPath
 	normID, targetPath, err := safeMemoryFilePath(dirPath, idRaw)
 	if err != nil {
 		return SoftError("Invalid memory id: %v", err)
@@ -951,9 +1198,7 @@ func (s *MemoryStore) toolReadMemory(execCtx ExecContext, args map[string]any) T
 		"created_at":  entry.CreatedAt,
 		"updated_at":  entry.UpdatedAt,
 	}
-	if canonicalRoot != "" {
-		res["project_root"] = canonicalRoot
-	}
+	target.applyResponseMeta(res)
 	return memoryOK("read_memory", res)
 }
 
@@ -985,19 +1230,19 @@ func (s *MemoryStore) toolListMemories(execCtx ExecContext, args map[string]any)
 	defer s.mu.Unlock()
 
 	var all []MemoryEntry
-	var projectRoot string
+	var projTarget memoryScopeTarget
 	var projectErr string
 
 	if layerFilter == "project" || layerFilter == "all" {
-		root, _, dirPath, err := s.resolveProjectForExec(execCtx)
+		t, err := s.resolveProjectForExec(execCtx)
 		if err != nil {
 			if layerFilter == "project" {
 				return SoftError("%v", err)
 			}
 			projectErr = err.Error()
 		} else {
-			projectRoot = root
-			all = append(all, readEntriesFromDir(dirPath, "project")...)
+			projTarget = t
+			all = append(all, readEntriesFromDir(t.DirPath, "project")...)
 		}
 	}
 	if layerFilter == "global" || layerFilter == "all" {
@@ -1045,9 +1290,7 @@ func (s *MemoryStore) toolListMemories(execCtx ExecContext, args map[string]any)
 		"limit":  limit,
 		"items":  items,
 	}
-	if projectRoot != "" {
-		res["project_root"] = projectRoot
-	}
+	projTarget.applyResponseMeta(res)
 	if projectErr != "" {
 		res["project_note"] = projectErr
 	}
@@ -1074,10 +1317,12 @@ func (s *MemoryStore) toolUpdateMemory(execCtx ExecContext, args map[string]any)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	layer, canonicalRoot, projectKey, dirPath, err := s.resolveLayerDir(execCtx, layerRaw)
+	target, err := s.resolveLayerDir(execCtx, layerRaw)
 	if err != nil {
 		return SoftError("%v", err)
 	}
+	layer := target.Layer
+	dirPath := target.DirPath
 	normID, targetPath, err := safeMemoryFilePath(dirPath, idRaw)
 	if err != nil {
 		return SoftError("Invalid memory id: %v", err)
@@ -1127,7 +1372,7 @@ func (s *MemoryStore) toolUpdateMemory(execCtx ExecContext, args map[string]any)
 		return SoftError("Failed to update memory '%s': %v", normID, err)
 	}
 	if layer == "project" {
-		s.writeScopeMeta(dirPath, canonicalRoot, projectKey)
+		s.writeScopeMeta(target)
 	}
 
 	res := map[string]any{
@@ -1138,9 +1383,7 @@ func (s *MemoryStore) toolUpdateMemory(execCtx ExecContext, args map[string]any)
 		"description": entry.Description,
 		"updated_at":  entry.UpdatedAt,
 	}
-	if canonicalRoot != "" {
-		res["project_root"] = canonicalRoot
-	}
+	target.applyResponseMeta(res)
 	return memoryOK("update_memory", res)
 }
 
@@ -1157,10 +1400,12 @@ func (s *MemoryStore) toolForgetMemory(execCtx ExecContext, args map[string]any)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	layer, canonicalRoot, _, dirPath, err := s.resolveLayerDir(execCtx, layerRaw)
+	target, err := s.resolveLayerDir(execCtx, layerRaw)
 	if err != nil {
 		return SoftError("%v", err)
 	}
+	layer := target.Layer
+	dirPath := target.DirPath
 	normID, targetPath, err := safeMemoryFilePath(dirPath, idRaw)
 	if err != nil {
 		return SoftError("Invalid memory id: %v", err)
@@ -1189,8 +1434,6 @@ func (s *MemoryStore) toolForgetMemory(execCtx ExecContext, args map[string]any)
 		"id":      normID,
 		"deleted": true,
 	}
-	if canonicalRoot != "" {
-		res["project_root"] = canonicalRoot
-	}
+	target.applyResponseMeta(res)
 	return memoryOK("forget_memory", res)
 }

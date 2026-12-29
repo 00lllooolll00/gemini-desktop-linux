@@ -259,3 +259,274 @@ func TestBuiltinMemoryMcpLifecycleAndPinProtection(t *testing.T) {
 		t.Fatalf("expected built-in memory server to honor disabled override, got %#v", listedAfterDisable)
 	}
 }
+
+func TestTmpOnlyChatHasNoProjectMemoryScope(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	memDir := filepath.Join(stateDir, "memory")
+	repoDir := filepath.Join(base, "real-project")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	folders, err := NewFolderStore(stateDir, []string{"/tmp"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folders.SetActiveAccount("acct_1", "")
+	if _, _, err := folders.AttachFolder("c_tmp_chat", "/tmp"); err != nil {
+		t.Fatal(err)
+	}
+
+	memStore, err := NewMemoryStore(memDir, folders, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpMgr := NewMcpManager(filepath.Join(base, "missing_mcp_config.json"), nil)
+	mcpMgr.SetMemoryStore(memStore)
+
+	// Seed a legacy stale /tmp project memory file on disk to ensure it is never surfaced.
+	tmpRoot := ResolveProjectCanonicalRoot("/tmp")
+	staleDir := filepath.Join(memDir, "projects", ComputeProjectKey(tmpRoot))
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stalePath := filepath.Join(staleDir, "stale-tmp-note.md")
+	staleContent := "---\nid: \"stale-tmp-note\"\ntitle: \"Stale Tmp Note\"\ndescription: \"Old ephemeral note\"\nsource: \"assistant\"\npinned: false\ncreated_at: \"2026-12-28T00:00:00Z\"\nupdated_at: \"2026-12-28T00:00:00Z\"\n---\n\nShould never leak into new /tmp chats.\n"
+	if err := os.WriteFile(stalePath, []byte(staleContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	tmpExecCtx := ExecContext{AccountKey: "acct_1", ChatID: "tmp_chat"}
+
+	// 1. Default layer ("project") and explicit layer="project" must be rejected for /tmp-only chats.
+	for _, args := range []map[string]any{
+		{"title": "Temp Fact", "description": "Temp desc", "body": "Should fail"},
+		{"layer": "project", "title": "Temp Fact", "description": "Temp desc", "body": "Should fail"},
+	} {
+		res := mcpMgr.ExecuteToolWithExecContext(ctx, tmpExecCtx, MemoryServerName, "remember", args, false)
+		errMsg, _ := res.Data["error"].(string)
+		if !strings.Contains(errMsg, "temporary scratch folder (/tmp)") || !strings.Contains(errMsg, "layer='global'") {
+			t.Fatalf("expected ephemeral /tmp rejection error, got %#v", res.Data)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(staleDir, "temp-fact.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected no new memory file written under /tmp project dir, stat err=%v", err)
+	}
+
+	// 2. Global memory still works in /tmp-only chats.
+	remGlob := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, tmpExecCtx, MemoryServerName, "remember", map[string]any{
+		"layer":       "global",
+		"title":       "Language Preference",
+		"description": "Always reply in Simplified Chinese",
+		"body":        "Use Simplified Chinese for all responses.",
+	}, false))
+	if remGlob["layer"] != "global" || remGlob["id"] != "language-preference" {
+		t.Fatalf("unexpected global remember result in /tmp chat: %#v", remGlob)
+	}
+
+	// 3. list_memories(layer="all") returns only global entries and does NOT leak legacy /tmp project entries.
+	listAll := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, tmpExecCtx, MemoryServerName, "list_memories", map[string]any{}, false))
+	if listAll["total"].(float64) != 1 {
+		t.Fatalf("expected only 1 global memory (no stale /tmp project memory), got %#v", listAll)
+	}
+	note, _ := listAll["project_note"].(string)
+	if !strings.Contains(note, "temporary scratch folder (/tmp)") {
+		t.Fatalf("expected project_note explaining /tmp scratch chat, got %#v", listAll)
+	}
+
+	// 4. Direct project read/list/update/forget are all rejected on /tmp-only chats.
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"list_memories", map[string]any{"layer": "project"}},
+		{"read_memory", map[string]any{"layer": "project", "id": "stale-tmp-note"}},
+		{"update_memory", map[string]any{"layer": "project", "id": "stale-tmp-note", "body": "new"}},
+		{"forget_memory", map[string]any{"layer": "project", "id": "stale-tmp-note"}},
+	} {
+		res := mcpMgr.ExecuteToolWithExecContext(ctx, tmpExecCtx, MemoryServerName, tc.tool, tc.args, tc.tool == "forget_memory")
+		errMsg, _ := res.Data["error"].(string)
+		if !strings.Contains(errMsg, "temporary scratch folder (/tmp)") {
+			t.Fatalf("%s on /tmp-only chat should fail with ephemeral error, got %#v", tc.tool, res.Data)
+		}
+	}
+
+	// 5. Fallback defaultDirs (/tmp) on a brand-new unattached chat also rejects project memory.
+	brandNewExecCtx := ExecContext{AccountKey: "acct_1", ChatID: "brand_new_chat"}
+	fallbackRes := mcpMgr.ExecuteToolWithExecContext(ctx, brandNewExecCtx, MemoryServerName, "remember", map[string]any{
+		"layer": "project",
+		"title": "Fallback Tmp",
+		"body":  "Should also fail",
+	}, false)
+	if errMsg, _ := fallbackRes.Data["error"].(string); !strings.Contains(errMsg, "temporary scratch folder (/tmp)") {
+		t.Fatalf("expected default /tmp fallback chat to reject project memory, got %#v", fallbackRes.Data)
+	}
+
+	// 6. Once a real project folder is attached alongside /tmp, project memory works normally.
+	if _, _, err := folders.AttachFolder("c_tmp_chat", repoDir); err != nil {
+		t.Fatal(err)
+	}
+	remReal := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, tmpExecCtx, MemoryServerName, "remember", map[string]any{
+		"layer":       "project",
+		"title":       "Real Project Fact",
+		"description": "Repo specific rule",
+		"body":        "Always run tests before release.",
+	}, false))
+	realRepo, _ := filepath.EvalSymlinks(repoDir)
+	if remReal["project_root"] != realRepo {
+		t.Fatalf("expected project_root=%q after attaching real folder, got %#v", realRepo, remReal)
+	}
+}
+
+func TestVirtualGroupMemoryScopeAndPriority(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	memDir := filepath.Join(stateDir, "memory")
+	cfgPath := filepath.Join(base, "chat-folders.json")
+	repoDir := filepath.Join(base, "real-repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeCfg := func(chatIDs []string) {
+		t.Helper()
+		payload := map[string]any{
+			"version": 1,
+			"accounts": map[string]any{
+				"acct_1": map[string]any{
+					"virtualFolders": []map[string]any{
+						{
+							"id":      "vf_ops",
+							"name":    "Server Ops",
+							"pinned":  false,
+							"chatIds": chatIDs,
+						},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg([]string{"chat_ops_1"})
+
+	folders, err := NewFolderStore(stateDir, []string{"/tmp"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folders.SetActiveAccount("acct_1", "")
+	if _, _, err := folders.AttachFolder("c_chat_ops_1", "/tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := folders.AttachFolder("c_chat_plain", "/tmp"); err != nil {
+		t.Fatal(err)
+	}
+
+	memStore, err := NewMemoryStore(memDir, folders, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memStore.SetChatFoldersConfigPath(cfgPath)
+
+	mcpMgr := NewMcpManager(filepath.Join(base, "missing_mcp_config.json"), nil)
+	mcpMgr.SetMemoryStore(memStore)
+	ctx := context.Background()
+
+	opsCtx1 := ExecContext{AccountKey: "acct_1", ChatID: "c_chat_ops_1"}
+	plainCtx := ExecContext{AccountKey: "acct_1", ChatID: "c_chat_plain"}
+
+	// 1. /tmp chat assigned to virtual group stores project memory under memory/groups/vf_ops/.
+	rem := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, opsCtx1, MemoryServerName, "remember", map[string]any{
+		"layer":       "project",
+		"title":       "SSH Bastion",
+		"description": "Use proxy jump host bastion.internal",
+		"body":        "Always connect via `ssh -J bastion.internal` for prod hosts.",
+	}, false))
+	if rem["id"] != "ssh-bastion" || rem["virtual_group_id"] != "vf_ops" || rem["virtual_group_name"] != "Server Ops" {
+		t.Fatalf("unexpected virtual group remember result: %#v", rem)
+	}
+	if _, err := os.Stat(filepath.Join(memDir, "groups", "vf_ops", "ssh-bastion.md")); err != nil {
+		t.Fatalf("expected virtual group memory file on disk: %v", err)
+	}
+	scopeRaw, err := os.ReadFile(filepath.Join(memDir, "groups", "vf_ops", ".scope.json"))
+	if err != nil || !strings.Contains(string(scopeRaw), `"virtual:vf_ops"`) {
+		t.Fatalf("expected virtual .scope.json metadata, err=%v raw=%s", err, string(scopeRaw))
+	}
+
+	// 2. Unassigned /tmp chat cannot see or write virtual group memory.
+	plainList := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, plainCtx, MemoryServerName, "list_memories", map[string]any{}, false))
+	if plainList["total"].(float64) != 0 {
+		t.Fatalf("plain /tmp chat must not see virtual group memory, got %#v", plainList)
+	}
+	plainRem := mcpMgr.ExecuteToolWithExecContext(ctx, plainCtx, MemoryServerName, "remember", map[string]any{
+		"layer": "project",
+		"title": "Should Fail",
+		"body":  "No virtual group",
+	}, false)
+	if errMsg, _ := plainRem.Data["error"].(string); !strings.Contains(errMsg, "temporary scratch folder (/tmp)") {
+		t.Fatalf("expected plain /tmp chat to reject project remember, got %#v", plainRem.Data)
+	}
+
+	// 3. Adding a new chat to chat-folders.json immediately shares the same virtual group memory (cache invalidates on file change).
+	writeCfg([]string{"chat_ops_2", "chat_ops_1"})
+	opsCtx2 := ExecContext{AccountKey: "acct_1", ChatID: "chat_ops_2"}
+	readFromChat2 := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, opsCtx2, MemoryServerName, "read_memory", map[string]any{
+		"layer": "project",
+		"id":    "ssh-bastion",
+	}, false))
+	if !strings.Contains(readFromChat2["body"].(string), "bastion.internal") || readFromChat2["virtual_group_id"] != "vf_ops" {
+		t.Fatalf("expected second chat in virtual group to read shared memory, got %#v", readFromChat2)
+	}
+
+	// 4. Another signed-in account with the same chatID does not leak acct_1's virtual group.
+	otherAcctCtx := ExecContext{AccountKey: "acct_2", ChatID: "chat_ops_2"}
+	otherAcctRes := mcpMgr.ExecuteToolWithExecContext(ctx, otherAcctCtx, MemoryServerName, "read_memory", map[string]any{
+		"layer": "project",
+		"id":    "ssh-bastion",
+	}, false)
+	if errMsg, _ := otherAcctRes.Data["error"].(string); errMsg == "" {
+		t.Fatalf("expected different account to not access acct_1 virtual group, got %#v", otherAcctRes.Data)
+	}
+
+	// 5. Real non-/tmp local folder takes priority over virtual group when explicitly attached.
+	if _, _, err := folders.AttachFolder("c_chat_ops_1", repoDir); err != nil {
+		t.Fatal(err)
+	}
+	remLocal := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, opsCtx1, MemoryServerName, "remember", map[string]any{
+		"layer":       "project",
+		"title":       "Repo Fact",
+		"description": "Belongs to local repo",
+		"body":        "Stored in local project scope.",
+	}, false))
+	realRepo, _ := filepath.EvalSymlinks(repoDir)
+	if remLocal["project_root"] != realRepo {
+		t.Fatalf("expected local repo to take priority over virtual group, got %#v", remLocal)
+	}
+	if _, hasVG := remLocal["virtual_group_id"]; hasVG {
+		t.Fatalf("local repo remember must not report virtual_group_id, got %#v", remLocal)
+	}
+
+	// 6. Update & forget work on virtual group memories.
+	upd := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, opsCtx2, MemoryServerName, "update_memory", map[string]any{
+		"layer":       "project",
+		"id":          "ssh-bastion",
+		"description": "Updated bastion rule",
+	}, false))
+	if upd["description"] != "Updated bastion rule" || upd["virtual_group_id"] != "vf_ops" {
+		t.Fatalf("unexpected virtual group update result: %#v", upd)
+	}
+	del := parseMemoryToolOutput(t, mcpMgr.ExecuteToolWithExecContext(ctx, opsCtx2, MemoryServerName, "forget_memory", map[string]any{
+		"layer": "project",
+		"id":    "ssh-bastion",
+	}, true))
+	if del["deleted"] != true || del["virtual_group_id"] != "vf_ops" {
+		t.Fatalf("unexpected virtual group forget result: %#v", del)
+	}
+}
