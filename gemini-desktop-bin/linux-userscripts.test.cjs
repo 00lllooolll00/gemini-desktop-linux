@@ -946,6 +946,7 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
     assert.ok(filenames.includes('task-thinking-level.js'));
     assert.ok(filenames.includes('continue-in-new-task.js'));
     assert.ok(filenames.includes('focus-input-after-voice.js'));
+    assert.ok(filenames.includes('btw-side-chat.js'));
 
     const messages = mgr.getState().messages;
     assert.ok(messages.btn_wrap_on && messages.btn_wrap_on.length > 0, `${locale} should define btn_wrap_on`);
@@ -5670,4 +5671,158 @@ test('turn-navigator.js uses O(log N) binary search on scroll and preload deskto
   assert.ok(menuPatch, 'linux-preload-desktop-settings-menu patch must exist');
   assert.equal(menuPatch.fix.includes('observe(document.body, {childList: !0, subtree: !0})'), false, 'preload must not observe document.body with subtree: true');
   assert.ok(menuPatch.fix.includes('.cdk-overlay-container'), 'preload observer must target .cdk-overlay-container');
+});
+
+test('built-in btw-side-chat.js intercepts /btw before main chat sends, serializes context, toggles via BTW button, and cleans up', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'zh_CN';
+
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['btw-side-chat.js']});
+
+  const {document, h} = createTestDomWithH();
+  const docListeners = new Map();
+  document.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, new Set());
+    docListeners.get(type).add(fn);
+  };
+  document.removeEventListener = (type, fn) => {
+    docListeners.get(type)?.delete(fn);
+  };
+  const dispatchDoc = (type, ev = {}) => {
+    const event = {type, ...ev};
+    for (const fn of [...(docListeners.get(type) || [])]) fn(event);
+  };
+  const gallery = h('div', {'data-gdu-mcp-img-gallery': '1'}, [
+    h('img', {src: 'blob:https://gemini.google.com/dead', alt: 'dead.png'}),
+  ]);
+  const conv = h('div', {class: 'conversation-container'}, [
+    h('user-query', {}, [h('div', {class: 'query-text'}, ['帮我排查 Linux 内存泄漏'])]),
+    h('model-response', {}, [
+      h('message-content', {}, [
+        h('div', {class: 'markdown'}, [h('p', {}, ['可以先用 pprof 和 smaps 检查。']), gallery]),
+      ]),
+    ]),
+  ]);
+  document.body.appendChild(h('infinite-scroller', {class: 'chat-history'}, [conv]));
+
+  const editor = h('div', {class: 'ql-editor', contenteditable: 'true'}, []);
+  editor.focus = () => {};
+  const sendBtn = h('button', {class: 'send-button', 'data-test-id': 'send-button'}, ['Send']);
+  const actionsWrap = h('div', {class: 'input-buttons-wrapper-bottom'}, [sendBtn]);
+  document.body.appendChild(h('input-container', {}, [h('rich-textarea', {}, [editor]), actionsWrap]));
+
+  const askCalls = [];
+  let openCalls = 0;
+  let toggleCalls = 0;
+  let resetCalls = 0;
+  const stateListeners = new Set();
+
+  const wc = makeVmWebContents('https://gemini.google.com/app/main-chat-42');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+  Object.assign(wc._ctx, {
+    document,
+    Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+    InputEvent: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    Event: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    innerHeight: 800,
+    navigator: {language: 'zh-CN'},
+    location: {href: 'https://gemini.google.com/app/main-chat-42', pathname: '/app/main-chat-42'},
+    navigation: {addEventListener() {}, removeEventListener() {}},
+    geminiLinuxBtw: {
+      getState: async () => ({ok: true, open: false, includeContext: true, width: 440}),
+      open: async () => { openCalls += 1; return {ok: true, open: true}; },
+      toggle: async () => { toggleCalls += 1; return {ok: true, open: true}; },
+      reset: async () => { resetCalls += 1; return {ok: true, open: true}; },
+      setOptions: async () => ({ok: true}),
+      ask: async payload => { askCalls.push(payload); return {ok: true, open: true}; },
+      onStateChanged: cb => { stateListeners.add(cb); return () => stateListeners.delete(cb); },
+    },
+  });
+
+  await mgr.injectIntoWebContents(wc, {pageLoad: true});
+
+  // 1. Composer BTW quick button mounts and toggles / Shift+Click resets
+  const btwBtn = document.getElementById('gdu-btw-toggle-btn');
+  assert.ok(btwBtn, 'BTW composer quick button should mount');
+  btwBtn.dispatchEvent({type: 'click', shiftKey: false, preventDefault() {}, stopPropagation() {}});
+  assert.equal(toggleCalls, 1);
+  btwBtn.dispatchEvent({type: 'click', shiftKey: true, preventDefault() {}, stopPropagation() {}});
+  assert.equal(resetCalls, 1);
+
+  // 2. Typing /btw <question> shows floating banner & Enter intercepts before main chat
+  editor.textContent = '/btw smaps 里的 Pss 是什么意思？';
+  dispatchDoc('input', {target: editor});
+  const banner = document.getElementById('gdu-btw-composer-banner');
+  assert.ok(banner && banner.style.display === 'flex', 'BTW banner should appear when typing /btw');
+
+  let prevented = false;
+  let stopped = false;
+  dispatchDoc('keydown', {
+    target: editor,
+    key: 'Enter',
+    shiftKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    preventDefault() { prevented = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() { stopped = true; },
+  });
+  assert.equal(prevented, true, 'Enter on /btw must preventDefault so main chat does not send');
+  assert.equal(stopped, true, 'Enter on /btw must stopImmediatePropagation');
+  assert.equal(editor.textContent.trim(), '', 'main composer must be cleared after /btw interception');
+  assert.equal(askCalls.length, 1);
+  assert.equal(askCalls[0].question, 'smaps 里的 Pss 是什么意思？');
+  assert.equal(askCalls[0].mainChatId, 'main-chat-42');
+  assert.match(askCalls[0].contextMarkdown, /排查 Linux 内存泄漏/);
+  assert.match(askCalls[0].contextMarkdown, /pprof 和 smaps/);
+  assert.equal(askCalls[0].contextMarkdown.includes('blob:'), false, 'context must exclude [data-gdu-mcp-img-gallery] blob links');
+
+  // 3. Bare /btw opens drawer without calling ask
+  editor.textContent = '/btw';
+  dispatchDoc('keydown', {
+    target: editor,
+    key: 'Enter',
+    shiftKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    preventDefault() {},
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(openCalls, 1);
+  assert.equal(askCalls.length, 1);
+
+  // 4. Clicking Send button while /btw ... is in editor also intercepts
+  editor.textContent = '/btw 第二次旁路提问';
+  let sendPrevented = false;
+  dispatchDoc('click', {
+    target: sendBtn,
+    preventDefault() { sendPrevented = true; },
+    stopPropagation() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(sendPrevented, true);
+  assert.equal(askCalls.length, 2);
+  assert.equal(askCalls[1].question, '第二次旁路提问');
+
+  // 5. Cleanup removes button, banner, style, and unsubscribes from hub
+  wc._window.__geminiUserscripts.cleanupAll();
+  assert.equal(document.getElementById('gdu-btw-toggle-btn'), null);
+  assert.equal(document.getElementById('gdu-btw-composer-banner'), null);
+  assert.equal(stateListeners.size, 0);
+  assert.equal(wc._window.__geminiUserscripts.hubStatus().domSubscribers, 0);
 });

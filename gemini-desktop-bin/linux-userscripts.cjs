@@ -1531,9 +1531,15 @@ function createUserscriptsManager(deps = {}) {
   function isInternalUsageWebContents(wc) {
     if (!wc || typeof wc !== 'object') return false;
     if (wc.__geminiInternalUsageWindow === true) return true;
+    if (wc.__geminiInternalBtwView === true) return true;
     if (typeof deps.isInternalUsageWebContents === 'function') {
       try {
         if (deps.isInternalUsageWebContents(wc)) return true;
+      } catch {}
+    }
+    if (typeof deps.isInternalBtwWebContents === 'function') {
+      try {
+        if (deps.isInternalBtwWebContents(wc)) return true;
       } catch {}
     }
     return false;

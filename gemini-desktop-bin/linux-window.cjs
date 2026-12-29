@@ -60,6 +60,13 @@ function createWindowManager(deps = {}) {
   const isDevToolsMenuEnabled = typeof deps.isDevToolsMenuEnabled === 'function'
     ? deps.isDevToolsMenuEnabled
     : () => false;
+  const isInternalBtwWebContents = typeof deps.isInternalBtwWebContents === 'function'
+    ? deps.isInternalBtwWebContents
+    : wc => Boolean(wc && wc.__geminiInternalBtwView === true);
+  const getBtwDrawerWidth = typeof deps.getBtwDrawerWidth === 'function'
+    ? deps.getBtwDrawerWidth
+    : () => 0;
+  const onToggleBtw = typeof deps.onToggleBtw === 'function' ? deps.onToggleBtw : null;
 
   // --- Window Lookup, Overlays, DevTools, Reload, Context Menu, Tray Close & Layout ---
 
@@ -95,13 +102,13 @@ function createWindowManager(deps = {}) {
     const children = win && !win.isDestroyed() ? (win.contentView?.children || []) : [];
     const childWcs = children
       .map(view => view?.webContents)
-      .filter(wc => wc && !wc.isDestroyed());
+      .filter(wc => wc && !wc.isDestroyed() && !isInternalBtwWebContents(wc) && !isInternalUsageWebContents(wc));
 
     const fromChildGemini = childWcs.find(wc => isGeminiMainPageUrl(wc.getURL?.()));
     if (fromChildGemini) return fromChildGemini;
 
     const allWcs = (webContents?.getAllWebContents?.() || []).filter(wc =>
-      wc && !wc.isDestroyed() && wc.getType?.() !== 'devtools'
+      wc && !wc.isDestroyed() && wc.getType?.() !== 'devtools' && !isInternalBtwWebContents(wc) && !isInternalUsageWebContents(wc)
     );
     const fromAllMain = allWcs.find(wc => isGeminiMainPageUrl(wc.getURL?.()));
     if (fromAllMain) return fromAllMain;
@@ -219,10 +226,14 @@ function createWindowManager(deps = {}) {
     const extra = Math.max(0, Math.round(Number(extraTopOffset) || 0));
     const topBarActualHeight = Math.min(height, tb);
     const contentY = topBarActualHeight + extra;
+    const rawBtwW = Math.max(0, Math.round(Number(getBtwDrawerWidth(width)) || 0));
+    const btwWidth = rawBtwW > 0 && rawBtwW < width ? rawBtwW : 0;
+    const mainWidth = Math.max(0, width - btwWidth);
     return {
       topBar: {x: 0, y: 0, width, height: topBarActualHeight},
-      backBar: {x: 0, y: topBarActualHeight, width, height: Math.min(Math.max(0, height - topBarActualHeight), extra)},
-      content: {x: 0, y: contentY, width, height: Math.max(0, height - contentY)},
+      backBar: {x: 0, y: topBarActualHeight, width: mainWidth, height: Math.min(Math.max(0, height - topBarActualHeight), extra)},
+      content: {x: 0, y: contentY, width: mainWidth, height: Math.max(0, height - contentY)},
+      btw: {x: mainWidth, y: topBarActualHeight, width: btwWidth, height: Math.max(0, height - topBarActualHeight)},
     };
   }
 
@@ -1171,6 +1182,14 @@ function createWindowManager(deps = {}) {
       const isInspectCombo = mod && shift && !alt && key.toLowerCase() === 'i';
       if ((isF12 || isInspectCombo) && isDevToolsMenuEnabled()) {
         return openDevTools(wc);
+      }
+    }
+
+    // BTW side-question drawer toggle shortcut (Alt+B)
+    if (!input.isAutoRepeat && alt && !mod && !shift && key.toLowerCase() === 'b' && !isInternalOverlayUrl(String(wc.getURL?.() || ''))) {
+      if (onToggleBtw) {
+        onToggleBtw({senderUrl: String(wc.getURL?.() || '')});
+        return true;
       }
     }
 

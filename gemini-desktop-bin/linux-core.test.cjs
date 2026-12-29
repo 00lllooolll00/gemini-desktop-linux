@@ -1527,3 +1527,391 @@ test('linux.cjs facade wires extracted modules cleanly without duplicated OAuth 
   assert.equal(st.accountKey, acct2Key);
   assert.deepEqual(st.mounted, [fs.realpathSync(projB)]);
 });
+
+test('linux-btw.cjs manages split-pane drawer, temp-chat prompt formatting, idle teardown, Alt+B shortcut, and userscripts isolation', async t => {
+  const {
+    createBtwManager,
+    computeBtwDrawerWidth,
+    resolveBtwTargetUrl,
+    formatBtwPrompt,
+  } = require('./linux-btw.cjs');
+  const {createWindowManager} = require('./linux-window.cjs');
+  const userscripts = require('./linux-userscripts.cjs');
+
+  // 1. Pure helpers
+  assert.equal(computeBtwDrawerWidth(1400, 440, false), 0);
+  assert.equal(computeBtwDrawerWidth(1400, 440, true), 440);
+  assert.equal(computeBtwDrawerWidth(900, 640, true), 504);
+  assert.equal(computeBtwDrawerWidth(400, 440, true), 0);
+  assert.equal(resolveBtwTargetUrl('https://gemini.google.com/u/2/app/abc123'), 'https://gemini.google.com/u/2/app');
+  assert.equal(resolveBtwTargetUrl('https://gemini.google.com/app/abc123'), 'https://gemini.google.com/app');
+
+  const initialPrompt = formatBtwPrompt({
+    question: 'BBR 和 Cubic 区别是什么？',
+    contextMarkdown: '## User\n帮我优化 Linux 网络栈\n\n## Gemini\n可以开启 BBR。',
+    mainTitle: 'Linux 网络调优',
+    includeContext: true,
+    isFollowUp: false,
+    locale: 'zh_CN',
+  });
+  assert.match(initialPrompt, /旁路提问/);
+  assert.match(initialPrompt, /Linux 网络调优/);
+  assert.match(initialPrompt, /BBR 和 Cubic 区别是什么？/);
+
+  assert.equal(
+    formatBtwPrompt({question: '再举个例子', contextMarkdown: '## User\n...', includeContext: true, isFollowUp: true}),
+    '再举个例子'
+  );
+  assert.equal(
+    formatBtwPrompt({question: '独立问题', contextMarkdown: '## User\n...', includeContext: false, isFollowUp: false}),
+    '独立问题'
+  );
+
+  // 2. Manager lifecycle + split-pane computeLayoutBounds + userscripts isolation + idle destroy
+  const base = makeTempDir(t, 'btw-mgr-');
+  const appEmitter = new EventEmitter();
+  const childViews = [];
+  const mainWc = new EventEmitter();
+  mainWc.isDestroyed = () => false;
+  mainWc.getURL = () => 'https://gemini.google.com/u/1/app/chat-main-1';
+  mainWc.getType = () => 'window';
+  mainWc.session = {id: 'shared-session'};
+  mainWc.focus = () => {};
+  mainWc.send = () => {};
+
+  let relayoutCount = 0;
+  let lastMainBounds = null;
+  const hostWin = new EventEmitter();
+  hostWin.isDestroyed = () => false;
+  hostWin.isMinimized = () => false;
+  hostWin.getTitle = () => 'Gemini';
+  hostWin.getContentBounds = () => ({x: 0, y: 0, width: 1400, height: 900});
+  hostWin.contentView = {
+    children: childViews,
+    addChildView(v) {
+      if (!childViews.includes(v)) childViews.push(v);
+    },
+    removeChildView(v) {
+      const idx = childViews.indexOf(v);
+      if (idx >= 0) childViews.splice(idx, 1);
+    },
+  };
+  childViews.push({webContents: mainWc});
+
+  const createdViews = [];
+  const execScripts = [];
+  class FakeWebContentsView {
+    constructor(opts) {
+      this.opts = opts;
+      this.bounds = null;
+      const wc = new EventEmitter();
+      wc._destroyed = false;
+      wc._url = '';
+      wc.isDestroyed = () => wc._destroyed;
+      wc.getURL = () => wc._url;
+      wc.getType = () => 'window';
+      wc.isLoadingMainFrame = () => false;
+      wc.loadURL = url => {
+        wc._url = url;
+        setImmediate(() => {
+          wc.emit('dom-ready');
+          wc.emit('did-finish-load');
+        });
+      };
+      wc.setWindowOpenHandler = () => {};
+      wc.focus = () => {};
+      wc.send = () => {};
+      wc.close = () => {
+        if (!wc._destroyed) {
+          wc._destroyed = true;
+          wc.emit('destroyed');
+        }
+      };
+      wc.executeJavaScript = async code => {
+        execScripts.push(code);
+        if (code.includes('temp-chat-button')) return {active: true, clicked: true};
+        if (code.includes('findSendBtn')) return {ok: true, method: 'button'};
+        return true;
+      };
+      this.webContents = wc;
+      createdViews.push(this);
+      appEmitter.emit('web-contents-created', {}, wc);
+    }
+    setBackgroundColor() {}
+    setBounds(b) { this.bounds = b; }
+  }
+
+  let btwMgr;
+  const fakeElectron = {
+    app: appEmitter,
+    BaseWindow: {getAllWindows: () => [hostWin]},
+    BrowserWindow: class {},
+    Menu: {buildFromTemplate: () => ({popup() {}})},
+    WebContentsView: FakeWebContentsView,
+    webContents: {getAllWebContents: () => [mainWc, ...createdViews.map(v => v.webContents)]},
+    shell: {openExternal: async () => {}},
+  };
+
+  const windowMgr = createWindowManager({
+    electron: fakeElectron,
+    configDir: () => base,
+    cacheDir: () => base,
+    isInternalBtwWebContents: wc => Boolean(btwMgr?.isInternalBtwWebContents?.(wc)),
+    getBtwDrawerWidth: totalW => btwMgr?.getDrawerWidth?.(totalW) || 0,
+    onToggleBtw: opts => btwMgr?.toggle?.(opts),
+  });
+
+  btwMgr = createBtwManager({
+    electron: fakeElectron,
+    configDir: () => base,
+    getMainWindow: windowMgr.mainWindow,
+    findMainWebContents: windowMgr.findMainWebContents,
+    resolveLocale: () => 'zh_CN',
+    idleDestroyMs: 60,
+  });
+
+  btwMgr.ensureBtwWebContentsGuard();
+  const usMgr = userscripts._createManagerForTests({
+    env: {XDG_CONFIG_HOME: base},
+    builtinDir: path.join(__dirname, '..', 'userscripts'),
+    electron: {app: appEmitter, ipcMain: new EventEmitter()},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  usMgr.init();
+
+  btwMgr.registerHost(hostWin, () => {
+    relayoutCount += 1;
+    lastMainBounds = windowMgr.computeLayoutBounds(hostWin.getContentBounds(), 36, 0).content;
+  }, () => 36);
+
+  // Ask opens drawer, splits layout, marks BTW wc so userscripts & findMainWebContents ignore it
+  const askRes = await btwMgr.ask({
+    question: '为什么 TCP 需要 TIME_WAIT？',
+    contextMarkdown: '## User\n排查端口耗尽',
+    mainTitle: '端口排查',
+    mainChatId: 'chat-main-1',
+    turnCount: 1,
+    senderUrl: 'https://gemini.google.com/u/1/app/chat-main-1',
+  });
+  assert.equal(askRes.ok, true);
+  assert.equal(askRes.open, true);
+  assert.equal(askRes.tempChatActive, true);
+  assert.equal(askRes.hasSentContext, true);
+  assert.equal(createdViews.length, 1);
+  assert.equal(createdViews[0].opts.webPreferences.session, mainWc.session);
+  assert.equal(createdViews[0].webContents._url, 'https://gemini.google.com/u/1/app');
+  assert.equal(btwMgr.isInternalBtwWebContents(createdViews[0].webContents), true);
+  assert.equal(usMgr.isInternalUsageWebContents(createdViews[0].webContents), true);
+  assert.equal(windowMgr.findMainWebContents(), mainWc, 'findMainWebContents must skip BTW view');
+
+  // Split-pane bounds: main=960, btw=440
+  assert.equal(lastMainBounds.width, 960);
+  assert.deepEqual(createdViews[0].bounds, {x: 960, y: 36, width: 440, height: 864});
+  assert.ok(relayoutCount >= 1);
+
+  // Follow-up in same chat does NOT re-inject full context header
+  const beforeFollowUpScripts = execScripts.length;
+  await btwMgr.ask({
+    question: '那 SO_REUSEADDR 呢？',
+    contextMarkdown: '## User\n排查端口耗尽',
+    mainTitle: '端口排查',
+    mainChatId: 'chat-main-1',
+    turnCount: 1,
+  });
+  const submitScript = execScripts.slice(beforeFollowUpScripts).find(s => s.includes('findSendBtn'));
+  assert.ok(submitScript && submitScript.includes('那 SO_REUSEADDR 呢？'));
+  assert.equal(submitScript.includes('旁路提问 / BTW'), false, 'follow-up in same chat must not resend full context header');
+
+  // Alt+B shortcut toggles drawer closed and restores full 1400px width
+  const handledAltB = windowMgr.handleWebContentsShortcutInput(mainWc, {type: 'keyDown', key: 'b', alt: true});
+  assert.equal(handledAltB, true);
+  assert.equal(btwMgr.getState().open, false);
+  assert.equal(lastMainBounds.width, 1400);
+
+  // Idle timeout destroys hidden BTW view to reclaim memory
+  await new Promise(r => setTimeout(r, 110));
+  assert.equal(createdViews[0].webContents.isDestroyed(), true, 'idle closed BTW view should be destroyed after timeout');
+  assert.equal(btwMgr.getState().viewAlive, false);
+});
+
+test('linux-patches.json authorizes internal btwView for linux:btw-* IPC while preserving uo(ev) origin/frame checks and forwarding cycleWidth', () => {
+  const patches = JSON.parse(fs.readFileSync(path.join(__dirname, 'linux-patches.json'), 'utf8'));
+  const ipcRule = patches.find(p => p.id === 'linux-open-settings-ipc');
+  assert.ok(ipcRule && typeof ipcRule.fix === 'string', 'linux-open-settings-ipc rule must exist');
+
+  const btwChannels = [
+    'linux:btw-get-state',
+    'linux:btw-open',
+    'linux:btw-close',
+    'linux:btw-toggle',
+    'linux:btw-reset',
+    'linux:btw-set-options',
+    'linux:btw-ask',
+  ];
+  for (const ch of btwChannels) {
+    const idx = ipcRule.fix.indexOf(`"${ch}"`);
+    assert.ok(idx >= 0, `expected IPC handler for ${ch}`);
+    const snippet = ipcRule.fix.slice(idx, idx + 240);
+    assert.match(
+      snippet,
+      /!B\(ev, J\)\s*&&\s*!require\("\.\/linux\.cjs"\)\.isInternalBtwWebContents\(ev\.sender\)\)\s*\|\|\s*!uo\(ev\)/,
+      `${ch} must authorize main view OR internal btwView while still enforcing uo(ev)`
+    );
+  }
+
+  const preloadRule = patches.find(p => p.id === 'linux-preload-early-userscripts');
+  assert.ok(preloadRule && typeof preloadRule.fix === 'string', 'linux-preload-early-userscripts rule must exist');
+  assert.match(
+    preloadRule.fix,
+    /patch\.cycleWidth\s*===\s*!0\s*\?\s*\{\s*cycleWidth:\s*!0\s*\}\s*:\s*\{\}/,
+    'preload geminiLinuxBtw.setOptions must forward cycleWidth: true'
+  );
+});
+
+test('linux-btw.cjs width cycling produces distinct effective widths across narrow (960px/800px) and wide (1440px) windows, respects 0px topbar, and persists', t => {
+  const {
+    createBtwManager,
+    computeBtwMaxWidth,
+    computeBtwDrawerWidth,
+    computeNextBtwCycleWidth,
+    buildBtwChromeScript,
+  } = require('./linux-btw.cjs');
+  const {createWindowManager} = require('./linux-window.cjs');
+
+  // Pure cycling check across narrow (800, 960) and wide (1440) windows
+  for (const totalW of [800, 960, 1440]) {
+    let cur = 440;
+    const seen = [];
+    for (let i = 0; i < 4; i++) {
+      const next = computeNextBtwCycleWidth(totalW, cur);
+      const prevEff = computeBtwDrawerWidth(totalW, cur, true);
+      const nextEff = computeBtwDrawerWidth(totalW, next, true);
+      assert.notEqual(nextEff, prevEff, `click ${i + 1} at totalW=${totalW} must change effective width (${prevEff} -> ${nextEff})`);
+      assert.ok(nextEff <= computeBtwMaxWidth(totalW));
+      seen.push(nextEff);
+      cur = next;
+    }
+    const uniqueCount = new Set(seen).size;
+    assert.ok(uniqueCount >= (totalW >= 900 ? 3 : 2), `expected distinct cycle widths at ${totalW}px, got ${JSON.stringify(seen)}`);
+  }
+
+  // Live manager test: verify relayout of BOTH main view and btwView, 0px topbar handling, and persistence to btw.json
+  const base = makeTempDir(t, 'btw-width-cycle-');
+  const appEmitter = new EventEmitter();
+  let windowWidth = 960;
+  let lastMainBounds = null;
+  const childViews = [];
+  const mainWc = new EventEmitter();
+  mainWc.isDestroyed = () => false;
+  mainWc.getURL = () => 'https://gemini.google.com/app';
+  mainWc.getType = () => 'window';
+  mainWc.focus = () => {};
+  mainWc.send = () => {};
+
+  const hostWin = new EventEmitter();
+  hostWin.isDestroyed = () => false;
+  hostWin.isMinimized = () => false;
+  hostWin.getTitle = () => 'Gemini';
+  hostWin.getContentBounds = () => ({x: 0, y: 0, width: windowWidth, height: 800});
+  hostWin.contentView = {
+    children: childViews,
+    addChildView(v) { if (!childViews.includes(v)) childViews.push(v); },
+    removeChildView(v) { const i = childViews.indexOf(v); if (i >= 0) childViews.splice(i, 1); },
+  };
+  childViews.push({webContents: mainWc});
+
+  const views = [];
+  class FakeWebContentsView {
+    constructor() {
+      this.bounds = null;
+      const wc = new EventEmitter();
+      wc.isDestroyed = () => false;
+      wc.getURL = () => 'https://gemini.google.com/app';
+      wc.getType = () => 'window';
+      wc.isLoadingMainFrame = () => false;
+      wc.loadURL = () => {};
+      wc.setWindowOpenHandler = () => {};
+      wc.focus = () => {};
+      wc.send = () => {};
+      wc.close = () => {};
+      wc.executeJavaScript = async () => true;
+      this.webContents = wc;
+      views.push(this);
+    }
+    setBackgroundColor() {}
+    setBounds(b) { this.bounds = b; }
+  }
+
+  let btwMgr;
+  const fakeElectron = {
+    app: appEmitter,
+    BaseWindow: {getAllWindows: () => [hostWin]},
+    WebContentsView: FakeWebContentsView,
+    webContents: {getAllWebContents: () => [mainWc, ...views.map(v => v.webContents)]},
+    shell: {openExternal: async () => {}},
+  };
+  const windowMgr = createWindowManager({
+    electron: fakeElectron,
+    configDir: () => base,
+    cacheDir: () => base,
+    isInternalBtwWebContents: wc => Boolean(btwMgr?.isInternalBtwWebContents?.(wc)),
+    getBtwDrawerWidth: totalW => btwMgr?.getDrawerWidth?.(totalW) || 0,
+  });
+  btwMgr = createBtwManager({
+    electron: fakeElectron,
+    configDir: () => base,
+    getMainWindow: windowMgr.mainWindow,
+    findMainWebContents: windowMgr.findMainWebContents,
+    resolveLocale: () => 'zh_CN',
+  });
+  btwMgr.registerHost(hostWin, () => {
+    lastMainBounds = windowMgr.computeLayoutBounds(hostWin.getContentBounds(), 0, 0).content;
+  }, () => 0);
+
+  const openSt = btwMgr.open({focus: false});
+  assert.equal(openSt.ok, true);
+  assert.equal(openSt.effectiveWidth, 440);
+  assert.equal(openSt.maxWidth, 537);
+  assert.equal(views[0].bounds.y, 0, 'topBarHeight=0 must not fall back to 36px');
+  assert.equal(views[0].bounds.height, 800);
+  assert.equal(lastMainBounds.width + views[0].bounds.width, 960);
+
+  // Cycle at 960px: 440 -> 537 -> 360 -> 460
+  const st1 = btwMgr.setOptions({cycleWidth: true});
+  assert.equal(st1.effectiveWidth, 537);
+  assert.equal(views[0].bounds.width, 537);
+  assert.equal(lastMainBounds.width, 960 - 537);
+
+  const st2 = btwMgr.setOptions({cycleWidth: true});
+  assert.equal(st2.effectiveWidth, 360);
+  assert.equal(views[0].bounds.width, 360);
+  assert.equal(lastMainBounds.width, 960 - 360);
+
+  const st3 = btwMgr.setOptions({cycleWidth: true});
+  assert.equal(st3.effectiveWidth, 460);
+  assert.equal(views[0].bounds.width, 460);
+  assert.equal(lastMainBounds.width, 960 - 460);
+
+  // Verify persisted config on disk
+  const saved = JSON.parse(fs.readFileSync(path.join(base, 'btw.json'), 'utf8'));
+  assert.equal(saved.width, 460);
+
+  // Switch to wide 1440px window and cycle: 460 -> 580 -> 360 -> 460
+  windowWidth = 1440;
+  const stW1 = btwMgr.setOptions({cycleWidth: true});
+  assert.equal(stW1.maxWidth, 720);
+  assert.equal(stW1.effectiveWidth, 580);
+  assert.equal(views[0].bounds.width, 580);
+  assert.equal(lastMainBounds.width, 1440 - 580);
+
+  const stW2 = btwMgr.setOptions({cycleWidth: true});
+  assert.equal(stW2.effectiveWidth, 360);
+  assert.equal(views[0].bounds.width, 360);
+  assert.equal(lastMainBounds.width, 1440 - 360);
+
+  // Verify chrome script uses shared window.__gduBtwState, cycleWidth: true, and narrow-width media query
+  const script = buildBtwChromeScript(stW2, 'zh_CN');
+  assert.match(script, /window\.__gduBtwState/);
+  assert.match(script, /cycleWidth:\s*true/);
+  assert.match(script, /@media\s*\(max-width:\s*430px\)/);
+});

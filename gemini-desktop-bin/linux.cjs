@@ -13,6 +13,7 @@ const {createWindowManager} = require('./linux-window.cjs');
 const {createCaptureManager} = require('./linux-capture-mgr.cjs');
 const {createWorkspaceManager} = require('./linux-workspace.cjs');
 const {createMemoryManager} = require('./linux-memory.cjs');
+const {createBtwManager} = require('./linux-btw.cjs');
 
 const desktopId = 'com.google.Gemini.desktop';
 const stateDir = () => path.join((process.env.XDG_STATE_HOME || '').trim() || path.join(os.homedir(), '.local', 'state'), 'gemini-desktop');
@@ -35,6 +36,7 @@ const autostartFile = () => path.join((process.env.XDG_CONFIG_HOME || '').trim()
 
 function configureUserData() {
   windowMgr.ensureUsageWebContentsGuard();
+  btwMgr.ensureBtwWebContentsGuard();
   require('./linux-userscripts.cjs').init();
   windowMgr.initUiZoom();
   if (app.commandLine.hasSwitch('user-data-dir')) return app.getPath('userData');
@@ -509,6 +511,8 @@ function disableAllUserscriptsFromTray() {
 
 // --- Extracted Subsystem Managers ---
 
+let btwMgr;
+
 const windowMgr = createWindowManager({
   electron,
   cacheDir,
@@ -518,6 +522,20 @@ const windowMgr = createWindowManager({
   getTray: () => tray,
   getQuitting: () => quitting,
   isDevToolsMenuEnabled,
+  isInternalBtwWebContents: wc => Boolean(btwMgr?.isInternalBtwWebContents?.(wc)),
+  getBtwDrawerWidth: totalWidth => btwMgr?.getDrawerWidth?.(totalWidth) || 0,
+  onToggleBtw: opts => btwMgr?.toggle?.(opts),
+});
+
+btwMgr = createBtwManager({
+  electron,
+  configDir,
+  getMainWindow: windowMgr.mainWindow,
+  findMainWebContents: windowMgr.findMainWebContents,
+  resolveLocale,
+});
+app.on?.('before-quit', () => {
+  try { btwMgr.destroyView(); } catch {}
 });
 
 const captureMgr = createCaptureManager({
@@ -1449,6 +1467,16 @@ module.exports = {
   reportUsageSnapshot: windowMgr.reportUsageSnapshot,
   isInternalUsageWindow: windowMgr.isInternalUsageWindow,
   isInternalUsageWebContents: windowMgr.isInternalUsageWebContents,
+  registerBtwHost: btwMgr.registerHost,
+  isInternalBtwWebContents: btwMgr.isInternalBtwWebContents,
+  getBtwState: btwMgr.getState,
+  openBtwDrawer: btwMgr.open,
+  closeBtwDrawer: btwMgr.close,
+  toggleBtwDrawer: btwMgr.toggle,
+  resetBtwDrawer: btwMgr.reset,
+  setBtwOptions: btwMgr.setOptions,
+  askBtwDrawer: btwMgr.ask,
+  destroyBtwView: btwMgr.destroyView,
   getUiZoomState: windowMgr.getUiZoomState,
   setUiZoomFactor: windowMgr.setUiZoomFactor,
   stepUiZoomFactor: windowMgr.stepUiZoomFactor,
