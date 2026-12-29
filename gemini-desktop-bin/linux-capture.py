@@ -30,7 +30,29 @@ def check_required_elements():
         raise MissingDependencyError(f"Missing GStreamer plugin element(s): {', '.join(missing)}")
 
 
+_active_loops = []
+_cancelled = False
+
+
+def _cancel_active_loops():
+    global _cancelled
+    _cancelled = True
+    for active_loop in list(_active_loops):
+        active_loop.quit()
+    return False
+
+
+def _set_bus_flushing(pipeline, flushing):
+    if pipeline is None:
+        return
+    bus = pipeline.get_bus()
+    if bus is not None:
+        bus.set_flushing(flushing)
+
+
 def request(bus, method, signature, *args, **options):
+    if _cancelled:
+        raise SystemExit(0)
     token = 'gemini_' + os.urandom(12).hex()
     options['handle_token'] = GLib.Variant('s', token)
     sender = bus.get_unique_name()[1:].replace('.', '_')
@@ -44,12 +66,20 @@ def request(bus, method, signature, *args, **options):
 
     subscription = bus.signal_subscribe(DEST, 'org.freedesktop.portal.Request', 'Response',
                                         path, None, Gio.DBusSignalFlags.NONE, receive)
+    _active_loops.append(loop)
     try:
         bus.call_sync(DEST, ROOT, CAST, method, GLib.Variant(signature, (*args, options)),
                       None, Gio.DBusCallFlags.NONE, 10000, None)
-        loop.run()
+        if not _cancelled and not response:
+            loop.run()
     finally:
+        try:
+            _active_loops.remove(loop)
+        except ValueError:
+            pass
         bus.signal_unsubscribe(subscription)
+    if _cancelled or not response:
+        raise SystemExit(0)
     code, result = response
     if code == 1:
         raise SystemExit(0)
@@ -110,9 +140,11 @@ def probe_dmabuf():
         formats = dmabuf_formats(caps)
         if formats.is_empty():
             raise StartFailed('No importable DRM formats')
+        _set_bus_flushing(pipeline, True)
         return pipeline, formats
     except (GLib.Error, StartFailed) as error:
         if pipeline is not None:
+            _set_bus_flushing(pipeline, True)
             pipeline.set_state(Gst.State.NULL)
         print(f'DMA-BUF unavailable: {error}. Using system memory.', file=sys.stderr)
         return None, Gst.Caps.new_empty()
@@ -148,15 +180,22 @@ def check_linear_frame(sample):
 
 def import_frame(importer, sample):
     check_linear_frame(sample)
-    if importer.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-        raise StartFailed('Cannot start DMA-BUF import')
-    if importer.get_by_name('input').emit('push-sample', sample) == Gst.FlowReturn.OK:
-        frame = importer.get_by_name('output').emit('try-pull-sample', 4 * Gst.SECOND)
-        if frame is not None:
-            return frame
-    error = importer.get_bus().pop_filtered(Gst.MessageType.ERROR)
-    reason = error.parse_error()[0] if error else sample.get_caps().to_string()
-    raise ImportFailed(f'DMA-BUF import failed: {reason}')
+    bus = importer.get_bus() if importer is not None else None
+    if bus is not None:
+        bus.set_flushing(False)
+    try:
+        if importer.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise StartFailed('Cannot start DMA-BUF import')
+        if importer.get_by_name('input').emit('push-sample', sample) == Gst.FlowReturn.OK:
+            frame = importer.get_by_name('output').emit('try-pull-sample', 4 * Gst.SECOND)
+            if frame is not None:
+                return frame
+        error = bus.pop_filtered(Gst.MessageType.ERROR) if bus is not None else None
+        reason = error.parse_error()[0] if error else sample.get_caps().to_string()
+        raise ImportFailed(f'DMA-BUF import failed: {reason}')
+    finally:
+        if bus is not None:
+            bus.set_flushing(True)
 
 
 def capture_caps(formats):
@@ -223,6 +262,7 @@ def stream_selected(bus, session, node, kind):
                 break
     finally:
         if importer is not None:
+            _set_bus_flushing(importer, True)
             importer.set_state(Gst.State.NULL)
     stream_once(bus, session, node, kind, raw, None)
 
@@ -261,21 +301,53 @@ def serve(pipeline, kind, timeout_ms=3000, importer=None):
     sources = []
     started = False
     cancelled = False
+    stdin_fd = sys.stdin.fileno()
+    stdin_buf = bytearray()
+    was_blocking = None
+    try:
+        was_blocking = os.get_blocking(stdin_fd)
+        os.set_blocking(stdin_fd, False)
+    except OSError:
+        was_blocking = None
 
     def emit(sample, limit):
         print(json.dumps({'kind': kind, 'png': png(sample, limit, importer)}), flush=True)
 
-    def read_command(*_):
+    def read_command(_source, condition):
         nonlocal cancelled
-        if sys.stdin.readline() != 'frame\n':
+        eof = False
+        while True:
+            try:
+                chunk = os.read(stdin_fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            stdin_buf.extend(chunk)
+
+        while b'\n' in stdin_buf:
+            idx = stdin_buf.index(b'\n')
+            line = bytes(stdin_buf[:idx + 1])
+            del stdin_buf[:idx + 1]
+            if line != b'frame\n':
+                cancelled = True
+                loop.quit()
+                return False
+            try:
+                emit(sink.get_property('last-sample'), 2560)
+            except Exception as error:
+                print(error, file=sys.stderr)
+                loop.quit()
+                return False
+
+        if eof or (condition & GLib.IO_HUP) or len(stdin_buf) > 64:
             cancelled = True
             loop.quit()
             return False
-        try:
-            emit(sink.get_property('last-sample'), 2560)
-        except Exception as error:
-            print(error, file=sys.stderr)
-            loop.quit()
         return True
 
     def first_frame():
@@ -299,51 +371,85 @@ def serve(pipeline, kind, timeout_ms=3000, importer=None):
             loop.quit()
         return False
 
+    _active_loops.append(loop)
     try:
         if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise StartFailed('Cannot start PipeWire capture')
-        sources.append(GLib.io_add_watch(sys.stdin, GLib.PRIORITY_DEFAULT,
+        sources.append(GLib.io_add_watch(stdin_fd, GLib.PRIORITY_DEFAULT,
                                          GLib.IO_IN | GLib.IO_HUP, read_command))
         sources.append(GLib.timeout_add(50, first_frame))
         sources.append(GLib.timeout_add(timeout_ms, deadline))
-        loop.run()
-        if not started and not cancelled:
+        if not _cancelled:
+            loop.run()
+        if not started and not cancelled and not _cancelled:
             raise failure
     finally:
+        try:
+            _active_loops.remove(loop)
+        except ValueError:
+            pass
         for source_id in sources:
             source = loop.get_context().find_source_by_id(source_id)
             if source:
                 source.destroy()
+        if was_blocking is not None:
+            try:
+                os.set_blocking(stdin_fd, was_blocking)
+            except OSError:
+                pass
         pipeline.set_state(Gst.State.NULL)
         bus.remove_signal_watch()
 
 
 def main():
+    global _cancelled
+    _cancelled = False
     Gst.init(None)
     try:
         check_required_elements()
     except MissingDependencyError as error:
         print(f'missing-dependency: {error}', file=sys.stderr)
         raise SystemExit(2)
+    watch_active = True
+
+    def on_hup(*_):
+        nonlocal watch_active
+        watch_active = False
+        return _cancel_active_loops()
+
     # EOF also releases the portal while waiting for the user to choose a source.
-    watch = GLib.io_add_watch(sys.stdin, GLib.PRIORITY_DEFAULT, GLib.IO_HUP, lambda *_: os._exit(0))
+    watch = GLib.io_add_watch(sys.stdin, GLib.PRIORITY_DEFAULT, GLib.IO_HUP, on_hup)
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    session = request(bus, 'CreateSession', '(a{sv})', session_handle_token=GLib.Variant(
-        's', 'gemini_' + os.urandom(12).hex()))['session_handle']
-    bus.signal_subscribe(DEST, SESSION, 'Closed', session, None, Gio.DBusSignalFlags.NONE,
-                         lambda *_: os._exit(0))
+    session = None
+    closed_sub = None
     try:
+        session = request(bus, 'CreateSession', '(a{sv})', session_handle_token=GLib.Variant(
+            's', 'gemini_' + os.urandom(12).hex()))['session_handle']
+        closed_sub = bus.signal_subscribe(DEST, SESSION, 'Closed', session, None, Gio.DBusSignalFlags.NONE,
+                                          lambda *_: _cancel_active_loops())
         node, kind = select_source(bus, session)
-        GLib.source_remove(watch)
+        if watch_active and isinstance(watch, int) and watch > 0:
+            GLib.source_remove(watch)
+        watch_active = False
         stream_selected(bus, session, node, kind)
     finally:
-        try:
-            bus.call_sync(DEST, session, SESSION, 'Close', None, None, Gio.DBusCallFlags.NONE, 1000, None)
-        except GLib.Error as error:
-            # Cancellation can remove the session before Close reaches the portal.
-            gone = (Gio.DBusError.UNKNOWN_METHOD, Gio.DBusError.UNKNOWN_OBJECT)
-            if not any(error.matches(Gio.dbus_error_quark(), code) for code in gone):
-                raise
+        if watch_active and isinstance(watch, int) and watch > 0:
+            GLib.source_remove(watch)
+        watch_active = False
+        if closed_sub is not None and isinstance(closed_sub, int):
+            try:
+                bus.signal_unsubscribe(closed_sub)
+            except Exception:
+                pass
+        _cancelled = False
+        if session is not None:
+            try:
+                bus.call_sync(DEST, session, SESSION, 'Close', None, None, Gio.DBusCallFlags.NONE, 1000, None)
+            except GLib.Error as error:
+                # Cancellation can remove the session before Close reaches the portal.
+                gone = (Gio.DBusError.UNKNOWN_METHOD, Gio.DBusError.UNKNOWN_OBJECT)
+                if not any(error.matches(Gio.dbus_error_quark(), code) for code in gone):
+                    raise
 
 
 if __name__ == '__main__':

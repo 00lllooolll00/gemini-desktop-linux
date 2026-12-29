@@ -55,6 +55,78 @@ class PortalTest(unittest.TestCase):
             connect.assert_not_called()
         self.assertIn('missing-dependency: Missing GStreamer plugin element(s): pipewiresrc', stderr.getvalue())
 
+    def test_io_hup_during_portal_request_quits_mainloop_and_closes_session(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader) as stdin, os.fdopen(writer, 'w') as stdin_writer, \
+                patch('sys.stdin', stdin), \
+                patch.object(capture, 'check_required_elements'), \
+                patch.object(capture.Gio, 'bus_get_sync') as connect, \
+                patch.object(os, '_exit', side_effect=AssertionError('must not call os._exit')):
+            bus = connect.return_value
+            bus.get_unique_name.return_value = ':1.99'
+            bus.signal_subscribe.return_value = 42
+            call_count = {'n': 0}
+
+            def fake_call_sync(_dest, obj_path, iface, method, *_args):
+                if method == 'SelectSources':
+                    # Close stdin while SelectSources mainloop is running -> triggers IO_HUP
+                    capture.GLib.idle_add(lambda: (stdin_writer.close(), False)[1])
+                elif method == 'Close':
+                    call_count['n'] += 1
+                    self.assertEqual(obj_path, '/session/test')
+                    self.assertEqual(iface, capture.SESSION)
+
+            bus.call_sync.side_effect = fake_call_sync
+
+            orig_request = capture.request
+
+            def fake_request(b, method, sig, *args, **kwargs):
+                if method == 'CreateSession':
+                    return {'session_handle': '/session/test'}
+                return orig_request(b, method, sig, *args, **kwargs)
+
+            with patch.object(capture, 'request', side_effect=fake_request):
+                with self.assertRaises(SystemExit) as exc:
+                    capture.main()
+            self.assertEqual(exc.exception.code, 0)
+            self.assertEqual(call_count['n'], 1, 'Portal Session.Close must run in finally on IO_HUP')
+
+
+class StdinBufferTest(unittest.TestCase):
+    def test_serve_processes_batched_and_split_frame_commands(self):
+        pipeline = Gst.parse_launch(
+            'videotestsrc is-live=true ! video/x-raw,width=64,height=64 ! '
+            'fakesink name=latest sync=false enable-last-sample=true')
+        reader, writer = os.pipe()
+        emitted = []
+
+        def fake_png(_sample, limit, _importer):
+            emitted.append(limit)
+            return f'data:image/png;base64,{limit}'
+
+        def drive_stdin():
+            if not emitted:
+                return True
+            os.write(writer, b'frame\nframe\n')
+            capture.GLib.timeout_add(30, lambda: (os.write(writer, b'fra'), False)[1])
+            capture.GLib.timeout_add(60, lambda: (os.write(writer, b'me\n'), False)[1])
+            capture.GLib.timeout_add(100, lambda: (os.close(writer), False)[1])
+            return False
+
+        stdout = io.StringIO()
+        with os.fdopen(reader) as stdin, patch('sys.stdin', stdin), \
+                patch('sys.stdout', stdout), \
+                patch.object(capture, 'png', side_effect=fake_png):
+            tid = capture.GLib.timeout_add(40, drive_stdin)
+            try:
+                capture.serve(pipeline, 1, timeout_ms=2000)
+            finally:
+                src = capture.GLib.MainContext.default().find_source_by_id(tid)
+                if src:
+                    src.destroy()
+        self.assertEqual(emitted, [320, 2560, 2560, 2560])
+        self.assertEqual(pipeline.get_state(0).state, Gst.State.NULL)
+
 
 class FrameRateTest(unittest.TestCase):
     def test_variable_rate_caps(self):
@@ -176,6 +248,49 @@ class DmaBufTest(unittest.TestCase):
                 capture.serve(pipeline, 1, timeout_ms=1000)
             load.assert_called_once()
         self.assertEqual(pipeline.get_state(0).state, Gst.State.NULL)
+
+    def test_importer_bus_is_flushed_after_import_success_and_failure(self):
+        importer = Gst.parse_launch(
+            'appsrc name=input format=time ! fakesink name=output sync=false async=false enable-last-sample=false')
+        importer.set_state(Gst.State.READY)
+        bus = importer.get_bus()
+        self.assertTrue(bus.have_pending(), 'READY transition should initially queue bus messages')
+        capture._set_bus_flushing(importer, True)
+        self.assertFalse(bus.have_pending(), 'set_flushing(True) must clear queued bus messages')
+
+        caps = Gst.Caps.from_string('video/x-raw,format=RGBA,width=2,height=2')
+        buf = Gst.Buffer.new_allocate(None, 16, None)
+        sample = Gst.Sample.new(buf, caps, None, None)
+
+        # Success path: push returns OK and try-pull-sample returns sample; bus must end flushed with 0 pending
+        with patch.object(capture, 'check_linear_frame'), \
+                patch.object(importer, 'get_by_name') as get_elem:
+            inp = get_elem.side_effect = lambda name: (
+                type('In', (), {'emit': lambda _s, *_a: Gst.FlowReturn.OK})()
+                if name == 'input' else
+                type('Out', (), {'emit': lambda _s, *_a: sample})()
+            )
+            _ = inp
+            out = capture.import_frame(importer, sample)
+            self.assertIs(out, sample)
+        self.assertFalse(bus.have_pending(), 'importer GstBus must not retain messages after import_frame')
+
+        # Error path: posted ERROR is parsed into ImportFailed and bus still ends flushed
+        with patch.object(capture, 'check_linear_frame'), \
+                patch.object(importer, 'get_by_name') as get_elem:
+            def fail_elem(name):
+                if name == 'input':
+                    def emit_fail(*_a):
+                        bus.post(Gst.Message.new_error(importer, capture.GLib.Error('gl upload boom'), 'dbg'))
+                        return Gst.FlowReturn.ERROR
+                    return type('In', (), {'emit': emit_fail})()
+                return type('Out', (), {'emit': lambda *_a: None})()
+
+            get_elem.side_effect = fail_elem
+            with self.assertRaisesRegex(capture.ImportFailed, 'gl upload boom'):
+                capture.import_frame(importer, sample)
+        self.assertFalse(bus.have_pending(), 'importer GstBus must be flushed after error path too')
+        importer.set_state(Gst.State.NULL)
 
 
 if __name__ == '__main__':

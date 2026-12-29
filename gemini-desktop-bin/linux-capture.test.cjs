@@ -474,3 +474,36 @@ capture['serve'](pipeline, 1)`], {cwd: __dirname, stdio: ['pipe', 'pipe', 'inher
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
 }));
+
+test('GStreamer handles batched multi-line and split stdin commands without hanging', {timeout: 12000}, t => withGStreamer(t, async python => {
+  const child = spawn(python, ['-I', '-c', `
+import runpy
+capture = runpy.run_path('linux-capture.py')
+Gst = capture['Gst']
+Gst.init(None)
+pipeline = Gst.parse_launch('videotestsrc is-live=true pattern=ball ! '
+                            'video/x-raw,width=640,height=360 ! fakesink name=latest sync=false')
+capture['serve'](pipeline, 1)`], {cwd: __dirname, stdio: ['pipe', 'pipe', 'inherit']});
+  t.after(() => child.kill());
+  const exit = once(child, 'exit');
+  const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+  async function read(width) {
+    const {png} = JSON.parse((await lines.next()).value);
+    const bytes = Buffer.from(png.split(',')[1], 'base64');
+    assert.equal(bytes.toString('ascii', 1, 4), 'PNG');
+    assert.equal(bytes.readUInt32BE(16), width);
+    return png;
+  }
+  await read(320);
+  // Write two commands in a single chunk (buffered readline would stall on the 2nd)
+  child.stdin.write('frame\nframe\n');
+  await read(640);
+  await read(640);
+  // Write a split command across two chunks
+  child.stdin.write('fra');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  child.stdin.write('me\n');
+  await read(640);
+  child.stdin.end();
+  assert.deepEqual(await exit, [0, null]);
+}));
