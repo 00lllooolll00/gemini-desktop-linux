@@ -386,10 +386,10 @@ function isSameTrigger(a, b) {
 function bypassCurrentTrigger() {
   const trig = state.trigger;
   const editor = state.editor;
-  if (trig) {
+  closePopup(0, {preserveBypass: true});
+  if (trig && trig.node && trig.node.isConnected !== false) {
     state.bypassedTrigger = { node: trig.node, startOffset: trig.startOffset };
   }
-  closePopup(0);
   if (editor) {
     try {
       editor.focus();
@@ -783,20 +783,25 @@ function scrollActiveRowIntoView(listEl) {
   }
 }
 
-function closePopup(unsuppressDelayMs = 0) {
+function closePopup(unsuppressDelayMs = 0, {preserveBypass = false} = {}) {
   if (state.debounceTimer) {
     clearTimeout(state.debounceTimer);
     state.debounceTimer = null;
   }
   state.searchSeq++;
   state.open = false;
+  state.editor = null;
   state.trigger = null;
+  if (!preserveBypass) {
+    state.bypassedTrigger = null;
+  }
   state.items = [];
   state.lineSuffix = '';
   state.activeIndex = 0;
   state.loading = false;
   state.error = '';
   popupEl.style.display = 'none';
+  popupEl.textContent = '';
   setNativeSuppressed(false, unsuppressDelayMs);
 }
 
@@ -818,7 +823,7 @@ async function triggerSearch(forceRefresh = false) {
       limit: SEARCH_LIMIT,
       refresh: forceRefresh,
     });
-    if (seq !== state.searchSeq || !state.trigger) return;
+    if (seq !== state.searchSeq || !state.trigger || !state.editor || state.editor.isConnected === false) return;
     state.loading = false;
     if (!res || res.ok === false) {
       closePopup(0);
@@ -851,17 +856,20 @@ function evaluateCaret(immediate = false) {
   const editor = findChatEditor(document.activeElement);
   if (!editor) {
     state.bypassedTrigger = null;
-    if (state.open || state.trigger) closePopup(0);
+    if (state.open || state.trigger || state.editor) closePopup(0);
     return;
   }
   const trig = getTriggerAtCaret(editor);
   if (!trig) {
     state.bypassedTrigger = null;
-    if (state.open || state.trigger) closePopup(0);
+    if (state.open || state.trigger || state.editor) closePopup(0);
     return;
   }
+  if (state.bypassedTrigger && state.bypassedTrigger.node?.isConnected === false) {
+    state.bypassedTrigger = null;
+  }
   if (isSameTrigger(trig, state.bypassedTrigger)) {
-    if (state.open) closePopup(0);
+    if (state.open || state.trigger || state.editor) closePopup(0, {preserveBypass: true});
     return;
   }
   state.bypassedTrigger = null;
@@ -972,7 +980,16 @@ function onKeyDown(ev) {
 }
 
 function onMouseDown(ev) {
-  if (!state.open) return;
+  if (!state.open) {
+    if (state.editor || state.bypassedTrigger) {
+      const clickedEditor = ev?.target ? findChatEditor(ev.target) : null;
+      if (!clickedEditor || state.bypassedTrigger?.node?.isConnected === false) {
+        state.editor = null;
+        state.bypassedTrigger = null;
+      }
+    }
+    return;
+  }
   if (popupEl.contains(ev.target)) return;
   if (state.editor && state.editor.contains(ev.target)) {
     setTimeout(() => evaluateCaret(false), 0);
@@ -985,21 +1002,27 @@ function onResizeOrScroll() {
   if (state.open) positionPopup();
 }
 
+function onRouteChange() {
+  closePopup(0);
+}
+
 document.addEventListener('input', onInput, true);
 document.addEventListener('keyup', onKeyUp, true);
 document.addEventListener('keydown', onKeyDown, true);
 document.addEventListener('mousedown', onMouseDown, true);
 window.addEventListener('resize', onResizeOrScroll, true);
 window.addEventListener('scroll', onResizeOrScroll, true);
+const unsubRoute = geminiUserscript.onRouteChange(onRouteChange);
 
 geminiUserscript.onCleanup(() => {
-  closePopup();
+  closePopup(0);
   document.removeEventListener('input', onInput, true);
   document.removeEventListener('keyup', onKeyUp, true);
   document.removeEventListener('keydown', onKeyDown, true);
   document.removeEventListener('mousedown', onMouseDown, true);
   window.removeEventListener('resize', onResizeOrScroll, true);
   window.removeEventListener('scroll', onResizeOrScroll, true);
+  unsubRoute();
   if (popupEl && popupEl.parentNode) popupEl.parentNode.removeChild(popupEl);
   if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
 });

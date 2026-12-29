@@ -862,7 +862,7 @@ function checkTurnCompletion() {
   wasGenerating = generating;
 }
 
-const observer = new MutationObserver(records => {
+const unsubDom = geminiUserscript.onDomMutation(records => {
   if (disposed) return;
   if (!barEl || !barEl.isConnected) {
     scheduleMount();
@@ -872,17 +872,12 @@ const observer = new MutationObserver(records => {
   if (isPureStreamMutation(records)) return;
   scheduleBarPositionSync();
   scheduleTurnCompletionCheck();
-});
-
-if (document.body) {
-  observer.observe(document.body, {childList: true, subtree: true});
-}
+}, {childList: true});
 
 const onPopState = () => scheduleMount();
 const onResize = () => scheduleBarPositionSync();
-window.addEventListener('popstate', onPopState);
+const unsubRoute = geminiUserscript.onRouteChange(onPopState);
 window.addEventListener('resize', onResize, {passive: true});
-window.navigation?.addEventListener?.('currententrychange', onPopState);
 
 // Initial load: hydrate instantly from local/main cache, then trigger low-frequency sync
 currentSnapshot = readLocalCache();
@@ -902,10 +897,9 @@ relTimeTimer = setInterval(() => {
 
 return () => {
   disposed = true;
-  observer.disconnect();
-  window.removeEventListener('popstate', onPopState);
+  unsubDom();
+  unsubRoute();
   window.removeEventListener('resize', onResize);
-  window.navigation?.removeEventListener?.('currententrychange', onPopState);
   if (mountTimer) clearTimeout(mountTimer);
   if (turnTimer) clearTimeout(turnTimer);
   if (noticeTimer) clearTimeout(noticeTimer);

@@ -361,19 +361,14 @@ function isTurnStreamOnly(records) {
   return true;
 }
 
-const observer = new MutationObserver(records => {
+const unsubDom = geminiUserscript.onDomMutation(records => {
   if (disposed || isTurnStreamOnly(records)) return;
   handleStateTransition();
-});
-
-if (document.body) {
-  observer.observe(document.body, {childList: true, subtree: true});
-}
+}, {childList: true});
 
 const onRouteChange = () => handleStateTransition();
 document.addEventListener('click', onDocumentClick, true);
-window.addEventListener('popstate', onRouteChange);
-window.navigation?.addEventListener?.('currententrychange', onRouteChange);
+const unsubRoute = geminiUserscript.onRouteChange(onRouteChange);
 
 async function hydrateConfig() {
   const bridge = window.geminiLinuxModel;
@@ -407,10 +402,9 @@ hydrateConfig();
 
 return () => {
   disposed = true;
-  observer.disconnect();
+  unsubDom();
   document.removeEventListener('click', onDocumentClick, true);
-  window.removeEventListener('popstate', onRouteChange);
-  window.navigation?.removeEventListener?.('currententrychange', onRouteChange);
+  unsubRoute();
   if (typeof unsubscribeChanged === 'function') {
     try { unsubscribeChanged(); } catch {}
     unsubscribeChanged = null;

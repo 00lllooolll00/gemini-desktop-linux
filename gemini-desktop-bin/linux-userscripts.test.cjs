@@ -1121,6 +1121,7 @@ function createMiniDomStub() {
       this.title = '';
       this.href = '';
       this.download = '';
+      this.dataset = {};
     }
     get parentElement() {
       return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
@@ -1786,10 +1787,11 @@ test('built-in auto-allow-actions.js approves safe actions by policy, blocks des
   assert.equal(wc._window.confirm('Are you sure you want to delete this chat?'), false);
   assert.equal(origConfirmCalls.length, 1);
 
-  // Pause via main widget button -> confirm passes through
+  // Pause via main widget button -> confirm passes through & hub drops subtree attributes
   widget.querySelector('.gdu-auto-allow-main-btn').click();
   assert.equal(wc._window.confirm('Allow tool execution?'), false);
   assert.equal(origConfirmCalls.length, 2);
+  assert.equal(wc._window.__geminiUserscripts.hubStatus().domAttributes, false);
 
   // Cleanup restores window.confirm, removes widget/popover/styles, disconnects observer
   wc._window.__geminiUserscripts.cleanupAll();
@@ -1797,7 +1799,8 @@ test('built-in auto-allow-actions.js approves safe actions by policy, blocks des
   assert.equal(document.querySelector('#gdu-auto-allow-widget'), null);
   assert.equal(document.querySelector('#gdu-auto-allow-popover'), null);
   assert.equal(document.adoptedStyleSheets.length, 0);
-  assert.equal(observerDisconnects, 1);
+  assert.equal(wc._window.__geminiUserscripts.hubStatus().domObserving, false);
+  assert.ok(observerDisconnects >= 1);
 });
 
 test('built-in auto-allow-actions.js falls back to floating on main, migrates inline on DOM mount, and stays inline-only on minichat', async t => {
@@ -3509,6 +3512,387 @@ test('chat-folders.js skips Enter project-memory auto-injection while @file popu
   wc._window.__geminiUserscripts.cleanupAll();
 });
 
+test('chat-folders.js ignores /tmp project memory during draft auto-injection and omits /tmp project memory actions', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'zh_CN';
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['chat-folders.js']});
+
+  const runScenario = async ({globalEntries}) => {
+    const wc = makeVmWebContents('https://gemini.google.com/app');
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+    const {document} = createMiniDomStub();
+    document.getElementById = id => document.querySelector(`#${id}`);
+    const h = (tag, attrs = {}, children = []) => {
+      const el = document.createElement(tag);
+      el.isConnected = true;
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      for (const c of children) {
+        el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+      }
+      return el;
+    };
+    const editor = h('div', {class: 'ql-editor', contenteditable: 'true'}, ['hello tmp']);
+    editor.focus = () => {};
+    const chatsSec = h('expandable-section', {'data-test-id': 'chats-expandable-section'});
+    const sidenavContent = h('side-navigation-content', {}, [chatsSec]);
+    document.body.appendChild(sidenavContent);
+    document.body.appendChild(h('rich-textarea', {}, [editor]));
+
+    Object.assign(wc._ctx, {
+      document,
+      addEventListener() {},
+      removeEventListener() {},
+      clearInterval,
+      setInterval,
+      Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+      InputEvent: class {
+        constructor(type, init = {}) {
+          this.type = type;
+          Object.assign(this, init);
+        }
+      },
+      location: {href: 'https://gemini.google.com/app', pathname: '/app'},
+      navigation: {addEventListener() {}, removeEventListener() {}},
+      getSelection: () => null,
+      geminiNative: {
+        async listConnectedFolders() {
+          return {mounted: ['/tmp', '/work/proj'], attached: ['/tmp']};
+        },
+        onConnectedFoldersChanged: () => () => {},
+      },
+      geminiLinuxFolders: {
+        async getState() {
+          return {
+            ok: true,
+            mounted: ['/tmp', '/work/proj'],
+            byChat: {},
+            prefs: {aliases: {}, virtualFolders: [], chatIndex: {}},
+          };
+        },
+        async getMemoryState() {
+          return {
+            ok: true,
+            backend: 'kettu-markdown',
+            autoInjectOnFirstMessage: true,
+            memoryRoot: '/tmp/mem',
+            global: {
+              scopeKey: 'global',
+              layer: 'global',
+              label: 'Global',
+              entries: globalEntries,
+            },
+            scopes: {
+              'local:/tmp': {
+                scopeKey: 'local:/tmp',
+                layer: 'project',
+                label: 'tmp',
+                projectKey: 'tmp-deadbeef',
+                entries: [
+                  {
+                    id: 'stale-tmp',
+                    title: 'Stale Tmp Fact',
+                    description: 'MUST_NOT_LEAK_INTO_TMP_DRAFT',
+                    content: 'Old tmp note',
+                    pinned: false,
+                  },
+                ],
+              },
+              'local:/work/proj': {
+                scopeKey: 'local:/work/proj',
+                layer: 'project',
+                label: 'proj',
+                projectKey: 'proj-12345678',
+                entries: [
+                  {
+                    id: 'proj-fact',
+                    title: 'Proj Fact',
+                    description: 'Real project fact',
+                    content: 'Real project detail',
+                    pinned: false,
+                  },
+                ],
+              },
+            },
+            scopeMeta: {
+              global: {layer: 'global', memoryDir: '/tmp/mem/global'},
+              'local:/work/proj': {layer: 'project', projectKey: 'proj-12345678', memoryDir: '/tmp/mem/projects/proj-12345678'},
+            },
+          };
+        },
+        onChanged: () => () => {},
+      },
+    });
+
+    await mgr.injectIntoWebContents(wc);
+    assert.equal(mgr.getState().scripts.find(s => s.filename === 'chat-folders.js').lastError, null);
+    await new Promise(r => setTimeout(r, 80));
+
+    const ev = {
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      target: editor,
+      preventDefault() {},
+      stopPropagation() {},
+    };
+    for (const fn of [...(document._listeners?.get('keydown') || [])]) {
+      fn(ev);
+    }
+
+    const resultText = editor.textContent;
+    const rows = document.querySelectorAll('.gcf-folder-row');
+    const tmpRow = rows.find(r => r.title === '/tmp');
+    const projRow = rows.find(r => r.title === '/work/proj');
+    const tmpButtons = tmpRow ? tmpRow.querySelectorAll('button') : [];
+    const projButtons = projRow ? projRow.querySelectorAll('button') : [];
+    const tmpMemDot = tmpRow ? tmpRow.querySelector('.gcf-mem-dot') : null;
+    wc._window.__geminiUserscripts.cleanupAll();
+    return {resultText, tmpRow, projRow, tmpButtons, projButtons, tmpMemDot};
+  };
+
+  // Case 1: /tmp-only draft with global memory injects ONLY Global + ephemeral notice, never /tmp project memory.
+  const withGlobal = await runScenario({
+    globalEntries: [
+      {id: 'lang-zh', title: 'Language', description: 'Reply in Simplified Chinese', content: 'Use zh-CN', pinned: true},
+    ],
+  });
+  assert.match(withGlobal.resultText, /\[Memory Index \| MCP: memory\]/);
+  assert.match(withGlobal.resultText, /Global:/);
+  assert.match(withGlobal.resultText, /- \[lang-zh\] Language: Reply in Simplified Chinese \[pinned\]/);
+  assert.match(withGlobal.resultText, /this \/tmp scratch chat has no project memory layer/);
+  assert.equal(withGlobal.resultText.includes('MUST_NOT_LEAK_INTO_TMP_DRAFT'), false);
+  assert.equal(withGlobal.resultText.includes('Project (tmp):'), false);
+  assert.ok(withGlobal.tmpRow, 'expected /tmp row rendered');
+  assert.ok(withGlobal.projRow, 'expected /work/proj row rendered');
+  assert.equal(withGlobal.tmpMemDot, null, '/tmp row must not display a project memory dot');
+  assert.equal(withGlobal.tmpButtons.length, 2, '/tmp row must omit project memory action button (only + and ...)');
+  assert.equal(withGlobal.projButtons.length, 3, 'real project row must retain project memory button');
+
+  // Case 2: /tmp-only draft without global memory injects nothing at all even if stale local:/tmp entries exist.
+  const withoutGlobal = await runScenario({globalEntries: []});
+  assert.equal(withoutGlobal.resultText, 'hello tmp');
+});
+
+test('chat-folders.js starts virtual project draft, injects virtual memory index, shows banner, and auto-binds new chat', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'zh_CN';
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['chat-folders.js']});
+
+  const wc = makeVmWebContents('https://gemini.google.com/app');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+  const {document} = createMiniDomStub();
+  document.getElementById = id => document.querySelector(`#${id}`);
+  const h = (tag, attrs = {}, children = []) => {
+    const el = document.createElement(tag);
+    el.isConnected = true;
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    for (const c of children) {
+      el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    }
+    return el;
+  };
+  const editor = h('div', {class: 'ql-editor', contenteditable: 'true'}, ['检查路由配置']);
+  editor.focus = () => {};
+  const chatsSec = h('expandable-section', {'data-test-id': 'chats-expandable-section'});
+  const sidenavContent = h('side-navigation-content', {}, [chatsSec]);
+  document.body.appendChild(sidenavContent);
+  document.body.appendChild(h('rich-textarea', {}, [editor]));
+
+  const loc = {href: 'https://gemini.google.com/app', pathname: '/app', assign() {}};
+  const navListeners = [];
+  const preparedVirtualCalls = [];
+  const savedPatches = [];
+  let virtualFoldersState = [{id: 'vf_cfg', name: '配置中心', pinned: false, chatIds: []}];
+
+  Object.assign(wc._ctx, {
+    document,
+    addEventListener() {},
+    removeEventListener() {},
+    clearInterval,
+    setInterval,
+    Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+    InputEvent: class {
+      constructor(type, init = {}) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    location: loc,
+    navigation: {
+      addEventListener(ev, fn) { if (ev === 'currententrychange') navListeners.push(fn); },
+      removeEventListener() {},
+    },
+    getSelection: () => null,
+    geminiNative: {
+      async listConnectedFolders() {
+        return {mounted: ['/tmp'], attached: ['/tmp']};
+      },
+      onConnectedFoldersChanged: () => () => {},
+    },
+    geminiLinuxFolders: {
+      async getState() {
+        return {
+          ok: true,
+          mounted: ['/tmp'],
+          byChat: {},
+          prefs: {aliases: {}, virtualFolders: virtualFoldersState, chatIndex: {}},
+        };
+      },
+      async saveState(patch) {
+        savedPatches.push(patch);
+        if (Array.isArray(patch.virtualFolders)) {
+          virtualFoldersState = patch.virtualFolders;
+        }
+        return {
+          ok: true,
+          mounted: ['/tmp'],
+          byChat: {},
+          prefs: {aliases: {}, virtualFolders: virtualFoldersState, chatIndex: {}},
+        };
+      },
+      async prepareDraftVirtualGroup(groupId) {
+        preparedVirtualCalls.push(groupId);
+        if (!groupId) return {ok: true, cleared: true, groupId: '', groupName: ''};
+        return {ok: true, groupId, groupName: '配置中心', appliedImmediately: true};
+      },
+      async getPendingDraftVirtualGroup() {
+        const last = preparedVirtualCalls[preparedVirtualCalls.length - 1] || '';
+        return {ok: true, groupId: last, groupName: last ? '配置中心' : ''};
+      },
+      async getMemoryState() {
+        return {
+          ok: true,
+          backend: 'kettu-markdown',
+          autoInjectOnFirstMessage: true,
+          memoryRoot: '/tmp/mem',
+          global: {
+            scopeKey: 'global',
+            layer: 'global',
+            label: 'Global',
+            entries: [
+              {id: 'lang-zh', title: 'Language', description: 'Always reply in zh-CN', content: 'zh-CN', pinned: true},
+            ],
+          },
+          scopes: {
+            'virtual:vf_cfg': {
+              scopeKey: 'virtual:vf_cfg',
+              layer: 'virtual',
+              label: '配置中心',
+              projectKey: 'vf_cfg',
+              entries: [
+                {
+                  id: 'vlan-map',
+                  title: 'VLAN Map',
+                  description: 'VLAN 10 is management, VLAN 20 is LAN',
+                  content: 'DETAILED_VLAN_BODY_NOT_INLINE',
+                  pinned: false,
+                },
+              ],
+            },
+          },
+          scopeMeta: {
+            global: {layer: 'global', memoryDir: '/tmp/mem/global'},
+            'virtual:vf_cfg': {layer: 'virtual', projectKey: 'vf_cfg', memoryDir: '/tmp/mem/groups/vf_cfg'},
+          },
+        };
+      },
+      onChanged: () => () => {},
+    },
+  });
+
+  await mgr.injectIntoWebContents(wc);
+  assert.equal(mgr.getState().scripts.find(s => s.filename === 'chat-folders.js').lastError, null);
+  await new Promise(r => setTimeout(r, 80));
+
+  // 1. Click "+" on the virtual project row to arm the virtual project draft.
+  const vfRow = document.querySelectorAll('.gcf-folder-row').find(r => r.title === '配置中心');
+  assert.ok(vfRow, 'expected virtual project row rendered');
+  const newVirtualBtn = vfRow.querySelectorAll('button').find(b => b.title === '在此虚拟项目新建对话');
+  assert.ok(newVirtualBtn, 'expected new chat button on virtual project row');
+  newVirtualBtn.click();
+  await new Promise(r => setTimeout(r, 50));
+
+  assert.deepEqual(preparedVirtualCalls, ['vf_cfg']);
+  const banner = document.querySelector('.gcf-virtual-banner');
+  assert.ok(banner, 'expected active virtual project banner in draft');
+  assert.match(banner.textContent, /虚拟项目：配置中心/);
+
+  // 2. Pressing Enter injects BOTH virtual project memory and Global memory (and NOT /tmp no-project notice).
+  const dispatchEnter = () => {
+    const ev = {
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      target: editor,
+      preventDefault() {},
+      stopPropagation() {},
+    };
+    for (const fn of [...(document._listeners?.get('keydown') || [])]) fn(ev);
+  };
+  dispatchEnter();
+  assert.match(editor.textContent, /\[Memory Index \| MCP: memory\]/);
+  assert.match(editor.textContent, /Project \(配置中心\):/);
+  assert.match(editor.textContent, /- \[vlan-map\] VLAN Map: VLAN 10 is management, VLAN 20 is LAN/);
+  assert.match(editor.textContent, /Global:/);
+  assert.match(editor.textContent, /project layer is bound to virtual project "配置中心"/);
+  assert.equal(editor.textContent.includes('has no project memory layer'), false);
+  assert.equal(editor.textContent.includes('DETAILED_VLAN_BODY_NOT_INLINE'), false);
+
+  // 3. Navigating to newly created chat auto-binds chatId into the virtual group.
+  loc.href = 'https://gemini.google.com/app/newchat77';
+  loc.pathname = '/app/newchat77';
+  for (const fn of navListeners) fn();
+  await new Promise(r => setTimeout(r, 50));
+
+  assert.ok(
+    virtualFoldersState.some(vf => vf.id === 'vf_cfg' && vf.chatIds.includes('newchat77')),
+    'expected newly created chatId to be auto-bound to vf_cfg'
+  );
+
+  // 4. Re-entering blank draft, arming virtual project, and clicking banner close button clears it cleanly.
+  loc.href = 'https://gemini.google.com/app';
+  loc.pathname = '/app';
+  for (const fn of navListeners) fn();
+  await new Promise(r => setTimeout(r, 50));
+
+  const vfRowAgain = document.querySelectorAll('.gcf-folder-row').find(r => r.title === '配置中心');
+  const btnAgain = vfRowAgain.querySelectorAll('button').find(b => b.title === '在此虚拟项目新建对话');
+  btnAgain.click();
+  await new Promise(r => setTimeout(r, 50));
+  const closeBtn = document.querySelector('.gcf-virtual-banner-close');
+  assert.ok(closeBtn, 'expected banner close button');
+  closeBtn.click();
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(preparedVirtualCalls[preparedVirtualCalls.length - 1], '');
+  assert.equal(document.querySelector('.gcf-virtual-banner'), null);
+
+  wc._window.__geminiUserscripts.cleanupAll();
+});
+
 test('built-in focus-input-after-voice.js restores focus & Quill caret, supports click fallback/minichat, guards overlays/SPA/reflows, and cleans up', async t => {
   t.mock.timers.enable({apis: ['setTimeout', 'Date']});
   const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
@@ -4156,4 +4540,1134 @@ test('built-in focus-input-after-voice.js restores focus & Quill caret, supports
     t.mock.timers.tick(500);
     assert.equal(document.activeElement, micBtn);
   }
+});
+
+test('built-in mcp-image-preview.js revokes ObjectURLs on chat switch, prefers evicting disconnected imgs, re-fetches in lightbox without canvas fallback, and cleans up', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['mcp-image-preview.js']});
+
+  const wc = makeVmWebContents('https://gemini.google.com/app/chat-a');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+  const {document, MiniElement, MiniText} = createMiniDomStub();
+  // Wire real isConnected semantics and document.getElementById for mcp-image-preview.js
+  Object.defineProperty(MiniElement.prototype, 'isConnected', {
+    configurable: true,
+    get() {
+      let cur = this;
+      while (cur) {
+        if (cur === document.documentElement || cur === document.body) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+  });
+  document.getElementById = id => document.querySelector(`#${id}`);
+
+  const h = (tag, attrs = {}, children = []) => {
+    const el = new MiniElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') el.className = v;
+      else if (k === 'id') el.id = v;
+      else el.setAttribute(k, v);
+    }
+    for (const c of children) {
+      el.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+    }
+    return el;
+  };
+
+  let activeObserver = null;
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; this.disconnected = false; activeObserver = this; }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+  }
+
+  const winListeners = new Map();
+  const navListeners = new Set();
+  const locationObj = {href: 'https://gemini.google.com/app/chat-a', pathname: '/app/chat-a'};
+
+  let nextBlobId = 0;
+  const activeUrls = new Map(); // url -> blob
+  const revokedUrls = [];
+  const FakeURL = {
+    createObjectURL(blob) {
+      const url = `blob:mcp-test-${++nextBlobId}`;
+      activeUrls.set(url, blob);
+      return url;
+    },
+    revokeObjectURL(url) {
+      revokedUrls.push(url);
+      activeUrls.delete(url);
+    },
+  };
+
+  class FakeBlob {
+    constructor(parts, opts = {}) {
+      this.parts = parts;
+      this.type = opts.type || '';
+    }
+  }
+
+  let canvasFallbackCalls = 0;
+  const readCalls = new Map();
+  const imagesByChat = {
+    'chat-a': [
+      {fileName: 'mcp_img_a1.png', server: 'plot', tool: 'render', size: 1024},
+      {fileName: 'mcp_img_a2.png', server: 'plot', tool: 'render', size: 2048},
+    ],
+    'chat-b': [
+      {fileName: 'mcp_img_b1.png', server: 'cad', tool: 'export', size: 4096},
+    ],
+    'chat-c': [],
+  };
+
+  const storageMap = new Map();
+  const chatWin = h('chat-window', {}, []);
+  let currentResp = h('model-response', {id: 'resp-a'}, [
+    h('model-response-content', {}, [h('div', {class: 'markdown-main-panel', id: 'panel-a'}, ['Here are plots'])]),
+  ]);
+  chatWin.appendChild(currentResp);
+  document.body.appendChild(chatWin);
+
+  Object.assign(wc._ctx, {
+    document,
+    location: locationObj,
+    navigator: {language: 'en-US'},
+    setInterval,
+    clearInterval,
+    MutationObserver: FakeMutationObserver,
+    Blob: FakeBlob,
+    URL: FakeURL,
+    Uint8Array,
+    createImageBitmap: async () => {
+      canvasFallbackCalls++;
+      return {width: 10, height: 10, close() {}};
+    },
+    localStorage: {
+      getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+    },
+    navigation: {
+      addEventListener(type, fn) { if (type === 'currententrychange') navListeners.add(fn); },
+      removeEventListener(type, fn) { if (type === 'currententrychange') navListeners.delete(fn); },
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    geminiLinuxMcpImages: {
+      async list({chatId}) {
+        return {ok: true, images: imagesByChat[chatId] || []};
+      },
+      async read(fileName) {
+        readCalls.set(fileName, (readCalls.get(fileName) || 0) + 1);
+        return {ok: true, bytes: new Uint8Array([1, 2, 3, 4]), mimeType: 'image/png'};
+      },
+    },
+  });
+
+  await mgr.injectIntoWebContents(wc);
+  // Wait for initial scheduleSync(500) + async image loads
+  await new Promise(r => setTimeout(r, 600));
+
+  const aImgs = currentResp.querySelectorAll('.gdu-mcp-img-card img');
+  assert.equal(aImgs.length, 2, 'chat-a should render both MCP images');
+  const chatAUrls = aImgs.map(img => img.src);
+  assert.equal(activeUrls.size, 2);
+  assert.equal(revokedUrls.length, 0);
+
+  // 1. Switch conversation chat-a -> chat-b via Navigation API: chat-a URLs are revoked IMMEDIATELY
+  locationObj.href = 'https://gemini.google.com/app/chat-b';
+  locationObj.pathname = '/app/chat-b';
+  currentResp.remove();
+  currentResp = h('model-response', {id: 'resp-b'}, [
+    h('model-response-content', {}, [h('div', {class: 'markdown-main-panel', id: 'panel-b'}, ['Chat B output'])]),
+  ]);
+  chatWin.appendChild(currentResp);
+  for (const fn of [...navListeners]) fn();
+
+  // Immediately after route change (before 450ms sync), chat-a ObjectURLs must already be revoked
+  for (const url of chatAUrls) {
+    assert.ok(revokedUrls.includes(url), `expected ${url} to be revoked immediately on conversation switch`);
+  }
+  assert.equal(activeUrls.size, 0, 'no ObjectURLs from previous chat should remain active');
+
+  await new Promise(r => setTimeout(r, 550));
+  const bImgs = currentResp.querySelectorAll('.gdu-mcp-img-card img');
+  assert.equal(bImgs.length, 1, 'chat-b should render its image');
+  const chatBUrl = bImgs[0].src;
+  assert.equal(activeUrls.size, 1);
+
+  // 2. Switch chat-b -> chat-c via popstate: chat-b URL is immediately revoked
+  const makeRec = n => ({
+    fileName: `mcp_img_c${String(n).padStart(2, '0')}.png`,
+    server: 'plot',
+    tool: 'batch',
+    size: 512,
+  });
+  imagesByChat['chat-c'] = Array.from({length: 24}, (_, i) => makeRec(i + 1));
+  locationObj.href = 'https://gemini.google.com/app/chat-c';
+  locationObj.pathname = '/app/chat-c';
+  currentResp.remove();
+  currentResp = h('model-response', {id: 'resp-c'}, [
+    h('model-response-content', {}, [h('div', {class: 'markdown-main-panel', id: 'panel-c'}, ['Chat C batch'])]),
+  ]);
+  chatWin.appendChild(currentResp);
+  for (const fn of [...(winListeners.get('popstate') || [])]) fn();
+
+  assert.ok(revokedUrls.includes(chatBUrl), 'popstate route switch must immediately revoke previous chat URL');
+
+  await new Promise(r => setTimeout(r, 550));
+  assert.equal(activeUrls.size, 24, 'all 24 images within active conversation fit in cache');
+
+  const card01 = currentResp.querySelector('.gdu-mcp-img-card[data-file-name="mcp_img_c01.png"]');
+  const card02 = currentResp.querySelector('.gdu-mcp-img-card[data-file-name="mcp_img_c02.png"]');
+  const card03 = currentResp.querySelector('.gdu-mcp-img-card[data-file-name="mcp_img_c03.png"]');
+  assert.ok(card01 && card02 && card03);
+  const url01 = card01.querySelector('img').src;
+  const url02 = card02.querySelector('img').src;
+  const url03 = card03.querySelector('img').src;
+
+  // Disconnect cards 02 and 03 while keeping oldest card 01 connected, then add 2 more images (25, 26)
+  card02.remove();
+  card03.remove();
+  imagesByChat['chat-c'].push(makeRec(25), makeRec(26));
+  // Trigger resync via a new model-response text change
+  const respC2 = h('model-response', {id: 'resp-c2'}, [
+    h('model-response-content', {}, [h('div', {class: 'markdown-main-panel', id: 'panel-c2'}, ['More plots'])]),
+  ]);
+  chatWin.appendChild(respC2);
+  activeObserver.cb([{type: 'childList', target: chatWin, addedNodes: [respC2], removedNodes: []}]);
+  await new Promise(r => setTimeout(r, 550));
+
+  assert.ok(revokedUrls.includes(url02), 'disconnected card 02 should be evicted & revoked first');
+  assert.ok(revokedUrls.includes(url03), 'disconnected card 03 should be evicted & revoked first');
+  assert.equal(revokedUrls.includes(url01), false, 'connected oldest card 01 should remain cached over disconnected entries');
+  assert.equal(activeUrls.size, 24, 'cache remains bounded at MAX_CACHED_BLOBS');
+
+  // 3. Push 2 more connected images (27, 28) so even connected oldest card 01 gets evicted & revoked
+  imagesByChat['chat-c'].push(makeRec(27), makeRec(28));
+  const respC3 = h('model-response', {id: 'resp-c3'}, [
+    h('model-response-content', {}, [h('div', {class: 'markdown-main-panel', id: 'panel-c3'}, ['Even more plots'])]),
+  ]);
+  chatWin.appendChild(respC3);
+  activeObserver.cb([{type: 'childList', target: chatWin, addedNodes: [respC3], removedNodes: []}]);
+  await new Promise(r => setTimeout(r, 550));
+
+  assert.ok(revokedUrls.includes(url01), 'card 01 should now be evicted when > 24 connected images exist');
+  assert.equal(activeUrls.size, 24);
+
+  // 4. Clicking card 01 opens lightbox and re-fetches via bridge.read (fresh ObjectURL, ZERO canvas fallback!)
+  const readsBeforeLightbox = readCalls.get('mcp_img_c01.png') || 0;
+  card01.querySelector('.gdu-mcp-img-stage').click();
+  await new Promise(r => setTimeout(r, 30));
+
+  const lb = document.getElementById('gdu-mcp-img-lightbox');
+  assert.ok(lb, 'lightbox should open');
+  const lbImg = lb.querySelector('.gdu-mcp-lb-viewport img');
+  assert.ok(lbImg, 'lightbox should mount an <img> element');
+  assert.equal(readCalls.get('mcp_img_c01.png'), readsBeforeLightbox + 1, 'lightbox must re-fetch evicted image via fileName');
+  assert.notEqual(lbImg.src, url01, 'lightbox must use freshly created ObjectURL, not stale revoked URL');
+  assert.ok(activeUrls.has(lbImg.src), 'lightbox ObjectURL must be active');
+  assert.equal(canvasFallbackCalls, 0, 'lightbox must not trigger RGBA canvas fallback on evicted entry');
+
+  // 5. Inline <img> error due to stale/revoked URL re-fetches via bridge.read instead of hitting canvas fallback
+  const card01Img = card01.querySelector('img');
+  assert.equal(card01Img.src, url01);
+  card01Img.dispatchEvent({type: 'error'});
+  await new Promise(r => setTimeout(r, 30));
+  const refreshedCardImg = card01.querySelector('img');
+  assert.ok(refreshedCardImg && refreshedCardImg.src !== url01, 'stale inline <img> should re-mount fresh ObjectURL');
+  assert.equal(canvasFallbackCalls, 0, 'stale inline <img> recovery must not trigger canvas fallback');
+
+  // 6. Cleanup revokes all remaining ObjectURLs and detaches route listeners
+  wc._window.__geminiUserscripts.cleanupAll();
+  assert.equal(activeUrls.size, 0, 'cleanup must revoke every remaining ObjectURL');
+  assert.equal(navListeners.size, 0, 'cleanup must remove navigation currententrychange listener');
+  assert.equal(winListeners.get('popstate')?.size || 0, 0, 'cleanup must remove popstate listener');
+});
+
+test('built-in auto-allow-actions.js prunes disconnected shadowHosts, avoids retention while paused, and skips hidden-document polling until visible', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval', 'Date']});
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['auto-allow-actions.js']});
+
+  const wc = makeVmWebContents('https://gemini.google.com/app/chat-shadow');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+  const {document, MiniElement, MiniText} = createMiniDomStub();
+  const h = (tag, attrs = {}, children = []) => {
+    const el = new MiniElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') el.className = v;
+      else if (k === 'id') el.id = v;
+      else el.setAttribute(k, v);
+    }
+    for (const c of children) {
+      el.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+    }
+    return el;
+  };
+
+  const makeShadowHost = (btnLabel) => {
+    const host = h('custom-shadow-host', {}, []);
+    const sr = h('shadow-root', {}, []);
+    sr.host = host;
+    const btn = h('button', {}, [btnLabel]);
+    sr.appendChild(btn);
+    let qsaCount = 0;
+    const rawQsa = sr.querySelectorAll.bind(sr);
+    sr.querySelectorAll = sel => {
+      qsaCount++;
+      return rawQsa(sel);
+    };
+    host.shadowRoot = sr;
+    return {host, sr, btn, getQsaCount: () => qsaCount, resetQsaCount: () => { qsaCount = 0; }};
+  };
+
+  const chatWin = h('chat-window', {}, []);
+  const modelResp = h('model-response', {}, []);
+  chatWin.appendChild(modelResp);
+  const leadingActions = h('div', {class: 'leading-actions-wrapper'}, [h('share-screen-button')]);
+  document.body.appendChild(chatWin);
+  document.body.appendChild(h('div', {class: 'input-area-container'}, [leadingActions]));
+  document.hidden = false;
+
+  let bodyButtonQueries = 0;
+  const origBodyQsa = document.body.querySelectorAll.bind(document.body);
+  document.body.querySelectorAll = sel => {
+    if (sel.includes('button')) bodyButtonQueries++;
+    return origBodyQsa(sel);
+  };
+
+  let activeObserver = null;
+  class FakeCSSStyleSheet { replaceSync() {} }
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; activeObserver = this; }
+    observe() {}
+    disconnect() {}
+  }
+
+  // Start PAUSED (enabled: false)
+  const storageMap = new Map([
+    ['gemini-userscript:auto-allow-actions:config', JSON.stringify({enabled: false, clickDelayMs: 10})],
+  ]);
+
+  Object.assign(wc._ctx, {
+    document,
+    Date,
+    location: {href: 'https://gemini.google.com/app/chat-shadow', pathname: '/app/chat-shadow'},
+    innerWidth: 1280,
+    innerHeight: 800,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    CSSStyleSheet: FakeCSSStyleSheet,
+    MutationObserver: FakeMutationObserver,
+    getComputedStyle: () => ({display: 'inline-flex', visibility: 'visible', pointerEvents: 'auto', opacity: '1'}),
+    localStorage: {
+      getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+    },
+  });
+  wc._window.self = wc._window;
+  wc._window.top = wc._window;
+
+  await mgr.injectIntoWebContents(wc);
+  t.mock.timers.tick(250);
+
+  // 1. While paused, adding & detaching shadow hosts must NOT retain them
+  const pausedHost = makeShadowHost('普通按钮');
+  modelResp.appendChild(pausedHost.host);
+  activeObserver.cb([{type: 'childList', target: modelResp, addedNodes: [pausedHost.host], removedNodes: []}]);
+  pausedHost.host.remove();
+  activeObserver.cb([{type: 'childList', target: modelResp, addedNodes: [], removedNodes: [pausedHost.host]}]);
+  t.mock.timers.tick(2500);
+  assert.equal(pausedHost.getQsaCount(), 0, 'paused script must not query shadow hosts');
+
+  // Resume via widget button -> detached pausedHost must NOT be queried
+  const mainBtn = document.querySelector('#gdu-auto-allow-widget .gdu-auto-allow-main-btn');
+  assert.ok(mainBtn);
+  mainBtn.click();
+  t.mock.timers.tick(250);
+  assert.equal(pausedHost.getQsaCount(), 0, 'shadow host detached while paused must never be retained');
+
+  // 2. While active, added shadow host is scanned, and once removed it is pruned and never scanned again
+  const activeHost = makeShadowHost('普通按钮');
+  modelResp.appendChild(activeHost.host);
+  activeObserver.cb([{type: 'childList', target: modelResp, addedNodes: [activeHost.host], removedNodes: []}]);
+  t.mock.timers.tick(250);
+  assert.ok(activeHost.getQsaCount() >= 1, 'connected shadow host should be scanned while active');
+
+  activeHost.host.remove();
+  activeObserver.cb([{type: 'childList', target: modelResp, addedNodes: [], removedNodes: [activeHost.host]}]);
+  activeHost.resetQsaCount();
+  t.mock.timers.tick(2500);
+  assert.equal(activeHost.getQsaCount(), 0, 'removed shadow host must be pruned and not queried on later scans');
+
+  // Pausing clears shadowHosts immediately even without a removedNodes mutation
+  const pauseClearHost = makeShadowHost('普通按钮');
+  modelResp.appendChild(pauseClearHost.host);
+  activeObserver.cb([{type: 'childList', target: modelResp, addedNodes: [pauseClearHost.host], removedNodes: []}]);
+  t.mock.timers.tick(250);
+  assert.ok(pauseClearHost.getQsaCount() >= 1);
+  mainBtn.click(); // pause
+  pauseClearHost.host.remove(); // detached while paused with NO observer event
+  pauseClearHost.resetQsaCount();
+  mainBtn.click(); // resume
+  t.mock.timers.tick(250);
+  assert.equal(pauseClearHost.getQsaCount(), 0, 'pausing must clear shadowHosts so detached hosts are not retained');
+
+  // 3. When document.hidden is true, 2s periodic fallback scan is skipped completely
+  document.hidden = true;
+  const clickedLabels = [];
+  const delayedAllowBtn = h('button', {}, ['允许']);
+  delayedAllowBtn.addEventListener('click', () => clickedLabels.push('允许'));
+  modelResp.appendChild(delayedAllowBtn); // deliberately no MutationObserver call (tests periodic fallback)
+
+  bodyButtonQueries = 0;
+  t.mock.timers.tick(6500);
+  assert.equal(bodyButtonQueries, 0, 'periodic fallback scan must be skipped while document.hidden is true');
+  assert.deepEqual(clickedLabels, [], 'hidden document must not poll and click buttons');
+
+  // 4. Becoming visible dispatches visibilitychange -> triggers scan cleanly and clicks button
+  document.hidden = false;
+  for (const fn of [...(document._listeners.get('visibilitychange') || [])]) {
+    fn({type: 'visibilitychange'});
+  }
+  t.mock.timers.tick(150);
+  t.mock.timers.tick(50);
+  assert.ok(bodyButtonQueries >= 1, 'visibilitychange to visible must trigger a scan');
+  assert.deepEqual(clickedLabels, ['允许'], 'visibilitychange scan must approve waiting button');
+
+  // 5. Cleanup removes visibilitychange listener
+  assert.equal(document._listeners.get('visibilitychange')?.size || 0, 1);
+  wc._window.__geminiUserscripts.cleanupAll();
+  assert.equal(document._listeners.get('visibilitychange')?.size || 0, 0, 'cleanup must remove visibilitychange listener');
+});
+
+test('built-in file-mention.js clears state.editor and state.bypassedTrigger on close and SPA route change while preserving seamless reopening', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['file-mention.js']});
+
+  const wc = makeVmWebContents('https://gemini.google.com/app/chat-fm-1');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+  const {document, MiniElement, MiniText} = createMiniDomStub();
+  // Provide Node base semantics for `el instanceof Node` & `Node.ELEMENT_NODE` / `Node.TEXT_NODE`
+  class FakeNode {}
+  FakeNode.ELEMENT_NODE = 1;
+  FakeNode.TEXT_NODE = 3;
+  Object.setPrototypeOf(MiniElement.prototype, FakeNode.prototype);
+  Object.setPrototypeOf(MiniText.prototype, FakeNode.prototype);
+  Object.defineProperty(MiniElement.prototype, 'isConnected', {
+    configurable: true,
+    get() {
+      let cur = this;
+      while (cur) {
+        if (cur === document.documentElement || cur === document.body) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+  });
+  Object.defineProperty(MiniText.prototype, 'isConnected', {
+    configurable: true,
+    get() {
+      let cur = this.parentNode;
+      while (cur) {
+        if (cur === document.documentElement || cur === document.body) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+  });
+  document.getElementById = id => document.querySelector(`#${id}`);
+
+  const h = (tag, attrs = {}, children = []) => {
+    const el = new MiniElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') el.className = v;
+      else if (k === 'id') el.id = v;
+      else el.setAttribute(k, v);
+    }
+    for (const c of children) {
+      el.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+    }
+    return el;
+  };
+
+  let caretNode = new MiniText('@app');
+  let caretOffset = 4;
+  const editor1 = h('div', {class: 'ql-editor', contenteditable: 'true'}, [caretNode]);
+  let editor1FocusCalls = 0;
+  let editor1ContainsCalls = 0;
+  let editor1RectCalls = 0;
+  editor1.focus = () => { editor1FocusCalls++; document.activeElement = editor1; };
+  const origEditor1Contains = editor1.contains.bind(editor1);
+  editor1.contains = other => { editor1ContainsCalls++; return origEditor1Contains(other); };
+  const origEditor1Rect = editor1.getBoundingClientRect.bind(editor1);
+  editor1.getBoundingClientRect = () => { editor1RectCalls++; return origEditor1Rect(); };
+
+  const richArea1 = h('rich-textarea', {}, [editor1]);
+  document.body.appendChild(richArea1);
+  document.activeElement = editor1;
+
+  let activeRange = {
+    startContainer: caretNode,
+    startOffset: caretOffset,
+    getClientRects: () => [{left: 100, top: 300, bottom: 320, width: 10, height: 20}],
+  };
+  let lastInsertedText = '';
+  document.createRange = () => ({
+    _start: 0,
+    _end: 0,
+    _node: null,
+    setStart(n, o) { this._node = n; this._start = o; },
+    setEnd(_n, o) { this._end = o; },
+    collapse() {},
+    deleteContents() {},
+    insertNode() {},
+  });
+  document.execCommand = (cmd, _ui, val) => {
+    if (cmd === 'insertText') {
+      lastInsertedText = val;
+      caretNode.textContent = val;
+      caretOffset = val.length;
+      return true;
+    }
+    return false;
+  };
+
+  const selectionStub = {
+    isCollapsed: true,
+    rangeCount: 1,
+    getRangeAt: () => activeRange,
+    removeAllRanges() {},
+    addRange() {},
+  };
+
+  const winListeners = new Map();
+  const navListeners = new Set();
+  const searchCalls = [];
+  let deferredSearchResolve = null;
+
+  Object.assign(wc._ctx, {
+    document,
+    Node: FakeNode,
+    InputEvent: class FakeInputEvent { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+    innerWidth: 1280,
+    innerHeight: 800,
+    getSelection: () => selectionStub,
+    localStorage: {getItem: () => null, setItem() {}},
+    navigation: {
+      addEventListener(type, fn) { if (type === 'currententrychange') navListeners.add(fn); },
+      removeEventListener(type, fn) { if (type === 'currententrychange') navListeners.delete(fn); },
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    geminiLinuxFiles: {
+      async search({query}) {
+        searchCalls.push(query);
+        if (query === 'pending') {
+          return await new Promise(resolve => { deferredSearchResolve = resolve; });
+        }
+        return {
+          ok: true,
+          scope: 'chat',
+          folders: ['/repo'],
+          files: [
+            {name: 'index.js', relPath: 'src/index.js', absPath: '/repo/src/index.js', type: 'file'},
+          ],
+        };
+      },
+    },
+  });
+
+  const dispatchDoc = (type, ev) => {
+    for (const fn of [...(document._listeners.get(type) || [])]) fn(ev);
+  };
+  const dispatchWin = (type, ev = {}) => {
+    for (const fn of [...(winListeners.get(type) || [])]) fn(ev);
+  };
+
+  await mgr.injectIntoWebContents(wc);
+  const popup = document.getElementById('gdu-file-mention-popup');
+  assert.ok(popup, 'file-mention popup should be created');
+
+  // 1. Type @app -> popup opens
+  dispatchDoc('input', {target: editor1});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(popup.style.display, 'flex');
+  assert.equal(searchCalls.length, 1);
+
+  // 2. Click outside to close popup -> state.editor is cleared and popup DOM is emptied
+  dispatchDoc('mousedown', {target: document.body});
+  assert.equal(popup.style.display, 'none');
+  assert.equal(popup.childNodes.length, 0, 'closing popup should clear rendered rows');
+
+  editor1ContainsCalls = 0;
+  editor1RectCalls = 0;
+  editor1FocusCalls = 0;
+  dispatchWin('resize');
+  dispatchWin('scroll');
+  dispatchDoc('mousedown', {target: document.body});
+  assert.equal(editor1ContainsCalls, 0, 'closed popup must not retain or touch state.editor on mousedown');
+  assert.equal(editor1RectCalls, 0, 'closed popup must not retain or touch state.editor on resize/scroll');
+  assert.equal(editor1FocusCalls, 0);
+
+  // 3. Reopen -> Escape sets bypassedTrigger -> typing on same trigger stays closed -> SPA route change clears bypassedTrigger!
+  dispatchDoc('input', {target: editor1});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(popup.style.display, 'flex');
+
+  dispatchDoc('keydown', {
+    key: 'Escape',
+    preventDefault() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(popup.style.display, 'none');
+  assert.equal(editor1FocusCalls, 1, 'Escape bypass should return focus to editor');
+
+  // Typing more chars on same trigger stays bypassed
+  const searchesBeforeBypassInput = searchCalls.length;
+  caretNode.textContent = '@app2';
+  activeRange = {
+    startContainer: caretNode,
+    startOffset: 5,
+    getClientRects: () => [{left: 100, top: 300, bottom: 320, width: 10, height: 20}],
+  };
+  dispatchDoc('input', {target: editor1});
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(popup.style.display, 'none', 'same bypassed trigger must stay closed before route change');
+  assert.equal(searchCalls.length, searchesBeforeBypassInput);
+
+  // SPA route change via currententrychange clears state.bypassedTrigger & state.editor
+  for (const fn of [...navListeners]) fn();
+
+  // Re-evaluating the exact same node/offset now reopens seamlessly because bypassedTrigger was cleared
+  dispatchDoc('input', {target: editor1});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(popup.style.display, 'flex', 'SPA route change must clear state.bypassedTrigger');
+  assert.equal(searchCalls.length, searchesBeforeBypassInput + 1);
+
+  // 4. popstate during an in-flight search cancels reopening and clears state.editor
+  caretNode.textContent = '@pending';
+  activeRange = {
+    startContainer: caretNode,
+    startOffset: 8,
+    getClientRects: () => [{left: 100, top: 300, bottom: 320, width: 10, height: 20}],
+  };
+  dispatchDoc('input', {target: editor1});
+  await new Promise(r => setTimeout(r, 60));
+  assert.ok(deferredSearchResolve, 'expected in-flight search promise');
+
+  dispatchWin('popstate');
+  assert.equal(popup.style.display, 'none');
+  deferredSearchResolve({
+    ok: true,
+    scope: 'chat',
+    folders: ['/repo'],
+    files: [{name: 'stale.js', relPath: 'stale.js', absPath: '/repo/stale.js', type: 'file'}],
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(popup.style.display, 'none', 'stale search resolving after popstate must not reopen popup');
+
+  // 5. Detach editor1 and mount a fresh Angular editor2 -> reopening & Enter insertion work seamlessly
+  richArea1.remove();
+  const caretNode2 = new MiniText('@idx');
+  const editor2 = h('div', {class: 'ql-editor', contenteditable: 'true'}, [caretNode2]);
+  editor2.focus = () => { document.activeElement = editor2; };
+  document.body.appendChild(h('rich-textarea', {}, [editor2]));
+  document.activeElement = editor2;
+  caretNode = caretNode2;
+  activeRange = {
+    startContainer: caretNode2,
+    startOffset: 4,
+    getClientRects: () => [{left: 120, top: 320, bottom: 340, width: 10, height: 20}],
+  };
+
+  dispatchDoc('input', {target: editor2});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(popup.style.display, 'flex', 'fresh editor after route switch should reopen seamlessly');
+
+  dispatchDoc('keydown', {
+    key: 'Enter',
+    shiftKey: false,
+    ctrlKey: false,
+    altKey: false,
+    metaKey: false,
+    preventDefault() {},
+    stopImmediatePropagation() {},
+  });
+  assert.equal(lastInsertedText, '@src/index.js ');
+  assert.equal(popup.style.display, 'none');
+
+  // 6. Cleanup removes route listeners & DOM nodes cleanly
+  wc._window.__geminiUserscripts.cleanupAll();
+  assert.equal(navListeners.size, 0, 'cleanup must remove navigation currententrychange listener');
+  assert.equal(winListeners.get('popstate')?.size || 0, 0, 'cleanup must remove popstate listener');
+  assert.equal(document.getElementById('gdu-file-mention-popup'), null);
+});
+
+function createTestDomWithH() {
+  const {document, MiniElement, MiniText} = createMiniDomStub();
+  Object.defineProperty(MiniElement.prototype, 'isConnected', {
+    configurable: true,
+    get() {
+      let cur = this;
+      while (cur) {
+        if (cur === document.documentElement || cur === document.body) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+  });
+  document.getElementById = id => document.querySelector(`#${id}`);
+  const h = (tag, attrs = {}, children = []) => {
+    const el = new MiniElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') el.className = v;
+      else if (k === 'id') el.id = v;
+      else el.setAttribute(k, v);
+    }
+    for (const c of children) {
+      el.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+    }
+    return el;
+  };
+  return {document, MiniElement, MiniText, h};
+}
+
+test('shared DOM & route observer hub converges multiple built-in scripts to a single document.body subtree observer and filters streaming text', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'en';
+
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+
+  const enabledList = [
+    'auto-allow-actions.js',
+    'auto-scroll-bottom.js',
+    'chat-folders.js',
+    'continue-in-new-task.js',
+    'default-model.js',
+    'default-tasks-mode.js',
+    'export-chat.js',
+    'file-mention.js',
+    'focus-input-after-voice.js',
+    'mcp-image-preview.js',
+    'turn-navigator.js',
+    'usage-bar.js',
+  ];
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: enabledList});
+
+  const {document, h, MiniText} = createTestDomWithH();
+  const markdownPanel = h('div', {class: 'markdown markdown-main-panel'}, [h('p', {}, ['Hello'])]);
+  const msgContent = h('message-content', {}, [markdownPanel]);
+  const modelResp = h('model-response', {}, [msgContent]);
+  const conv = h('div', {class: 'conversation-container'}, [
+    h('user-query', {}, [h('div', {class: 'query-text'}, ['Hi'])]),
+    modelResp,
+  ]);
+  const scroller = h('infinite-scroller', {class: 'chat-history'}, [conv]);
+  const sidenav = h('bard-sidenav', {}, [h('div', {class: 'conversations-container'}, [])]);
+  document.body.appendChild(sidenav);
+  document.body.appendChild(scroller);
+
+  const observers = [];
+  class TrackingMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.opts = null;
+      this.disconnected = false;
+      this.observeCalls = 0;
+      observers.push(this);
+    }
+    observe(target, opts) {
+      this.target = target;
+      this.opts = opts ? {...opts} : {};
+      this.disconnected = false;
+      this.observeCalls++;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  const winListeners = new Map();
+  const navListeners = new Set();
+  const wc = makeVmWebContents('https://gemini.google.com/app/hub-test');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+  Object.assign(wc._ctx, {
+    document,
+    Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    MutationObserver: TrackingMutationObserver,
+    navigator: {language: 'en-US', clipboard: {writeText: async () => {}}},
+    location: {href: 'https://gemini.google.com/app/hub-test', pathname: '/app/hub-test', search: ''},
+    innerHeight: 800,
+    getComputedStyle: () => ({overflowY: 'auto', overflow: 'auto', display: 'block', visibility: 'visible'}),
+    matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
+    requestAnimationFrame: cb => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    navigation: {
+      addEventListener(type, fn) { if (type === 'currententrychange') navListeners.add(fn); },
+      removeEventListener(type, fn) { if (type === 'currententrychange') navListeners.delete(fn); },
+    },
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    sessionStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    geminiLinuxUsage: {getUsage: async () => ({ok: false}), reportUsage() {}},
+    geminiLinuxMcpImages: {list: async () => ({ok: true, images: []}), read: async () => ({ok: false})},
+    geminiLinuxModel: {get: async () => ({ok: true, defaultModel: ''}), reportKnown() {}, onChanged: () => () => {}},
+    geminiLinuxFolders: {
+      getState: async () => ({ok: true, mounted: [], byChat: {}, prefs: {pinnedLocal: [], hiddenLocal: [], collapsed: {}, virtualFolders: [], aliases: {}, chatIndex: {}}}),
+      saveState: async () => ({ok: true}),
+      syncChatIndex() {},
+      getPendingDraftVirtualGroup: async () => ({ok: true, groupId: ''}),
+      getMemoryState: async () => ({ok: true, autoInjectOnFirstMessage: true, global: {entries: []}, scopes: {}}),
+      onChanged: () => () => {},
+    },
+  });
+
+  await mgr.injectIntoWebContents(wc, {pageLoad: true});
+  await new Promise(r => setTimeout(r, 40));
+
+  const statusMap = wc._window.__geminiUserscripts.status();
+  for (const fname of enabledList) {
+    assert.equal(statusMap[`builtin:${fname}`]?.status, 'active', `expected builtin:${fname} to be active, got ${JSON.stringify(statusMap[`builtin:${fname}`])}`);
+  }
+
+  const bodySubtreeObservers = observers.filter(
+    o => !o.disconnected && (o.target === document.body || o.target === document.documentElement) && o.opts?.subtree === true
+  );
+  assert.equal(bodySubtreeObservers.length, 1, 'all 12 built-in scripts must share exactly ONE document.body subtree MutationObserver');
+  assert.equal(winListeners.get('popstate')?.size || 0, 1, 'all scripts must share exactly ONE popstate listener');
+  assert.equal(navListeners.size, 1, 'all scripts must share exactly ONE navigation.currententrychange listener');
+
+  const hubStatus = wc._window.__geminiUserscripts.hubStatus();
+  assert.equal(hubStatus.domObserving, true);
+  assert.ok(hubStatus.domSubscribers >= 10, `expected >= 10 DOM subscribers, got ${hubStatus.domSubscribers}`);
+  assert.ok(hubStatus.routeSubscribers >= 8, `expected >= 8 route subscribers, got ${hubStatus.routeSubscribers}`);
+
+  // Streaming prose text mutation inside message-content must skip non-streaming subscribers
+  // while still waking includeStreamingText: true subscribers.
+  let filteredHits = 0;
+  let streamingHits = 0;
+  const unsubFiltered = wc._window.__geminiUserscripts.onDomMutation(() => { filteredHits++; }, {childList: true});
+  const unsubStreaming = wc._window.__geminiUserscripts.onDomMutation(() => { streamingHits++; }, {childList: true, includeStreamingText: true});
+  const textChunk = new MiniText(' streaming token');
+  const p = markdownPanel.querySelector('p');
+  p.appendChild(textChunk);
+  bodySubtreeObservers[0].cb([{type: 'childList', target: p, addedNodes: [textChunk], removedNodes: []}]);
+  assert.equal(filteredHits, 0, 'pure streaming prose mutation should be filtered out by default');
+  assert.equal(streamingHits, 1, 'includeStreamingText: true subscriber should still receive streaming mutations');
+
+  // Interactive button inside message-content MUST NOT be filtered out
+  const approveBtn = h('button', {}, ['Allow']);
+  markdownPanel.appendChild(approveBtn);
+  bodySubtreeObservers[0].cb([{type: 'childList', target: markdownPanel, addedNodes: [approveBtn], removedNodes: []}]);
+  assert.equal(filteredHits, 1, 'structural/interactive element inside message-content must still notify filtered subscribers');
+  unsubFiltered();
+  unsubStreaming();
+
+  // Cleanup disconnects every observer and drops hub counts to 0
+  wc._window.__geminiUserscripts.cleanupAll();
+  const after = wc._window.__geminiUserscripts.hubStatus();
+  assert.equal(after.domSubscribers, 0);
+  assert.equal(after.domObserving, false);
+  assert.equal(after.routeSubscribers, 0);
+  assert.equal(winListeners.get('popstate')?.size || 0, 0);
+  assert.equal(navListeners.size, 0);
+  assert.ok(observers.every(o => o.disconnected), 'every MutationObserver must be disconnected on cleanup');
+});
+
+test('shared chat-serializer loads lazily via @require and excludes [data-gdu-mcp-img-gallery] blob links', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'en';
+
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+
+  // 1. Without export-chat or continue-in-new-task enabled, chatSerializer is NOT injected
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['wide-chat.js']});
+  const domA = createTestDomWithH();
+  const wcA = makeVmWebContents('https://gemini.google.com/app/no-serializer');
+  t.after(() => { try { wcA._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+  Object.assign(wcA._ctx, {document: domA.document});
+  await mgr.injectIntoWebContents(wcA, {pageLoad: true});
+  assert.equal(wcA._window.__geminiUserscripts.chatSerializer ?? null, null, 'chatSerializer should only be injected when @require chat-serializer is active');
+
+  // 2. With export-chat + continue-in-new-task enabled, chatSerializer is injected once and excludes MCP image gallery blob URLs
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['export-chat.js', 'continue-in-new-task.js']});
+  const {document, h} = createTestDomWithH();
+  const gallery = h('div', {'data-gdu-mcp-img-gallery': '1', class: 'gdu-mcp-img-gallery'}, [
+    h('img', {src: 'blob:https://gemini.google.com/dead-preview-url', alt: 'preview.png'}),
+    h('span', {}, ['preview.png']),
+  ]);
+  const realImg = h('img', {src: 'https://example.com/chart.png', alt: 'Real chart'});
+  const modelResp = h('model-response', {}, [
+    h('message-content', {}, [
+      h('div', {class: 'markdown'}, [
+        h('p', {}, ['Answer body text.']),
+        realImg,
+        gallery,
+      ]),
+    ]),
+  ]);
+  const conv = h('div', {class: 'conversation-container'}, [
+    h('user-query', {}, [h('div', {class: 'query-text'}, ['Show chart'])]),
+    modelResp,
+  ]);
+  document.body.appendChild(h('infinite-scroller', {class: 'chat-history'}, [conv]));
+
+  const wcB = makeVmWebContents('https://gemini.google.com/app/with-serializer');
+  t.after(() => { try { wcB._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+  Object.assign(wcB._ctx, {
+    document,
+    setTimeout,
+    clearTimeout,
+    navigator: {language: 'en-US'},
+    location: {href: 'https://gemini.google.com/app/with-serializer', pathname: '/app/with-serializer'},
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    sessionStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+    geminiLinuxUsage: {getUsage: async () => ({ok: false}), reportUsage() {}},
+    geminiLinuxMcpImages: {list: async () => ({ok: true, images: []}), read: async () => ({ok: false})},
+    geminiLinuxModel: {get: async () => ({ok: true, defaultModel: ''}), reportKnown() {}, onChanged: () => () => {}},
+    geminiLinuxFolders: {
+      getState: async () => ({ok: true, localFolders: [], prefs: {pinnedLocal: [], hiddenLocal: [], collapsed: {}, virtualFolders: [], aliases: {}, chatIndex: {}}}),
+      saveState: async () => ({ok: true}),
+      syncChatIndex() {},
+      getPendingDraftVirtualGroup: async () => ({ok: true, groupId: ''}),
+      getMemoryState: async () => ({ok: true, autoInjectOnFirstMessage: true, global: {entries: []}, scopes: {}}),
+      onChanged: () => () => {},
+    },
+  });
+  await mgr.injectIntoWebContents(wcB, {pageLoad: true});
+
+  const S = wcB._window.__geminiUserscripts.chatSerializer;
+  assert.ok(S && S.version === 1, 'shared chatSerializer should be attached');
+
+  const exported = S.collectConversation(document, {includeThoughts: true, untitled: 'Untitled'});
+  assert.equal(exported.messages.length, 2);
+  assert.match(exported.messages[1].text, /Answer body text\./);
+  assert.match(exported.messages[1].text, /https:\/\/example\.com\/chart\.png/);
+  assert.equal(exported.messages[1].text.includes('blob:'), false, 'exported markdown must exclude dead blob: URLs from [data-gdu-mcp-img-gallery]');
+  assert.equal(exported.messages[1].text.includes('preview.png'), false, 'gallery captions must also be excluded');
+
+  const handoffMsgs = S.extractMessages(document, {includeThoughts: false});
+  assert.equal(handoffMsgs.length, 2);
+  assert.equal(handoffMsgs[1].text.includes('blob:'), false, 'continue-in-new-task extraction must exclude [data-gdu-mcp-img-gallery]');
+});
+
+test('chat-folders.js preserves search input element across keystrokes and IME composition without rebuilding rootEl', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'zh_CN';
+
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['chat-folders.js']});
+
+  const {document, h} = createTestDomWithH();
+  const chatsSec = h('expandable-section', {'data-test-id': 'chats-expandable-section'}, []);
+  const sidenavContent = h('side-navigation-content', {}, [chatsSec]);
+  document.body.appendChild(h('bard-sidenav', {}, [sidenavContent]));
+
+  const wc = makeVmWebContents('https://gemini.google.com/app');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+  Object.assign(wc._ctx, {
+    document,
+    Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    navigator: {language: 'zh-CN'},
+    location: {href: 'https://gemini.google.com/app', pathname: '/app'},
+    navigation: {addEventListener() {}, removeEventListener() {}},
+    geminiLinuxFolders: {
+      getState: async () => ({
+        ok: true,
+        mounted: ['/work/alpha', '/work/beta'],
+        byChat: {c1: ['/work/alpha'], c2: ['/work/beta']},
+        prefs: {
+          pinnedLocal: [],
+          hiddenLocal: [],
+          collapsed: {},
+          virtualFolders: [],
+          aliases: {},
+          chatIndex: {
+            c1: {title: '路由配置', href: '/app/c1'},
+            c2: {title: '日志排查', href: '/app/c2'},
+          },
+        },
+      }),
+      saveState: async () => ({ok: true}),
+      syncChatIndex() {},
+      getPendingDraftVirtualGroup: async () => ({ok: true, groupId: ''}),
+      getMemoryState: async () => ({ok: true, autoInjectOnFirstMessage: true, global: {entries: []}, scopes: {}}),
+      onChanged: () => () => {},
+    },
+  });
+
+  await mgr.injectIntoWebContents(wc, {pageLoad: true});
+  await new Promise(r => setTimeout(r, 80));
+
+  const root = document.getElementById('gdu-chat-folders-root');
+  assert.ok(root, 'chat-folders root should mount');
+  const actionBtns = root.querySelectorAll('.gcf-section-actions .gcf-icon-btn');
+  const searchToggleBtn = actionBtns[1];
+  assert.ok(searchToggleBtn, 'search toggle button should exist');
+  searchToggleBtn.click();
+  await new Promise(r => setTimeout(r, 30));
+
+  const inputBefore = root.querySelector('.gcf-search-input');
+  assert.ok(inputBefore, 'search input should appear when toggled');
+
+  // Simulate CJK IME compositionstart -> input -> compositionend
+  inputBefore.dispatchEvent({type: 'compositionstart'});
+  inputBefore.value = 'lu';
+  inputBefore.dispatchEvent({type: 'input', isComposing: true});
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(root.querySelector('.gcf-search-input'), inputBefore, 'search input DOM node must NOT be recreated during IME composition');
+
+  inputBefore.value = '路由';
+  inputBefore.dispatchEvent({type: 'compositionend'});
+  inputBefore.dispatchEvent({type: 'input', isComposing: false});
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(root.querySelector('.gcf-search-input'), inputBefore, 'search input DOM node must persist across filter renders');
+  assert.equal(root.textContent.includes('alpha'), true);
+  assert.equal(root.textContent.includes('beta'), false);
+});
+
+test('turn-navigator.js uses O(log N) binary search on scroll and preload desktop-settings observer avoids document.body subtree', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'en';
+
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['turn-navigator.js']});
+
+  const {document, h} = createTestDomWithH();
+  const scroller = h('infinite-scroller', {class: 'chat-history'}, []);
+  scroller.scrollHeight = 12800;
+  scroller.clientHeight = 800;
+  scroller.scrollTop = 0;
+
+  let rectReads = 0;
+  const N = 64;
+  for (let i = 0; i < N; i++) {
+    const turn = h('div', {class: 'conversation-container'}, [
+      h('user-query', {}, [h('div', {class: 'query-text'}, [`Question ${i + 1}`])]),
+    ]);
+    const idx = i;
+    turn.getBoundingClientRect = () => {
+      rectReads++;
+      const top = idx * 200 - scroller.scrollTop;
+      return {top, bottom: top + 180, height: 180, left: 0, right: 600, width: 600};
+    };
+    scroller.appendChild(turn);
+  }
+  document.body.appendChild(scroller);
+
+  const wc = makeVmWebContents('https://gemini.google.com/app/turn-nav-test');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+  Object.assign(wc._ctx, {
+    document,
+    Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    innerHeight: 800,
+    getComputedStyle: () => ({overflowY: 'auto', overflow: 'auto'}),
+    navigator: {language: 'en-US'},
+    location: {href: 'https://gemini.google.com/app/turn-nav-test', pathname: '/app/turn-nav-test'},
+    requestAnimationFrame: cb => { cb(Date.now()); return 1; },
+    cancelAnimationFrame() {},
+    localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+  });
+
+  await mgr.injectIntoWebContents(wc, {pageLoad: true});
+  await new Promise(r => setTimeout(r, 260));
+
+  // Scroll to middle (turn ~33) and verify O(log N) getBoundingClientRect calls
+  scroller.scrollTop = 6400;
+  rectReads = 0;
+  scroller.dispatchEvent({type: 'scroll'});
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(rectReads > 0 && rectReads <= 16, `expected O(log N) <= 16 getBoundingClientRect calls for N=${N}, got ${rectReads}`);
+
+  // Also verify preload linux-patches.json desktop-settings rule scopes subtree observer to .cdk-overlay-container
+  const patches = JSON.parse(fs.readFileSync(path.join(__dirname, 'linux-patches.json'), 'utf8'));
+  const menuPatch = patches.find(p => p.id === 'linux-preload-desktop-settings-menu');
+  assert.ok(menuPatch, 'linux-preload-desktop-settings-menu patch must exist');
+  assert.equal(menuPatch.fix.includes('observe(document.body, {childList: !0, subtree: !0})'), false, 'preload must not observe document.body with subtree: true');
+  assert.ok(menuPatch.fix.includes('.cdk-overlay-container'), 'preload observer must target .cdk-overlay-container');
 });

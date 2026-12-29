@@ -163,16 +163,13 @@ return (() => {
     stop();
   }
 
-  // Chromium's Navigation API covers pushState, replaceState and traversal
-  // without patching history or retaining a previous script's wrappers.
-  const navigation = window.navigation;
-  navigation?.addEventListener('currententrychange', checkRoute);
-  window.addEventListener('popstate', checkRoute);
+  // Shared route hub covers popstate and Navigation API currententrychange.
+  const unsubRoute = geminiUserscript.onRouteChange(checkRoute);
   window.addEventListener('wheel', onUserInput, {passive: true});
   window.addEventListener('touchstart', onUserInput, {passive: true});
   window.addEventListener('keydown', onUserInput);
 
-  const observer = new MutationObserver(records => {
+  const unsubDom = geminiUserscript.onDomMutation(records => {
     if (disposed) return;
     checkRoute();
     if (!pending && first?.isConnected && !records.some(m => first.contains(m.target))) return;
@@ -182,12 +179,11 @@ return (() => {
       recentMount = !pending || pending.last ? {turn: first, at: Date.now()} : null;
     } else if (!pending || !records.some(m =>
       (m.target.nodeType === 1 ? m.target : m.target.parentElement)?.closest('.conversation-container') ||
-      Array.from(m.addedNodes).some(node => node.nodeType === 1 &&
+      Array.from(m.addedNodes || []).some(node => node.nodeType === 1 &&
         (node.matches('.conversation-container') || node.querySelector('.conversation-container')))
     )) return;
     followContent();
-  });
-  observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true});
+  }, {childList: true, includeStreamingText: true});
 
   // Re-enabling a script or changing an unrelated setting is not opening a chat.
   if (geminiUserscript.pageLoad) begin(true);
@@ -195,9 +191,8 @@ return (() => {
   return () => {
     disposed = true;
     stop();
-    observer.disconnect();
-    navigation?.removeEventListener('currententrychange', checkRoute);
-    window.removeEventListener('popstate', checkRoute);
+    unsubDom();
+    unsubRoute();
     window.removeEventListener('wheel', onUserInput);
     window.removeEventListener('touchstart', onUserInput);
     window.removeEventListener('keydown', onUserInput);

@@ -609,7 +609,19 @@ function loadConfig() {
 }
 
 function saveConfigPatch(patch) {
+  const prevEnabled = config.enabled;
   config = normalizeConfig({...config, ...patch});
+  if (prevEnabled && !config.enabled) {
+    if (scanTimer) {
+      clearTimeout(scanTimer);
+      pendingTimers.delete(scanTimer);
+      scanTimer = null;
+    }
+    resetShadowHosts();
+  }
+  if (prevEnabled !== config.enabled) {
+    syncDomSubscription();
+  }
   try {
     window.localStorage?.setItem(CONFIG_KEY, JSON.stringify(config));
   } catch {}
@@ -617,13 +629,15 @@ function saveConfigPatch(patch) {
 }
 
 let disposed = false;
+let started = false;
 let config = loadConfig();
 let autoClickCount = 0;
 let scanTimer = null;
 let mountTimer = null;
 let intervalId = null;
 let flashTimer = null;
-let observer = null;
+let unsubDomMutation = null;
+let domSubMode = null;
 const pendingTimers = new Set();
 const clickedElements = new WeakMap();
 const loggedBlockedElements = new WeakSet();
@@ -664,8 +678,21 @@ function closestDeep(el, selector) {
   return null;
 }
 
+function pruneShadowHosts() {
+  for (const host of shadowHosts) {
+    if (!isElementConnected(host) || !host.shadowRoot) {
+      shadowHosts.delete(host);
+    }
+  }
+}
+
+function resetShadowHosts() {
+  shadowHosts.clear();
+  shadowHostsInitialized = false;
+}
+
 function collectShadowHostsFromNode(node) {
-  if (!node || node.nodeType !== 1) return;
+  if (!node || node.nodeType !== 1 || !isElementConnected(node)) return;
   if (node.shadowRoot) {
     shadowHosts.add(node);
   }
@@ -1495,9 +1522,77 @@ const onWinResize = () => {
   if (popoverEl) closePopover();
 };
 
+const onVisibilityChange = () => {
+  if (disposed || document.hidden) return;
+  ensureWidget();
+  if (config.enabled) scheduleScan();
+};
+
 document.addEventListener?.('click', onDocClick, true);
 document.addEventListener?.('keydown', onDocKeydown, true);
+document.addEventListener?.('visibilitychange', onVisibilityChange);
 window.addEventListener?.('resize', onWinResize);
+
+const ACTIVE_DOM_OPTS = {
+  childList: true,
+  attributes: true,
+  attributeFilter: ['disabled', 'aria-disabled', 'class', 'hidden'],
+};
+const PAUSED_DOM_OPTS = {
+  childList: true,
+};
+
+function onDomMutations(mutations) {
+  if (disposed) return;
+  let sawChildList = false;
+  let sawRemovedNodes = false;
+  let sawAttribute = false;
+  for (let i = 0; i < mutations.length; i++) {
+    const m = mutations[i];
+    const t = m.target;
+    if (t && (widgetRoot?.contains?.(t) || popoverEl?.contains?.(t))) continue;
+    if (m.type === 'childList') {
+      if (m.addedNodes && m.addedNodes.length > 0) {
+        sawChildList = true;
+        if (config.enabled && shadowHostsInitialized) {
+          for (let j = 0; j < m.addedNodes.length; j++) {
+            collectShadowHostsFromNode(m.addedNodes[j]);
+          }
+        }
+      }
+      if (m.removedNodes && m.removedNodes.length > 0) {
+        sawRemovedNodes = true;
+      }
+    } else if (m.type === 'attributes') {
+      sawAttribute = true;
+    }
+  }
+  if (sawRemovedNodes && shadowHosts.size > 0) {
+    pruneShadowHosts();
+  }
+  if (
+    sawChildList &&
+    (!widgetRoot || !isElementConnected(widgetRoot) || widgetRoot.classList.contains('gdu-auto-allow-floating'))
+  ) {
+    scheduleMount();
+  }
+  if (config.enabled && (sawChildList || sawAttribute)) scheduleScan();
+}
+
+function syncDomSubscription() {
+  if (disposed || !started) return;
+  const wantMode = config.enabled ? 'active' : 'paused';
+  if (unsubDomMutation && domSubMode === wantMode) return;
+  const prevUnsub = unsubDomMutation;
+  const opts = config.enabled ? ACTIVE_DOM_OPTS : PAUSED_DOM_OPTS;
+  unsubDomMutation = geminiUserscript.onDomMutation(onDomMutations, opts);
+  domSubMode = wantMode;
+  if (typeof prevUnsub === 'function') {
+    try {
+      prevUnsub();
+    } catch {}
+  }
+}
 
 function start() {
   if (disposed) return;
@@ -1506,46 +1601,14 @@ function start() {
     return;
   }
 
+  started = true;
   ensureWidget();
-
-  if (typeof MutationObserver === 'function') {
-    observer = new MutationObserver(mutations => {
-      if (disposed) return;
-      let sawChildList = false;
-      let sawAttribute = false;
-      for (let i = 0; i < mutations.length; i++) {
-        const m = mutations[i];
-        const t = m.target;
-        if (t && (widgetRoot?.contains?.(t) || popoverEl?.contains?.(t))) continue;
-        if (m.type === 'childList' && m.addedNodes && m.addedNodes.length > 0) {
-          sawChildList = true;
-          for (let j = 0; j < m.addedNodes.length; j++) {
-            collectShadowHostsFromNode(m.addedNodes[j]);
-          }
-        } else if (m.type === 'attributes') {
-          sawAttribute = true;
-        }
-      }
-      if (
-        sawChildList &&
-        (!widgetRoot || !isElementConnected(widgetRoot) || widgetRoot.classList.contains('gdu-auto-allow-floating'))
-      ) {
-        scheduleMount();
-      }
-      if (config.enabled && (sawChildList || sawAttribute)) scheduleScan();
-    });
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['disabled', 'aria-disabled', 'class', 'hidden'],
-    });
-  }
+  syncDomSubscription();
 
   intervalId = setInterval(() => {
-    if (disposed) return;
+    if (disposed || document.hidden) return;
     if (config.enabled) scanAndAllow();
-    if (!document.hidden) ensureWidget();
+    ensureWidget();
   }, SCAN_INTERVAL_MS);
 
   scheduleScan();
@@ -1556,9 +1619,11 @@ start();
 
 return () => {
   disposed = true;
-  if (observer) {
-    observer.disconnect();
-    observer = null;
+  started = false;
+  if (unsubDomMutation) {
+    unsubDomMutation();
+    unsubDomMutation = null;
+    domSubMode = null;
   }
   if (intervalId) {
     clearInterval(intervalId);
@@ -1568,8 +1633,7 @@ return () => {
     clearTimeout(t);
   }
   pendingTimers.clear();
-  shadowHosts.clear();
-  shadowHostsInitialized = false;
+  resetShadowHosts();
   scanTimer = null;
   mountTimer = null;
   flashTimer = null;
@@ -1580,6 +1644,7 @@ return () => {
   } catch {}
   document.removeEventListener?.('click', onDocClick, true);
   document.removeEventListener?.('keydown', onDocKeydown, true);
+  document.removeEventListener?.('visibilitychange', onVisibilityChange);
   window.removeEventListener?.('resize', onWinResize);
   closePopover();
   if (widgetRoot) {

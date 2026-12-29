@@ -13,7 +13,7 @@ const BINDINGS_STORAGE_KEY = 'gemini-userscript:mcp-images:bindings:v1';
 const IMAGE_NAME_RE = /\bmcp_img_[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif)\b/g;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const GEN_POLL_INTERVAL_MS = 1500;
-const MAX_CACHED_BLOBS = 48;
+const MAX_CACHED_BLOBS = 24;
 const MAX_STORED_CHATS = 40;
 
 const I18N = {
@@ -82,6 +82,10 @@ function extractChatIdFromLocation() {
   if (seg === 'app' && parts[idx + 1]) return parts[idx + 1].trim();
   if (seg === 'gem' && parts[idx + 2]) return parts[idx + 2].trim();
   return '';
+}
+
+function getConversationKey() {
+  return extractChatIdFromLocation() || (window.location.pathname || '/');
 }
 
 function formatBytes(bytes) {
@@ -333,7 +337,8 @@ body.light-theme .gdu-mcp-img-pill {
 `;
 
 let disposed = false;
-let currentChatId = '';
+let currentChatId = extractChatIdFromLocation();
+let currentConversationKey = getConversationKey();
 let pollTimer = null;
 let syncTimer = null;
 let observerTimer = null;
@@ -343,7 +348,7 @@ let pendingResync = false;
 let activeLightbox = null;
 let lightboxKeyHandler = null;
 
-// Cache: fileName -> { blob, objectUrl, mimeType }
+// Cache: fileName -> { blob, objectUrl, mimeType, conversationKey }
 const blobCache = new Map();
 // Track rendered image sets per model-response element to avoid redundant DOM rebuilds.
 const renderedByResponse = new WeakMap();
@@ -430,37 +435,127 @@ function detectGeneratingState() {
   return Boolean(busy);
 }
 
-function evictOldBlobsIfNeeded() {
-  while (blobCache.size > MAX_CACHED_BLOBS) {
-    const oldestKey = blobCache.keys().next().value;
-    if (!oldestKey) break;
-    const entry = blobCache.get(oldestKey);
-    if (entry?.objectUrl) {
-      try { URL.revokeObjectURL(entry.objectUrl); } catch {}
+function revokeEntry(entry) {
+  if (!entry) return;
+  if (entry.objectUrl) {
+    try { URL.revokeObjectURL(entry.objectUrl); } catch {}
+    entry.objectUrl = '';
+  }
+  entry.blob = null;
+}
+
+function clearBlobCache() {
+  for (const entry of blobCache.values()) {
+    revokeEntry(entry);
+  }
+  blobCache.clear();
+}
+
+function getConnectedImageFileNames() {
+  const active = new Set();
+  const cards = document.querySelectorAll('.gdu-mcp-img-card[data-file-name]');
+  for (const card of cards) {
+    if (!card.isConnected) continue;
+    const img = card.querySelector('img');
+    if (img && img.isConnected) {
+      const name = card.getAttribute('data-file-name');
+      if (name) active.add(name);
     }
-    blobCache.delete(oldestKey);
+  }
+  if (activeLightbox && activeLightbox.isConnected) {
+    const lbName = activeLightbox.getAttribute('data-file-name');
+    if (lbName) active.add(lbName);
+  }
+  return active;
+}
+
+function handleConversationSwitch(nextKey) {
+  if (nextKey === currentConversationKey) return false;
+  currentConversationKey = nextKey;
+  currentChatId = extractChatIdFromLocation();
+  closeLightbox();
+  for (const [fileName, entry] of Array.from(blobCache.entries())) {
+    if (entry?.conversationKey !== nextKey) {
+      revokeEntry(entry);
+      blobCache.delete(fileName);
+    }
+  }
+  return true;
+}
+
+function evictOldBlobsIfNeeded(protectedFileName = '') {
+  if (blobCache.size <= MAX_CACHED_BLOBS) return;
+
+  // 1. Always evict entries from previous conversations first.
+  for (const [key, entry] of Array.from(blobCache.entries())) {
+    if (entry?.conversationKey !== currentConversationKey) {
+      revokeEntry(entry);
+      blobCache.delete(key);
+    }
+  }
+  if (blobCache.size <= MAX_CACHED_BLOBS) return;
+
+  // 2. Prefer evicting entries whose <img> is no longer connected to the DOM.
+  const connectedNames = getConnectedImageFileNames();
+  for (const key of Array.from(blobCache.keys())) {
+    if (blobCache.size <= MAX_CACHED_BLOBS) break;
+    if (key === protectedFileName || connectedNames.has(key)) continue;
+    revokeEntry(blobCache.get(key));
+    blobCache.delete(key);
+  }
+
+  // 3. Enforce strict bound if more than MAX_CACHED_BLOBS images are connected at once.
+  for (const key of Array.from(blobCache.keys())) {
+    if (blobCache.size <= MAX_CACHED_BLOBS) break;
+    if (key === protectedFileName) continue;
+    revokeEntry(blobCache.get(key));
+    blobCache.delete(key);
   }
 }
 
 async function loadImageBlob(fileName) {
-  if (blobCache.has(fileName)) {
-    return blobCache.get(fileName);
+  const convKey = getConversationKey();
+  if (convKey !== currentConversationKey) {
+    handleConversationSwitch(convKey);
+  }
+  const cached = blobCache.get(fileName);
+  if (cached && cached.conversationKey === currentConversationKey && cached.objectUrl && cached.blob) {
+    // Refresh insertion order (LRU) so recently used entries stay cached.
+    blobCache.delete(fileName);
+    blobCache.set(fileName, cached);
+    return cached;
+  }
+  if (cached) {
+    revokeEntry(cached);
+    blobCache.delete(fileName);
   }
   const bridge = window.geminiLinuxMcpImages;
   if (!bridge || typeof bridge.read !== 'function') {
     return null;
   }
+  const requestConvKey = currentConversationKey;
   const res = await bridge.read(fileName);
+  if (disposed || requestConvKey !== currentConversationKey) {
+    return null;
+  }
   if (!res || !res.ok || !res.bytes) {
     return null;
+  }
+  const existing = blobCache.get(fileName);
+  if (existing && existing.conversationKey === currentConversationKey && existing.objectUrl && existing.blob) {
+    return existing;
+  }
+  if (existing) {
+    revokeEntry(existing);
+    blobCache.delete(fileName);
   }
   const bytes = res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res.bytes);
   const mimeType = res.mimeType || 'image/png';
   const blob = new Blob([bytes], {type: mimeType});
   const objectUrl = URL.createObjectURL(blob);
-  const entry = {blob, objectUrl, mimeType};
+  const entry = {blob, objectUrl, mimeType, conversationKey: currentConversationKey};
   blobCache.set(fileName, entry);
-  evictOldBlobsIfNeeded();
+  evictOldBlobsIfNeeded(fileName);
   return entry;
 }
 
@@ -475,16 +570,42 @@ async function drawBlobToCanvas(blob) {
   return canvas;
 }
 
-function mountVisualIntoStage(stageEl, entry, altText) {
+function mountVisualIntoStage(stageEl, entry, altText, fileName, allowRefetch = true) {
   stageEl.textContent = '';
   const img = document.createElement('img');
   img.alt = altText;
   img.decoding = 'async';
   img.loading = 'lazy';
-  img.src = entry.objectUrl;
-  img.addEventListener('error', () => {
-    // Seamless CSP fallback: if blob: img-src is ever blocked, render via canvas.
-    drawBlobToCanvas(entry.blob).then(canvas => {
+  const initialUrl = entry.objectUrl;
+  img.src = initialUrl;
+  img.addEventListener('error', async () => {
+    if (disposed || !stageEl.isConnected) return;
+    // If the ObjectURL was evicted/revoked, re-fetch a fresh URL instead of allocating an RGBA canvas.
+    if (allowRefetch && fileName) {
+      const cached = blobCache.get(fileName);
+      if (!cached || cached.objectUrl !== initialUrl) {
+        const refreshed = await loadImageBlob(fileName).catch(() => null);
+        if (disposed || !stageEl.isConnected) return;
+        if (refreshed && refreshed.objectUrl && refreshed.objectUrl !== initialUrl) {
+          mountVisualIntoStage(stageEl, refreshed, altText, fileName, false);
+          return;
+        }
+      }
+    }
+    // Seamless CSP fallback: if blob: img-src is genuinely blocked, render via canvas.
+    const currentEntry = (fileName && blobCache.get(fileName))
+      || (fileName ? await loadImageBlob(fileName).catch(() => null) : null);
+    if (disposed || !stageEl.isConnected || !currentEntry?.blob) {
+      if (!disposed && stageEl.isConnected) {
+        stageEl.textContent = '';
+        const errEl = document.createElement('div');
+        errEl.className = 'gdu-mcp-img-placeholder';
+        errEl.textContent = tr('load_failed');
+        stageEl.appendChild(errEl);
+      }
+      return;
+    }
+    drawBlobToCanvas(currentEntry.blob).then(canvas => {
       if (disposed || !stageEl.isConnected) return;
       canvas.setAttribute('aria-label', altText);
       stageEl.textContent = '';
@@ -535,16 +656,17 @@ function closeLightbox() {
   }
 }
 
-function openLightbox(rec, entry) {
+async function openLightbox(rec) {
   closeLightbox();
   const root = document.body || document.documentElement;
-  if (!root) return;
+  if (!root || !rec?.fileName) return;
 
   let scale = 1;
   const lb = document.createElement('div');
   lb.id = LIGHTBOX_ID;
   lb.setAttribute('role', 'dialog');
   lb.setAttribute('aria-modal', 'true');
+  lb.setAttribute('data-file-name', rec.fileName);
 
   const bar = document.createElement('div');
   bar.className = 'gdu-mcp-lb-bar';
@@ -562,6 +684,10 @@ function openLightbox(rec, entry) {
 
   const viewport = document.createElement('div');
   viewport.className = 'gdu-mcp-lb-viewport';
+  const loadingEl = document.createElement('div');
+  loadingEl.className = 'gdu-mcp-img-placeholder';
+  loadingEl.textContent = tr('loading');
+  viewport.appendChild(loadingEl);
 
   const applyScale = next => {
     scale = Math.max(0.25, Math.min(5, next));
@@ -592,7 +718,12 @@ function openLightbox(rec, entry) {
   controls.appendChild(makeBarBtn(ICON_ZOOM_IN, '+', () => applyScale(scale + 0.25)));
   controls.appendChild(makeBarBtn(ICON_COPY, tr('copy'), async (b, icon) => {
     try {
-      const ok = await copyImageBlobToClipboard(entry);
+      const freshEntry = await loadImageBlob(rec.fileName);
+      if (!freshEntry) {
+        flashButtonLabel(b, icon, tr('copy_failed'));
+        return;
+      }
+      const ok = await copyImageBlobToClipboard(freshEntry);
       flashButtonLabel(b, icon, ok ? tr('copied') : tr('copy_failed'));
     } catch {
       flashButtonLabel(b, icon, tr('copy_failed'));
@@ -610,7 +741,6 @@ function openLightbox(rec, entry) {
   bar.appendChild(controls);
   lb.appendChild(bar);
 
-  mountVisualIntoStage(viewport, entry, sourceLabel);
   viewport.addEventListener('click', ev => {
     if (ev.target === viewport) closeLightbox();
   });
@@ -642,6 +772,27 @@ function openLightbox(rec, entry) {
     }
   };
   window.addEventListener('keydown', lightboxKeyHandler);
+
+  try {
+    const entry = await loadImageBlob(rec.fileName);
+    if (disposed || activeLightbox !== lb || !lb.isConnected) return;
+    if (!entry) {
+      viewport.textContent = '';
+      const errEl = document.createElement('div');
+      errEl.className = 'gdu-mcp-img-placeholder';
+      errEl.textContent = tr('load_failed');
+      viewport.appendChild(errEl);
+      return;
+    }
+    mountVisualIntoStage(viewport, entry, sourceLabel, rec.fileName);
+  } catch {
+    if (disposed || activeLightbox !== lb || !lb.isConnected) return;
+    viewport.textContent = '';
+    const errEl = document.createElement('div');
+    errEl.className = 'gdu-mcp-img-placeholder';
+    errEl.textContent = tr('load_failed');
+    viewport.appendChild(errEl);
+  }
 }
 
 function buildImageCard(rec) {
@@ -659,8 +810,6 @@ function buildImageCard(rec) {
   const actions = document.createElement('div');
   actions.className = 'gdu-mcp-img-actions';
 
-  let loadedEntry = null;
-
   const zoomBtn = document.createElement('button');
   zoomBtn.type = 'button';
   zoomBtn.className = 'gdu-mcp-img-btn';
@@ -669,7 +818,7 @@ function buildImageCard(rec) {
   zoomBtn.appendChild(createSvgIcon(ICON_ZOOM, 15));
   zoomBtn.addEventListener('click', ev => {
     ev.stopPropagation();
-    if (loadedEntry) openLightbox(rec, loadedEntry);
+    openLightbox(rec);
   });
 
   const copyBtn = document.createElement('button');
@@ -681,9 +830,13 @@ function buildImageCard(rec) {
   copyBtn.appendChild(copyIcon);
   copyBtn.addEventListener('click', async ev => {
     ev.stopPropagation();
-    if (!loadedEntry) return;
     try {
-      const ok = await copyImageBlobToClipboard(loadedEntry);
+      const entry = await loadImageBlob(rec.fileName);
+      if (!entry) {
+        flashButtonLabel(copyBtn, copyIcon, tr('copy_failed'));
+        return;
+      }
+      const ok = await copyImageBlobToClipboard(entry);
       flashButtonLabel(copyBtn, copyIcon, ok ? tr('copied') : tr('copy_failed'));
     } catch {
       flashButtonLabel(copyBtn, copyIcon, tr('copy_failed'));
@@ -710,7 +863,7 @@ function buildImageCard(rec) {
   actions.appendChild(saveBtn);
 
   stage.addEventListener('click', () => {
-    if (loadedEntry) openLightbox(rec, loadedEntry);
+    openLightbox(rec);
   });
 
   const footer = document.createElement('div');
@@ -750,8 +903,7 @@ function buildImageCard(rec) {
       stage.appendChild(errEl);
       return;
     }
-    loadedEntry = entry;
-    mountVisualIntoStage(stage, entry, altText);
+    mountVisualIntoStage(stage, entry, altText, rec.fileName);
   }).catch(() => {
     if (disposed || !stage.isConnected) return;
     stage.textContent = '';
@@ -824,6 +976,11 @@ async function syncMcpImages() {
   }
   const bridge = window.geminiLinuxMcpImages;
   if (!bridge || typeof bridge.list !== 'function') return;
+
+  const nextConvKey = getConversationKey();
+  if (nextConvKey !== currentConversationKey) {
+    handleConversationSwitch(nextConvKey);
+  }
 
   const responses = getModelResponses();
   if (responses.length === 0) return;
@@ -959,38 +1116,35 @@ function updateGenerationPolling() {
   wasGenerating = generating;
 }
 
-const observer = new MutationObserver(() => {
+const unsubDom = geminiUserscript.onDomMutation(() => {
   if (disposed || observerTimer !== null) return;
   observerTimer = setTimeout(() => {
     observerTimer = null;
     if (disposed) return;
-    const nextChat = extractChatIdFromLocation();
-    if (nextChat !== currentChatId) {
-      currentChatId = nextChat;
+    const nextConvKey = getConversationKey();
+    if (nextConvKey !== currentConversationKey) {
+      handleConversationSwitch(nextConvKey);
       scheduleSync(350);
     } else if (needsResponseResync()) {
       scheduleSync(220);
     }
     updateGenerationPolling();
   }, 180);
-});
+}, {childList: true});
 
-if (document.body) {
-  observer.observe(document.body, {childList: true, subtree: true});
-}
-
-const onRouteChange = () => scheduleSync(450);
-window.addEventListener('popstate', onRouteChange);
-window.navigation?.addEventListener?.('currententrychange', onRouteChange);
+const onRouteChange = () => {
+  handleConversationSwitch(getConversationKey());
+  scheduleSync(450);
+};
+const unsubRoute = geminiUserscript.onRouteChange(onRouteChange);
 
 // Initial hydration on page load.
 scheduleSync(500);
 
 return () => {
   disposed = true;
-  observer.disconnect();
-  window.removeEventListener('popstate', onRouteChange);
-  window.navigation?.removeEventListener?.('currententrychange', onRouteChange);
+  unsubDom();
+  unsubRoute();
   if (syncTimer) clearTimeout(syncTimer);
   if (observerTimer) clearTimeout(observerTimer);
   if (pollTimer) clearInterval(pollTimer);
@@ -998,12 +1152,7 @@ return () => {
   for (const el of document.querySelectorAll(`[${GALLERY_ATTR}="1"]`)) {
     el.remove();
   }
-  for (const entry of blobCache.values()) {
-    if (entry?.objectUrl) {
-      try { URL.revokeObjectURL(entry.objectUrl); } catch {}
-    }
-  }
-  blobCache.clear();
+  clearBlobCache();
   const style = document.getElementById(STYLE_ID);
   if (style) style.remove();
 };

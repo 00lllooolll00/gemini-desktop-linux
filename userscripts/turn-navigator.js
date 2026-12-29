@@ -388,21 +388,90 @@ function updateBarStates() {
 function updateActiveTurn() {
   if (disposed || turns.length === 0) return;
   const anchorY = Math.round(window.innerHeight * 0.3);
+  const n = turns.length;
   let best = 0;
-  let bestDist = Infinity;
 
-  for (let i = 0; i < turns.length; i++) {
-    const el = turns[i];
-    if (!el || !el.isConnected) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.top <= anchorY && rect.bottom >= anchorY) {
-      best = i;
-      break;
+  if (n <= 4) {
+    let bestDist = Infinity;
+    for (let i = 0; i < n; i++) {
+      const el = turns[i];
+      if (!el || !el.isConnected) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= anchorY && rect.bottom >= anchorY) {
+        best = i;
+        break;
+      }
+      const dist = rect.top > anchorY ? (rect.top - anchorY) : (anchorY - rect.bottom);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
     }
-    const dist = rect.top > anchorY ? (rect.top - anchorY) : (anchorY - rect.bottom);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = i;
+  } else {
+    let lo = 0;
+    let hi = n - 1;
+    let lastLe = -1;
+    let lastLeRect = null;
+    let firstGt = -1;
+    let firstGtRect = null;
+    let exactHit = -1;
+    let exactHitRect = null;
+
+    while (lo <= hi) {
+      let mid = (lo + hi) >> 1;
+      let el = turns[mid];
+      if (!el || !el.isConnected) {
+        let found = -1;
+        for (let offset = 1; mid - offset >= lo || mid + offset <= hi; offset++) {
+          if (mid - offset >= lo && turns[mid - offset]?.isConnected) {
+            found = mid - offset;
+            break;
+          }
+          if (mid + offset <= hi && turns[mid + offset]?.isConnected) {
+            found = mid + offset;
+            break;
+          }
+        }
+        if (found === -1) break;
+        mid = found;
+        el = turns[mid];
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= anchorY && rect.bottom >= anchorY) {
+        exactHit = mid;
+        exactHitRect = rect;
+        break;
+      }
+      if (rect.top <= anchorY) {
+        lastLe = mid;
+        lastLeRect = rect;
+        lo = mid + 1;
+      } else {
+        firstGt = mid;
+        firstGtRect = rect;
+        hi = mid - 1;
+      }
+    }
+
+    if (exactHit !== -1) {
+      if (exactHit > 0 && exactHitRect.top === anchorY) {
+        const prevEl = turns[exactHit - 1];
+        if (prevEl && prevEl.isConnected) {
+          const prevRect = prevEl.getBoundingClientRect();
+          if (prevRect.top <= anchorY && prevRect.bottom >= anchorY) {
+            exactHit = exactHit - 1;
+          }
+        }
+      }
+      best = exactHit;
+    } else if (lastLe !== -1 && firstGt !== -1) {
+      const distLe = anchorY - lastLeRect.bottom;
+      const distGt = firstGtRect.top - anchorY;
+      best = distLe <= distGt ? lastLe : firstGt;
+    } else if (lastLe !== -1) {
+      best = lastLe;
+    } else if (firstGt !== -1) {
+      best = firstGt;
     }
   }
 
@@ -755,31 +824,25 @@ function isTurnInnerStreamMutation(records) {
   return true;
 }
 
-const observer = new MutationObserver(records => {
+const unsubDom = geminiUserscript.onDomMutation(records => {
   if (disposed || isTurnInnerStreamMutation(records)) return;
   scheduleSync();
-});
-
-if (document.body) {
-  observer.observe(document.body, {childList: true, subtree: true});
-}
+}, {childList: true});
 
 const onRouteChange = () => scheduleSync();
-window.addEventListener('popstate', onRouteChange);
+const unsubRoute = geminiUserscript.onRouteChange(onRouteChange);
 window.addEventListener('scroll', onScroll, {passive: true});
 window.addEventListener('resize', onScroll, {passive: true});
-window.navigation?.addEventListener?.('currententrychange', onRouteChange);
 
 // Initial mount
 scheduleSync();
 
 return () => {
   disposed = true;
-  observer.disconnect();
-  window.removeEventListener('popstate', onRouteChange);
+  unsubDom();
+  unsubRoute();
   window.removeEventListener('scroll', onScroll);
   window.removeEventListener('resize', onScroll);
-  window.navigation?.removeEventListener?.('currententrychange', onRouteChange);
   if (scrollerEl) {
     scrollerEl.removeEventListener('scroll', onScroll);
     scrollerEl = null;

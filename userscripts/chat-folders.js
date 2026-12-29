@@ -53,6 +53,11 @@ const I18N = {
     zh_TW: '在此資料夾新建任務對話',
     en: 'New Tasks chat in this folder',
   },
+  btn_new_chat_in_virtual: {
+    zh_CN: '在此虚拟项目新建对话',
+    zh_TW: '在此虛擬專案新建對話',
+    en: 'New chat in this virtual project',
+  },
   btn_add_current_to_group: {
     zh_CN: '将当前对话加入此分组',
     zh_TW: '將目前對話加入此分組',
@@ -79,9 +84,9 @@ const I18N = {
     en: 'No chats yet, click + to start',
   },
   empty_virtual_chats: {
-    zh_CN: '暂无对话，可在对话页点 + 加入',
-    zh_TW: '尚無對話，可在對話頁點 + 加入',
-    en: 'Empty group — click + inside a chat',
+    zh_CN: '暂无对话，点 + 在此新建',
+    zh_TW: '尚無對話，點 + 在此新建',
+    en: 'No chats yet, click + to start',
   },
   empty_all: {
     zh_CN: '尚未挂载项目文件夹，点击上方按钮添加目录或新建分组。',
@@ -237,6 +242,26 @@ const I18N = {
     zh_CN: '已为新对话预选：$1',
     zh_TW: '已為新對話預選：$1',
     en: 'Pre-selected folder: $1',
+  },
+  toast_virtual_draft_ready: {
+    zh_CN: '虚拟项目「$1」草稿就绪（独立记忆，/tmp 运行命令）',
+    zh_TW: '虛擬專案「$1」草稿就緒（獨立記憶，/tmp 執行命令）',
+    en: 'Virtual project "$1" ready (isolated memory, /tmp shell)',
+  },
+  toast_virtual_draft_cleared: {
+    zh_CN: '已切回普通临时草稿',
+    zh_TW: '已切回一般臨時草稿',
+    en: 'Switched back to plain scratch draft',
+  },
+  virtual_draft_banner: {
+    zh_CN: '虚拟项目：$1',
+    zh_TW: '虛擬專案：$1',
+    en: 'Virtual project: $1',
+  },
+  virtual_draft_clear: {
+    zh_CN: '退出虚拟项目草稿',
+    zh_TW: '離開虛擬專案草稿',
+    en: 'Leave virtual project draft',
   },
   toast_draft_failed: {
     zh_CN: '预选目录失败：$1',
@@ -511,7 +536,10 @@ function baseDirName(dirPath) {
 }
 
 function isTmpFolder(dirPath) {
-  return dirPath === '/tmp' || dirPath === '/var/tmp';
+  const raw = String(dirPath || '').trim();
+  if (!raw) return false;
+  const clean = raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+  return clean === '/tmp' || clean === '/var/tmp';
 }
 
 function makeSvgIcon(pathD, size = 15, extraClass = '') {
@@ -831,6 +859,40 @@ const CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+#${ROOT_ID} .gcf-virtual-banner {
+  margin: 4px 4px 2px 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  background: var(--gcf-active-bg);
+  color: var(--gcf-active-text);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#${ROOT_ID} .gcf-virtual-banner-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+#${ROOT_ID} .gcf-virtual-banner-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.78;
+}
+#${ROOT_ID} .gcf-virtual-banner-close:hover {
+  opacity: 1;
+  background: var(--gcf-hover);
 }
 #${POPOVER_ID} {
   --gcf-text: #1f1f1f;
@@ -1208,15 +1270,30 @@ const CSS = `
 let disposed = false;
 let styleEl = null;
 let rootEl = null;
+let headerSlotEl = null;
+let toastSlotEl = null;
+let bannerSlotEl = null;
+let searchSlotEl = null;
+let listSlotEl = null;
+let dividerEl = null;
+let searchWrapEl = null;
+let searchInputEl = null;
+let searchComposing = false;
 let popoverEl = null;
 let modalEl = null;
-let domObserver = null;
+let domUnsub = null;
+let themeClassObserver = null;
+let observedDocElForTheme = null;
+let observedBodyForTheme = null;
+let sidenavClassObserver = null;
+let lastClassObservedSidenav = null;
 let resizeObserver = null;
 let scanTimer = null;
 let renderTimer = null;
 let toastTimer = null;
 let hrefPollTimer = null;
 let lastHref = '';
+let lastChatId = '';
 let lastObservedSidenav = null;
 
 const pendingTimers = new Set();
@@ -1252,6 +1329,8 @@ const state = {
   },
   activeDraftFolders: [],
   pendingDraftTarget: null, // { path: string, until: number } | null
+  activeVirtualGroupId: '',
+  pendingVirtualGroupUntil: 0,
 };
 
 function trackTimeout(fn, delayMs) {
@@ -1402,6 +1481,7 @@ function ensureMounted() {
     lastObservedSidenav = sidenav;
   }
 
+  syncClassObservers();
   syncThemeClasses();
   updateCompactVisibility();
   return true;
@@ -1498,10 +1578,37 @@ async function refreshActiveDraftFolders() {
         if (pendingAlive && attached.includes(pending.path)) {
           state.pendingDraftTarget = null;
         }
+        if (attached.some(p => !isTmpFolder(p)) && Date.now() >= state.pendingVirtualGroupUntil) {
+          state.activeVirtualGroupId = '';
+        }
       } else if (pendingAlive) {
         state.activeDraftFolders = [pending.path];
       } else {
         state.activeDraftFolders = [];
+      }
+    }
+  } catch {}
+}
+
+function getActiveVirtualGroup() {
+  if (currentChatId()) return null;
+  if (!state.activeVirtualGroupId) return null;
+  const folders = Array.isArray(state.activeDraftFolders) ? state.activeDraftFolders : [];
+  if (folders.some(p => !isTmpFolder(p))) return null;
+  return (state.prefs.virtualFolders || []).find(vf => vf.id === state.activeVirtualGroupId) || null;
+}
+
+async function refreshPendingVirtualGroup() {
+  if (disposed || typeof window.geminiLinuxFolders?.getPendingDraftVirtualGroup !== 'function') return;
+  if (currentChatId()) return;
+  try {
+    const res = await window.geminiLinuxFolders.getPendingDraftVirtualGroup();
+    if (disposed || currentChatId()) return;
+    if (res && res.ok) {
+      if (res.groupId) {
+        state.activeVirtualGroupId = res.groupId;
+      } else if (Date.now() >= state.pendingVirtualGroupUntil) {
+        state.activeVirtualGroupId = '';
       }
     }
   } catch {}
@@ -1544,6 +1651,7 @@ async function refreshState() {
       window.geminiLinuxFolders.getState(),
       refreshMemoryState(),
       refreshActiveDraftFolders(),
+      refreshPendingVirtualGroup(),
     ]);
     if (disposed) return;
     if (res && res.ok) {
@@ -1812,6 +1920,8 @@ async function startNewChatInLocalFolder(dirPath, displayName) {
       return;
     }
     const targetDir = res.folderPath || dirPath;
+    state.activeVirtualGroupId = '';
+    state.pendingVirtualGroupUntil = 0;
     state.pendingDraftTarget = {path: targetDir, until: Date.now() + 4500};
     if (!res.appliedImmediately) {
       triggerNewChatNavigation();
@@ -1824,6 +1934,56 @@ async function startNewChatInLocalFolder(dirPath, displayName) {
   } catch (err) {
     showToast(t('toast_draft_failed', err?.message || err));
   }
+}
+
+async function startNewChatInVirtualFolder(groupId, groupName) {
+  closePopover();
+  const vf = (state.prefs.virtualFolders || []).find(item => item.id === groupId);
+  const label = groupName || vf?.name || groupId;
+  state.pendingDraftTarget = null;
+  state.activeVirtualGroupId = groupId;
+  state.pendingVirtualGroupUntil = Date.now() + 4500;
+
+  let appliedImmediately = !currentChatId();
+  if (typeof window.geminiLinuxFolders?.prepareDraftVirtualGroup === 'function') {
+    try {
+      const res = await window.geminiLinuxFolders.prepareDraftVirtualGroup(groupId);
+      if (res && res.ok) {
+        appliedImmediately = Boolean(res.appliedImmediately);
+      } else if (res && res.error === 'virtual_group_not_found') {
+        state.activeVirtualGroupId = '';
+        state.pendingVirtualGroupUntil = 0;
+        showToast(t('toast_draft_failed', res.error));
+        return;
+      }
+    } catch (err) {
+      geminiUserscript.warn('prepareDraftVirtualGroup failed:', err?.message || err);
+    }
+  }
+
+  state.activeDraftFolders = state.mounted.includes('/tmp') ? ['/tmp'] : [];
+  if (!appliedImmediately) {
+    triggerNewChatNavigation();
+    trackTimeout(ensureTasksModeSelected, 220);
+  } else {
+    ensureTasksModeSelected();
+  }
+  showToast(t('toast_virtual_draft_ready', label));
+  scheduleRender(0);
+}
+
+async function clearActiveVirtualGroup({silent = false} = {}) {
+  state.activeVirtualGroupId = '';
+  state.pendingVirtualGroupUntil = 0;
+  if (typeof window.geminiLinuxFolders?.prepareDraftVirtualGroup === 'function') {
+    try {
+      await window.geminiLinuxFolders.prepareDraftVirtualGroup('');
+    } catch {}
+  }
+  if (!silent) {
+    showToast(t('toast_virtual_draft_cleared'));
+  }
+  scheduleRender(0);
 }
 
 async function mountNewLocalFolder() {
@@ -2276,11 +2436,12 @@ function buildMemoryPrefixForDraft() {
 
   const folders = Array.isArray(state.activeDraftFolders) ? state.activeDraftFolders : [];
   const nonTmp = folders.filter(p => !isTmpFolder(p));
-  const ordered = [...nonTmp, ...folders.filter(p => isTmpFolder(p))];
+  const activeVf = nonTmp.length === 0 ? getActiveVirtualGroup() : null;
+  const isEphemeralTmpOnly = folders.length > 0 && nonTmp.length === 0 && !activeVf;
 
   const seenProjectKeys = new Set();
   const projectBlocks = [];
-  for (const dirPath of ordered) {
+  for (const dirPath of nonTmp) {
     const scopeKey = `local:${dirPath}`;
     const sc = getMemoryScope(scopeKey);
     if (!sc) continue;
@@ -2306,12 +2467,36 @@ function buildMemoryPrefixForDraft() {
     });
   }
 
+  if (activeVf) {
+    const scopeKey = `virtual:${activeVf.id}`;
+    const sc = getMemoryScope(scopeKey);
+    const entries = Array.isArray(sc?.entries) ? [...sc.entries] : [];
+    const legacyNotes = typeof sc?.notes === 'string' ? sc.notes.trim() : '';
+    if (legacyNotes && entries.length === 0) {
+      entries.push({
+        id: 'project-overview',
+        title: activeVf.name,
+        description: legacyNotes.split('\n').map(l => l.trim()).find(Boolean) || legacyNotes.slice(0, 140),
+      });
+    }
+    if (entries.length > 0) {
+      projectBlocks.push({
+        label: activeVf.name,
+        entries,
+      });
+    }
+  }
+
   const globalEntries = Array.isArray(state.memory?.global?.entries) ? state.memory.global.entries : [];
   if (projectBlocks.length === 0 && globalEntries.length === 0) return null;
 
   const MAX_INDEX_CHARS = 3200;
   const header = '[Memory Index | MCP: memory]';
-  const footer = '(Built-in MCP `memory`: call `read_memory(layer, id)` for full details, `list_memories` to search, `remember`/`update_memory`/`forget_memory` to maintain durable facts; never save secrets.)';
+  const footer = activeVf
+    ? `(Built-in MCP \`memory\`: project layer is bound to virtual project "${activeVf.name}"; call \`read_memory(layer, id)\` for full details, \`list_memories\` to search, \`remember\`/\`update_memory\`/\`forget_memory\` to maintain durable facts; never save secrets.)`
+    : (isEphemeralTmpOnly
+      ? '(Built-in MCP `memory`: this /tmp scratch chat has no project memory layer; use layer="global" only for cross-project user preferences, call `read_memory(layer, id)` for full details, and never save secrets.)'
+      : '(Built-in MCP `memory`: call `read_memory(layer, id)` for full details, `list_memories` to search, `remember`/`update_memory`/`forget_memory` to maintain durable facts; never save secrets.)');
   let budget = MAX_INDEX_CHARS - header.length - footer.length - 16;
 
   const lines = [header];
@@ -2389,25 +2574,40 @@ async function openProjectMemoryModal({scopeKey = 'global', label = '', folderPa
   if (disposed) return;
 
   // Build tabs: optional project/group tab + Global tab
+  const requestedTmpScope = (
+    (typeof folderPath === 'string' && isTmpFolder(folderPath)) ||
+    (typeof scopeKey === 'string' && scopeKey.startsWith('local:') && isTmpFolder(scopeKey.slice(6)))
+  );
+  const effectiveScopeKey = requestedTmpScope ? 'global' : scopeKey;
   const tabs = [];
-  if (scopeKey && scopeKey !== 'global') {
+  if (effectiveScopeKey && effectiveScopeKey !== 'global') {
     tabs.push({
-      scopeKey,
-      label: label || (folderPath ? baseDirName(folderPath) : scopeKey),
+      scopeKey: effectiveScopeKey,
+      label: label || (folderPath ? baseDirName(folderPath) : effectiveScopeKey),
       folderPath,
       isGlobal: false,
     });
   } else {
-    // Opened from header: include active draft folder or first mounted project as a convenient tab
+    // Opened from header: include active virtual project, active draft folder, or first mounted project as a convenient tab
     const activeNonTmp = (state.activeDraftFolders || []).find(p => !isTmpFolder(p));
-    const defaultProjDir = activeNonTmp || (state.mounted || []).find(p => !isTmpFolder(p)) || '';
-    if (defaultProjDir) {
+    const activeVf = !activeNonTmp ? getActiveVirtualGroup() : null;
+    if (activeVf) {
       tabs.push({
-        scopeKey: `local:${defaultProjDir}`,
-        label: state.prefs.aliases?.[defaultProjDir] || baseDirName(defaultProjDir),
-        folderPath: defaultProjDir,
+        scopeKey: `virtual:${activeVf.id}`,
+        label: activeVf.name,
+        folderPath: '',
         isGlobal: false,
       });
+    } else {
+      const defaultProjDir = activeNonTmp || (state.mounted || []).find(p => !isTmpFolder(p)) || '';
+      if (defaultProjDir) {
+        tabs.push({
+          scopeKey: `local:${defaultProjDir}`,
+          label: state.prefs.aliases?.[defaultProjDir] || baseDirName(defaultProjDir),
+          folderPath: defaultProjDir,
+          isGlobal: false,
+        });
+      }
     }
   }
   tabs.push({
@@ -2417,9 +2617,9 @@ async function openProjectMemoryModal({scopeKey = 'global', label = '', folderPa
     isGlobal: true,
   });
 
-  let activeTabKey = scopeKey === 'global'
+  let activeTabKey = effectiveScopeKey === 'global'
     ? 'global'
-    : (tabs.find(tb => tb.scopeKey === scopeKey)?.scopeKey || tabs[0].scopeKey);
+    : (tabs.find(tb => tb.scopeKey === effectiveScopeKey)?.scopeKey || tabs[0].scopeKey);
 
   const makeTabDraft = key => {
     const existing = getMemoryScope(key);
@@ -3031,14 +3231,16 @@ function openLocalFolderMenu(anchorEl, entry, point = null) {
     popoverEl.appendChild(btn);
   };
 
-  const memCnt = scopeMemoryCount(entry.key);
-  addItem(memCnt > 0 ? t('menu_project_memory_count', memCnt) : t('menu_project_memory'), () => {
-    openProjectMemoryModal({
-      scopeKey: entry.key,
-      label: entry.displayName,
-      folderPath: entry.dirPath,
+  if (!entry.isTmp) {
+    const memCnt = scopeMemoryCount(entry.key);
+    addItem(memCnt > 0 ? t('menu_project_memory_count', memCnt) : t('menu_project_memory'), () => {
+      openProjectMemoryModal({
+        scopeKey: entry.key,
+        label: entry.displayName,
+        folderPath: entry.dirPath,
+      });
     });
-  });
+  }
 
   addItem(entry.pinned ? t('menu_unpin') : t('menu_pin'), () => {
     closePopover();
@@ -3105,6 +3307,22 @@ function openVirtualFolderMenu(anchorEl, entry, point = null) {
       scopeKey: entry.key,
       label: entry.name,
     });
+  });
+
+  addItem(t('btn_add_current_to_group'), () => {
+    closePopover();
+    const cid = currentChatId();
+    if (!cid) {
+      showToast(t('toast_open_chat_first'));
+      return;
+    }
+    const exists = entry.chats.some(c => c.chatId === cid);
+    if (exists) {
+      showToast(t('toast_already_in_group', entry.name));
+      return;
+    }
+    addChatToVirtualFolder(entry.id, cid);
+    showToast(t('toast_added_to_group', entry.name));
   });
 
   addItem(entry.pinned ? t('menu_unpin') : t('menu_pin'), () => {
@@ -3194,24 +3412,397 @@ function renderChatRow(meta, activeCid, {virtualGroupId = ''} = {}) {
   return row;
 }
 
+function ensureRootShell() {
+  if (!rootEl) return;
+  if (!headerSlotEl) {
+    headerSlotEl = document.createElement('div');
+    headerSlotEl.className = 'gcf-header-slot';
+  }
+  if (!toastSlotEl) {
+    toastSlotEl = document.createElement('div');
+    toastSlotEl.className = 'gcf-toast-slot';
+  }
+  if (!bannerSlotEl) {
+    bannerSlotEl = document.createElement('div');
+    bannerSlotEl.className = 'gcf-banner-slot';
+  }
+  if (!searchSlotEl) {
+    searchSlotEl = document.createElement('div');
+    searchSlotEl.className = 'gcf-search-slot';
+  }
+  if (!listSlotEl) {
+    listSlotEl = document.createElement('div');
+    listSlotEl.className = 'gcf-list-slot';
+  }
+  if (!dividerEl) {
+    dividerEl = document.createElement('div');
+    dividerEl.className = 'gcf-divider';
+  }
+  const slots = [headerSlotEl, toastSlotEl, bannerSlotEl, searchSlotEl, listSlotEl, dividerEl];
+  for (let i = 0; i < slots.length; i++) {
+    if (slots[i].parentNode !== rootEl) {
+      rootEl.appendChild(slots[i]);
+    }
+  }
+}
+
+function ensureSearchControls() {
+  if (searchWrapEl && searchInputEl) return;
+  searchWrapEl = document.createElement('div');
+  searchWrapEl.className = 'gcf-search-wrap';
+  searchInputEl = document.createElement('input');
+  searchInputEl.type = 'text';
+  searchInputEl.className = 'gcf-search-input';
+  searchInputEl.placeholder = t('search_placeholder');
+  searchInputEl.value = state.searchQuery;
+  searchInputEl.addEventListener('compositionstart', () => {
+    searchComposing = true;
+  });
+  searchInputEl.addEventListener('compositionend', () => {
+    searchComposing = false;
+    if (state.searchQuery !== searchInputEl.value) {
+      state.searchQuery = searchInputEl.value;
+      renderList();
+    }
+  });
+  searchInputEl.addEventListener('input', ev => {
+    if (searchComposing || ev?.isComposing) return;
+    if (state.searchQuery !== searchInputEl.value) {
+      state.searchQuery = searchInputEl.value;
+      renderList();
+    }
+  });
+  searchInputEl.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && !searchComposing && !ev.isComposing) {
+      state.searchQuery = '';
+      state.searchOpen = false;
+      searchInputEl.value = '';
+      scheduleRender(0);
+    }
+  });
+  searchWrapEl.appendChild(searchInputEl);
+}
+
+function renderList(activeCid = currentChatId()) {
+  if (disposed || !listSlotEl) return;
+  listSlotEl.textContent = '';
+
+  if (state.prefs.sectionCollapsed) return;
+
+  if (!state.bridgeAvailable) {
+    const msg = document.createElement('div');
+    msg.className = 'gcf-empty';
+    msg.textContent = t('bridge_unavailable');
+    listSlotEl.appendChild(msg);
+    return;
+  }
+
+  const query = state.searchQuery.trim().toLowerCase();
+  const allLocal = buildLocalFolderEntries();
+  const hiddenCount = allLocal.filter(e => e.hidden).length;
+  const visibleLocal = allLocal.filter(e => state.showHidden || !e.hidden || Boolean(query));
+  const allVirtual = buildVirtualFolderEntries();
+
+  const filterFolder = (name, pathText, chats) => {
+    if (!query) return {matched: true, chats};
+    const nameHit = name.toLowerCase().includes(query) || (pathText && pathText.toLowerCase().includes(query));
+    if (nameHit) return {matched: true, chats};
+    const matchingChats = chats.filter(c => c.title.toLowerCase().includes(query));
+    return {matched: matchingChats.length > 0, chats: matchingChats};
+  };
+
+  const filteredLocal = [];
+  for (const entry of visibleLocal) {
+    const res = filterFolder(entry.displayName, entry.dirPath, entry.chats);
+    if (res.matched) filteredLocal.push({...entry, chats: res.chats});
+  }
+
+  const filteredVirtual = [];
+  for (const entry of allVirtual) {
+    const res = filterFolder(entry.name, '', entry.chats);
+    if (res.matched) filteredVirtual.push({...entry, chats: res.chats});
+  }
+
+  if (filteredLocal.length === 0 && filteredVirtual.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'gcf-empty';
+    empty.textContent = query ? t('empty_search') : t('empty_all');
+    listSlotEl.appendChild(empty);
+  }
+
+  if (filteredLocal.length > 0) {
+    if (filteredVirtual.length > 0) {
+      const sub = document.createElement('div');
+      sub.className = 'gcf-sublabel';
+      sub.textContent = t('group_local');
+      listSlotEl.appendChild(sub);
+    }
+
+    for (const entry of filteredLocal) {
+      const defaultCollapsed = entry.isTmp || entry.chats.length === 0;
+      const collapsed = isFolderCollapsed(entry.key, defaultCollapsed);
+      const containsActive = Boolean(collapsed && activeCid && entry.chats.some(c => c.chatId === activeCid));
+      const block = document.createElement('div');
+      block.className = 'gcf-folder-block';
+
+      const row = document.createElement('div');
+      row.className = 'gcf-folder-row' +
+        (entry.pinned ? ' gcf-pinned' : '') +
+        (entry.hidden ? ' gcf-hidden-item' : '') +
+        (containsActive ? ' gcf-has-active' : '');
+      row.title = entry.dirPath;
+
+      const chev = document.createElement('span');
+      chev.className = 'gcf-chevron';
+      chev.appendChild(makeSvgIcon(collapsed ? ICONS.chevronRight : ICONS.chevronDown, 14));
+      row.appendChild(chev);
+
+      const ico = document.createElement('span');
+      ico.className = 'gcf-folder-ico';
+      ico.appendChild(makeSvgIcon(collapsed ? ICONS.folder : ICONS.folderOpen, 15));
+      row.appendChild(ico);
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'gcf-folder-name';
+      nameEl.textContent = entry.displayName;
+      row.appendChild(nameEl);
+
+      if (!entry.isTmp && hasScopeMemory(entry.key)) {
+        const dot = document.createElement('span');
+        dot.className = 'gcf-mem-dot';
+        dot.title = t('memory_badge_title');
+        row.appendChild(dot);
+      }
+
+      if (entry.chats.length > 0) {
+        const cnt = document.createElement('span');
+        cnt.className = 'gcf-count';
+        cnt.textContent = String(entry.chats.length);
+        row.appendChild(cnt);
+      }
+
+      const rowActions = document.createElement('span');
+      rowActions.className = 'gcf-row-actions';
+
+      if (!entry.isTmp) {
+        const memBtn = document.createElement('button');
+        memBtn.type = 'button';
+        memBtn.className = 'gcf-icon-btn' + (hasScopeMemory(entry.key) ? ' gcf-accent' : '');
+        memBtn.title = t('menu_project_memory');
+        memBtn.appendChild(makeSvgIcon(ICONS.memory, 14));
+        memBtn.addEventListener('click', ev => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openProjectMemoryModal({
+            scopeKey: entry.key,
+            label: entry.displayName,
+            folderPath: entry.dirPath,
+          });
+        });
+        rowActions.appendChild(memBtn);
+      }
+
+      const newBtn = document.createElement('button');
+      newBtn.type = 'button';
+      newBtn.className = 'gcf-icon-btn gcf-accent';
+      newBtn.title = t('btn_new_chat_in_folder');
+      newBtn.appendChild(makeSvgIcon(ICONS.plus, 15));
+      newBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        startNewChatInLocalFolder(entry.dirPath, entry.displayName);
+      });
+      rowActions.appendChild(newBtn);
+
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'gcf-icon-btn';
+      moreBtn.title = t('btn_more');
+      moreBtn.appendChild(makeSvgIcon(ICONS.more, 14));
+      moreBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openLocalFolderMenu(moreBtn, entry);
+      });
+      rowActions.appendChild(moreBtn);
+
+      row.appendChild(rowActions);
+      row.addEventListener('click', () => toggleFolderCollapsed(entry.key, defaultCollapsed));
+      row.addEventListener('contextmenu', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openLocalFolderMenu(moreBtn, entry, {x: ev.clientX, y: ev.clientY});
+      });
+      block.appendChild(row);
+
+      if (!collapsed) {
+        const list = document.createElement('div');
+        list.className = 'gcf-chat-list';
+        if (entry.chats.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'gcf-empty';
+          empty.textContent = t('empty_folder_chats');
+          list.appendChild(empty);
+        } else {
+          for (const meta of entry.chats) {
+            list.appendChild(renderChatRow(meta, activeCid));
+          }
+        }
+        block.appendChild(list);
+      }
+
+      listSlotEl.appendChild(block);
+    }
+  }
+
+  if (filteredVirtual.length > 0) {
+    const sub = document.createElement('div');
+    sub.className = 'gcf-sublabel';
+    sub.textContent = t('group_virtual');
+    listSlotEl.appendChild(sub);
+
+    for (const entry of filteredVirtual) {
+      const collapsed = isFolderCollapsed(entry.key, false);
+      const containsActive = Boolean(
+        (collapsed && activeCid && entry.chats.some(c => c.chatId === activeCid)) ||
+        (!activeCid && state.activeVirtualGroupId === entry.id)
+      );
+      const block = document.createElement('div');
+      block.className = 'gcf-folder-block';
+
+      const row = document.createElement('div');
+      row.className = 'gcf-folder-row' +
+        (entry.pinned ? ' gcf-pinned' : '') +
+        (containsActive ? ' gcf-has-active' : '');
+      row.title = entry.name;
+
+      const chev = document.createElement('span');
+      chev.className = 'gcf-chevron';
+      chev.appendChild(makeSvgIcon(collapsed ? ICONS.chevronRight : ICONS.chevronDown, 14));
+      row.appendChild(chev);
+
+      const ico = document.createElement('span');
+      ico.className = 'gcf-folder-ico';
+      ico.appendChild(makeSvgIcon(ICONS.tagGroup, 14));
+      row.appendChild(ico);
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'gcf-folder-name';
+      nameEl.textContent = entry.name;
+      row.appendChild(nameEl);
+
+      if (hasScopeMemory(entry.key)) {
+        const dot = document.createElement('span');
+        dot.className = 'gcf-mem-dot';
+        dot.title = t('memory_badge_title');
+        row.appendChild(dot);
+      }
+
+      if (entry.chats.length > 0) {
+        const cnt = document.createElement('span');
+        cnt.className = 'gcf-count';
+        cnt.textContent = String(entry.chats.length);
+        row.appendChild(cnt);
+      }
+
+      const rowActions = document.createElement('span');
+      rowActions.className = 'gcf-row-actions';
+
+      const memBtn = document.createElement('button');
+      memBtn.type = 'button';
+      memBtn.className = 'gcf-icon-btn' + (hasScopeMemory(entry.key) ? ' gcf-accent' : '');
+      memBtn.title = t('menu_project_memory');
+      memBtn.appendChild(makeSvgIcon(ICONS.memory, 14));
+      memBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openProjectMemoryModal({
+          scopeKey: entry.key,
+          label: entry.name,
+        });
+      });
+      rowActions.appendChild(memBtn);
+
+      const newVirtualBtn = document.createElement('button');
+      newVirtualBtn.type = 'button';
+      newVirtualBtn.className = 'gcf-icon-btn gcf-accent';
+      newVirtualBtn.title = t('btn_new_chat_in_virtual');
+      newVirtualBtn.appendChild(makeSvgIcon(ICONS.plus, 15));
+      newVirtualBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        startNewChatInVirtualFolder(entry.id, entry.name);
+      });
+      rowActions.appendChild(newVirtualBtn);
+
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'gcf-icon-btn';
+      moreBtn.title = t('btn_more');
+      moreBtn.appendChild(makeSvgIcon(ICONS.more, 14));
+      moreBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openVirtualFolderMenu(moreBtn, entry);
+      });
+      rowActions.appendChild(moreBtn);
+
+      row.appendChild(rowActions);
+      row.addEventListener('click', () => toggleFolderCollapsed(entry.key, false));
+      row.addEventListener('contextmenu', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openVirtualFolderMenu(moreBtn, entry, {x: ev.clientX, y: ev.clientY});
+      });
+      block.appendChild(row);
+
+      if (!collapsed) {
+        const list = document.createElement('div');
+        list.className = 'gcf-chat-list';
+        if (entry.chats.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'gcf-empty';
+          empty.textContent = t('empty_virtual_chats');
+          list.appendChild(empty);
+        } else {
+          for (const meta of entry.chats) {
+            list.appendChild(renderChatRow(meta, activeCid, {virtualGroupId: entry.id}));
+          }
+        }
+        block.appendChild(list);
+      }
+
+      listSlotEl.appendChild(block);
+    }
+  }
+
+  if (hiddenCount > 0 && !query) {
+    const footerBar = document.createElement('div');
+    footerBar.className = 'gcf-footer-bar';
+    const toggleHiddenBtn = document.createElement('button');
+    toggleHiddenBtn.type = 'button';
+    toggleHiddenBtn.className = 'gcf-text-btn';
+    toggleHiddenBtn.textContent = state.showHidden
+      ? t('hidden_toggle_hide', hiddenCount)
+      : t('hidden_toggle_show', hiddenCount);
+    toggleHiddenBtn.addEventListener('click', () => {
+      state.showHidden = !state.showHidden;
+      scheduleRender(0);
+    });
+    footerBar.appendChild(toggleHiddenBtn);
+    listSlotEl.appendChild(footerBar);
+  }
+}
+
 function render() {
   if (disposed) return;
   if (!ensureMounted()) return;
+  ensureRootShell();
 
   const activeCid = currentChatId();
-  const query = state.searchQuery.trim().toLowerCase();
-
-  // Preserve search input focus if currently focused
-  const prevSearchFocused = Boolean(
-    rootEl.querySelector('.gcf-search-input') &&
-    document.activeElement === rootEl.querySelector('.gcf-search-input')
-  );
-  const prevSelStart = prevSearchFocused ? document.activeElement.selectionStart : null;
-  const prevSelEnd = prevSearchFocused ? document.activeElement.selectionEnd : null;
-
-  rootEl.textContent = '';
 
   // Header
+  headerSlotEl.textContent = '';
   const hdr = document.createElement('div');
   hdr.className = 'gcf-section-hdr';
 
@@ -3249,14 +3840,17 @@ function render() {
   searchBtn.addEventListener('click', ev => {
     ev.stopPropagation();
     state.searchOpen = !state.searchOpen;
-    if (!state.searchOpen) state.searchQuery = '';
+    if (!state.searchOpen) {
+      state.searchQuery = '';
+      searchComposing = false;
+    }
     if (state.searchOpen && state.prefs.sectionCollapsed) {
       savePrefsPatch({sectionCollapsed: false});
     } else {
       scheduleRender(0);
     }
     if (state.searchOpen) {
-      trackTimeout(() => rootEl?.querySelector('.gcf-search-input')?.focus(), 20);
+      trackTimeout(() => rootEl?.querySelector('.gcf-search-input')?.focus?.(), 20);
     }
   });
   actions.appendChild(searchBtn);
@@ -3306,358 +3900,68 @@ function render() {
   actions.appendChild(addVirtualBtn);
 
   hdr.appendChild(actions);
-  rootEl.appendChild(hdr);
+  headerSlotEl.appendChild(hdr);
 
+  // Toast
+  toastSlotEl.textContent = '';
   if (state.toastText) {
     const toast = document.createElement('div');
     toast.className = 'gcf-toast';
     toast.textContent = state.toastText;
     toast.title = state.toastText;
-    rootEl.appendChild(toast);
+    toastSlotEl.appendChild(toast);
   }
 
-  if (!state.prefs.sectionCollapsed) {
-    if (!state.bridgeAvailable) {
-      const msg = document.createElement('div');
-      msg.className = 'gcf-empty';
-      msg.textContent = t('bridge_unavailable');
-      rootEl.appendChild(msg);
-    } else {
-      if (state.searchOpen) {
-        const sw = document.createElement('div');
-        sw.className = 'gcf-search-wrap';
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.className = 'gcf-search-input';
-        input.placeholder = t('search_placeholder');
-        input.value = state.searchQuery;
-        input.addEventListener('input', () => {
-          state.searchQuery = input.value;
-          scheduleRender(0);
-        });
-        input.addEventListener('keydown', ev => {
-          if (ev.key === 'Escape') {
-            state.searchQuery = '';
-            state.searchOpen = false;
-            scheduleRender(0);
-          }
-        });
-        sw.appendChild(input);
-        rootEl.appendChild(sw);
-        if (prevSearchFocused) {
-          input.focus();
-          if (prevSelStart !== null && prevSelEnd !== null) {
-            try { input.setSelectionRange(prevSelStart, prevSelEnd); } catch {}
-          }
-        }
-      }
+  // Active virtual project draft banner
+  bannerSlotEl.textContent = '';
+  const activeVirtualBannerGroup = getActiveVirtualGroup();
+  if (activeVirtualBannerGroup) {
+    const banner = document.createElement('div');
+    banner.className = 'gcf-virtual-banner';
+    banner.appendChild(makeSvgIcon(ICONS.tagGroup, 13));
+    const bLabel = document.createElement('span');
+    bLabel.className = 'gcf-virtual-banner-label';
+    bLabel.textContent = t('virtual_draft_banner', activeVirtualBannerGroup.name);
+    bLabel.title = activeVirtualBannerGroup.name;
+    banner.appendChild(bLabel);
+    const bClose = document.createElement('button');
+    bClose.type = 'button';
+    bClose.className = 'gcf-virtual-banner-close';
+    bClose.textContent = '×';
+    bClose.title = t('virtual_draft_clear');
+    bClose.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearActiveVirtualGroup();
+    });
+    banner.appendChild(bClose);
+    bannerSlotEl.appendChild(banner);
+  }
 
-      const allLocal = buildLocalFolderEntries();
-      const hiddenCount = allLocal.filter(e => e.hidden).length;
-      const visibleLocal = allLocal.filter(e => state.showHidden || !e.hidden || Boolean(query));
-      const allVirtual = buildVirtualFolderEntries();
-
-      const filterFolder = (name, pathText, chats) => {
-        if (!query) return {matched: true, chats};
-        const nameHit = name.toLowerCase().includes(query) || (pathText && pathText.toLowerCase().includes(query));
-        if (nameHit) return {matched: true, chats};
-        const matchingChats = chats.filter(c => c.title.toLowerCase().includes(query));
-        return {matched: matchingChats.length > 0, chats: matchingChats};
-      };
-
-      const filteredLocal = [];
-      for (const entry of visibleLocal) {
-        const res = filterFolder(entry.displayName, entry.dirPath, entry.chats);
-        if (res.matched) filteredLocal.push({...entry, chats: res.chats});
-      }
-
-      const filteredVirtual = [];
-      for (const entry of allVirtual) {
-        const res = filterFolder(entry.name, '', entry.chats);
-        if (res.matched) filteredVirtual.push({...entry, chats: res.chats});
-      }
-
-      if (filteredLocal.length === 0 && filteredVirtual.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'gcf-empty';
-        empty.textContent = query ? t('empty_search') : t('empty_all');
-        rootEl.appendChild(empty);
-      }
-
-      if (filteredLocal.length > 0) {
-        if (filteredVirtual.length > 0) {
-          const sub = document.createElement('div');
-          sub.className = 'gcf-sublabel';
-          sub.textContent = t('group_local');
-          rootEl.appendChild(sub);
-        }
-
-        for (const entry of filteredLocal) {
-          const defaultCollapsed = entry.isTmp || entry.chats.length === 0;
-          const collapsed = isFolderCollapsed(entry.key, defaultCollapsed);
-          const containsActive = Boolean(collapsed && activeCid && entry.chats.some(c => c.chatId === activeCid));
-          const block = document.createElement('div');
-          block.className = 'gcf-folder-block';
-
-          const row = document.createElement('div');
-          row.className = 'gcf-folder-row' +
-            (entry.pinned ? ' gcf-pinned' : '') +
-            (entry.hidden ? ' gcf-hidden-item' : '') +
-            (containsActive ? ' gcf-has-active' : '');
-          row.title = entry.dirPath;
-
-          const chev = document.createElement('span');
-          chev.className = 'gcf-chevron';
-          chev.appendChild(makeSvgIcon(collapsed ? ICONS.chevronRight : ICONS.chevronDown, 14));
-          row.appendChild(chev);
-
-          const ico = document.createElement('span');
-          ico.className = 'gcf-folder-ico';
-          ico.appendChild(makeSvgIcon(collapsed ? ICONS.folder : ICONS.folderOpen, 15));
-          row.appendChild(ico);
-
-          const nameEl = document.createElement('span');
-          nameEl.className = 'gcf-folder-name';
-          nameEl.textContent = entry.displayName;
-          row.appendChild(nameEl);
-
-          if (hasScopeMemory(entry.key)) {
-            const dot = document.createElement('span');
-            dot.className = 'gcf-mem-dot';
-            dot.title = t('memory_badge_title');
-            row.appendChild(dot);
-          }
-
-          if (entry.chats.length > 0) {
-            const cnt = document.createElement('span');
-            cnt.className = 'gcf-count';
-            cnt.textContent = String(entry.chats.length);
-            row.appendChild(cnt);
-          }
-
-          const rowActions = document.createElement('span');
-          rowActions.className = 'gcf-row-actions';
-
-          const memBtn = document.createElement('button');
-          memBtn.type = 'button';
-          memBtn.className = 'gcf-icon-btn' + (hasScopeMemory(entry.key) ? ' gcf-accent' : '');
-          memBtn.title = t('menu_project_memory');
-          memBtn.appendChild(makeSvgIcon(ICONS.memory, 14));
-          memBtn.addEventListener('click', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openProjectMemoryModal({
-              scopeKey: entry.key,
-              label: entry.displayName,
-              folderPath: entry.dirPath,
-            });
-          });
-          rowActions.appendChild(memBtn);
-
-          const newBtn = document.createElement('button');
-          newBtn.type = 'button';
-          newBtn.className = 'gcf-icon-btn gcf-accent';
-          newBtn.title = t('btn_new_chat_in_folder');
-          newBtn.appendChild(makeSvgIcon(ICONS.plus, 15));
-          newBtn.addEventListener('click', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            startNewChatInLocalFolder(entry.dirPath, entry.displayName);
-          });
-          rowActions.appendChild(newBtn);
-
-          const moreBtn = document.createElement('button');
-          moreBtn.type = 'button';
-          moreBtn.className = 'gcf-icon-btn';
-          moreBtn.title = t('btn_more');
-          moreBtn.appendChild(makeSvgIcon(ICONS.more, 14));
-          moreBtn.addEventListener('click', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openLocalFolderMenu(moreBtn, entry);
-          });
-          rowActions.appendChild(moreBtn);
-
-          row.appendChild(rowActions);
-          row.addEventListener('click', () => toggleFolderCollapsed(entry.key, defaultCollapsed));
-          row.addEventListener('contextmenu', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openLocalFolderMenu(moreBtn, entry, {x: ev.clientX, y: ev.clientY});
-          });
-          block.appendChild(row);
-
-          if (!collapsed) {
-            const list = document.createElement('div');
-            list.className = 'gcf-chat-list';
-            if (entry.chats.length === 0) {
-              const empty = document.createElement('div');
-              empty.className = 'gcf-empty';
-              empty.textContent = t('empty_folder_chats');
-              list.appendChild(empty);
-            } else {
-              for (const meta of entry.chats) {
-                list.appendChild(renderChatRow(meta, activeCid));
-              }
-            }
-            block.appendChild(list);
-          }
-
-          rootEl.appendChild(block);
-        }
-      }
-
-      if (filteredVirtual.length > 0) {
-        const sub = document.createElement('div');
-        sub.className = 'gcf-sublabel';
-        sub.textContent = t('group_virtual');
-        rootEl.appendChild(sub);
-
-        for (const entry of filteredVirtual) {
-          const collapsed = isFolderCollapsed(entry.key, false);
-          const containsActive = Boolean(collapsed && activeCid && entry.chats.some(c => c.chatId === activeCid));
-          const block = document.createElement('div');
-          block.className = 'gcf-folder-block';
-
-          const row = document.createElement('div');
-          row.className = 'gcf-folder-row' +
-            (entry.pinned ? ' gcf-pinned' : '') +
-            (containsActive ? ' gcf-has-active' : '');
-          row.title = entry.name;
-
-          const chev = document.createElement('span');
-          chev.className = 'gcf-chevron';
-          chev.appendChild(makeSvgIcon(collapsed ? ICONS.chevronRight : ICONS.chevronDown, 14));
-          row.appendChild(chev);
-
-          const ico = document.createElement('span');
-          ico.className = 'gcf-folder-ico';
-          ico.appendChild(makeSvgIcon(ICONS.tagGroup, 14));
-          row.appendChild(ico);
-
-          const nameEl = document.createElement('span');
-          nameEl.className = 'gcf-folder-name';
-          nameEl.textContent = entry.name;
-          row.appendChild(nameEl);
-
-          if (hasScopeMemory(entry.key)) {
-            const dot = document.createElement('span');
-            dot.className = 'gcf-mem-dot';
-            dot.title = t('memory_badge_title');
-            row.appendChild(dot);
-          }
-
-          if (entry.chats.length > 0) {
-            const cnt = document.createElement('span');
-            cnt.className = 'gcf-count';
-            cnt.textContent = String(entry.chats.length);
-            row.appendChild(cnt);
-          }
-
-          const rowActions = document.createElement('span');
-          rowActions.className = 'gcf-row-actions';
-
-          const memBtn = document.createElement('button');
-          memBtn.type = 'button';
-          memBtn.className = 'gcf-icon-btn' + (hasScopeMemory(entry.key) ? ' gcf-accent' : '');
-          memBtn.title = t('menu_project_memory');
-          memBtn.appendChild(makeSvgIcon(ICONS.memory, 14));
-          memBtn.addEventListener('click', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openProjectMemoryModal({
-              scopeKey: entry.key,
-              label: entry.name,
-            });
-          });
-          rowActions.appendChild(memBtn);
-
-          const addCurBtn = document.createElement('button');
-          addCurBtn.type = 'button';
-          addCurBtn.className = 'gcf-icon-btn gcf-accent';
-          addCurBtn.title = t('btn_add_current_to_group');
-          addCurBtn.appendChild(makeSvgIcon(ICONS.plus, 15));
-          addCurBtn.addEventListener('click', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            const cid = currentChatId();
-            if (!cid) {
-              showToast(t('toast_open_chat_first'));
-              return;
-            }
-            const exists = entry.chats.some(c => c.chatId === cid);
-            if (exists) {
-              showToast(t('toast_already_in_group', entry.name));
-              return;
-            }
-            addChatToVirtualFolder(entry.id, cid);
-            showToast(t('toast_added_to_group', entry.name));
-          });
-          rowActions.appendChild(addCurBtn);
-
-          const moreBtn = document.createElement('button');
-          moreBtn.type = 'button';
-          moreBtn.className = 'gcf-icon-btn';
-          moreBtn.title = t('btn_more');
-          moreBtn.appendChild(makeSvgIcon(ICONS.more, 14));
-          moreBtn.addEventListener('click', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openVirtualFolderMenu(moreBtn, entry);
-          });
-          rowActions.appendChild(moreBtn);
-
-          row.appendChild(rowActions);
-          row.addEventListener('click', () => toggleFolderCollapsed(entry.key, false));
-          row.addEventListener('contextmenu', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openVirtualFolderMenu(moreBtn, entry, {x: ev.clientX, y: ev.clientY});
-          });
-          block.appendChild(row);
-
-          if (!collapsed) {
-            const list = document.createElement('div');
-            list.className = 'gcf-chat-list';
-            if (entry.chats.length === 0) {
-              const empty = document.createElement('div');
-              empty.className = 'gcf-empty';
-              empty.textContent = t('empty_virtual_chats');
-              list.appendChild(empty);
-            } else {
-              for (const meta of entry.chats) {
-                list.appendChild(renderChatRow(meta, activeCid, {virtualGroupId: entry.id}));
-              }
-            }
-            block.appendChild(list);
-          }
-
-          rootEl.appendChild(block);
-        }
-      }
-
-      if (hiddenCount > 0 && !query) {
-        const footerBar = document.createElement('div');
-        footerBar.className = 'gcf-footer-bar';
-        const toggleHiddenBtn = document.createElement('button');
-        toggleHiddenBtn.type = 'button';
-        toggleHiddenBtn.className = 'gcf-text-btn';
-        toggleHiddenBtn.textContent = state.showHidden
-          ? t('hidden_toggle_hide', hiddenCount)
-          : t('hidden_toggle_show', hiddenCount);
-        toggleHiddenBtn.addEventListener('click', () => {
-          state.showHidden = !state.showHidden;
-          scheduleRender(0);
-        });
-        footerBar.appendChild(toggleHiddenBtn);
-        rootEl.appendChild(footerBar);
-      }
+  // Persistent search bar (never recreated while open, so CJK IME composition is never interrupted)
+  const showSearch = !state.prefs.sectionCollapsed && state.bridgeAvailable && state.searchOpen;
+  if (showSearch) {
+    ensureSearchControls();
+    searchInputEl.placeholder = t('search_placeholder');
+    if (!searchComposing && searchInputEl.value !== state.searchQuery) {
+      searchInputEl.value = state.searchQuery;
+    }
+    if (searchWrapEl.parentNode !== searchSlotEl) {
+      searchSlotEl.textContent = '';
+      searchSlotEl.appendChild(searchWrapEl);
+    }
+  } else {
+    searchComposing = false;
+    if (searchWrapEl && searchWrapEl.parentNode) {
+      searchWrapEl.remove();
+    }
+    if (searchInputEl && !state.searchOpen && searchInputEl.value !== '') {
+      searchInputEl.value = '';
     }
   }
 
-  const divider = document.createElement('div');
-  divider.className = 'gcf-divider';
-  rootEl.appendChild(divider);
+  // Folder list section
+  renderList(activeCid);
 }
 
 function scheduleRender(delayMs = 40) {
@@ -3744,67 +4048,121 @@ function checkHrefChange() {
   if (disposed) return;
   const href = location.href || '';
   if (href !== lastHref) {
+    const prevCid = lastChatId;
+    const nextCid = currentChatId();
     lastHref = href;
+    lastChatId = nextCid;
+
+    if (!prevCid && nextCid && state.activeVirtualGroupId) {
+      const targetGroupId = state.activeVirtualGroupId;
+      state.activeVirtualGroupId = '';
+      state.pendingVirtualGroupUntil = 0;
+      const alreadyKnown = Boolean(state.prefs.chatIndex?.[nextCid]) ||
+        (state.prefs.virtualFolders || []).some(vf => Array.isArray(vf.chatIds) && vf.chatIds.includes(nextCid));
+      if (!alreadyKnown) {
+        addChatToVirtualFolder(targetGroupId, nextCid);
+      }
+      refreshState();
+      return;
+    }
+
     scanDomChats();
     refreshActiveDraftFolders();
-    if (!currentChatId()) {
+    if (!nextCid) {
       refreshMemoryState();
+      refreshPendingVirtualGroup();
+    } else if (Date.now() >= state.pendingVirtualGroupUntil) {
+      state.activeVirtualGroupId = '';
     }
     scheduleRender(30);
   }
 }
 
-function startObservers() {
-  if (disposed || domObserver || typeof MutationObserver !== 'function') return;
-  if (!document.body) {
-    trackTimeout(startObservers, 150);
-    return;
+function onClassAttrMutation() {
+  if (disposed) return;
+  syncThemeClasses();
+  updateCompactVisibility();
+}
+
+function syncClassObservers() {
+  if (disposed || typeof MutationObserver !== 'function') return;
+  const docEl = document.documentElement || null;
+  const body = document.body || null;
+  if (docEl !== observedDocElForTheme || body !== observedBodyForTheme) {
+    if (themeClassObserver) {
+      try { themeClassObserver.disconnect(); } catch {}
+      themeClassObserver = null;
+    }
+    observedDocElForTheme = docEl;
+    observedBodyForTheme = body;
+    if (docEl || body) {
+      themeClassObserver = new MutationObserver(onClassAttrMutation);
+      const opts = {attributes: true, attributeFilter: ['class']};
+      if (docEl) {
+        try { themeClassObserver.observe(docEl, opts); } catch {}
+      }
+      if (body) {
+        try { themeClassObserver.observe(body, opts); } catch {}
+      }
+    }
   }
 
-  domObserver = new MutationObserver(mutations => {
-    if (disposed) return;
-    let relevant = false;
-    for (const m of mutations) {
-      const target = m.target;
-      if (rootEl && (target === rootEl || rootEl.contains(target))) continue;
-      if (popoverEl && (target === popoverEl || popoverEl.contains(target))) continue;
-      if (modalEl && (target === modalEl || modalEl.contains(target))) continue;
-      if (m.type === 'attributes') {
-        if (target === document.body || target === document.documentElement || target?.tagName === 'BARD-SIDENAV') {
-          syncThemeClasses();
-          updateCompactVisibility();
-        }
-        continue;
-      }
-      const el = target?.nodeType === Node.ELEMENT_NODE ? target : target?.parentElement;
-      if (!el) continue;
-      if (
-        el.closest?.('side-navigation-content, bard-sidenav, conversations-list') ||
-        !rootEl?.isConnected
-      ) {
-        relevant = true;
-        break;
-      }
+  const sidenav = document.querySelector('bard-sidenav');
+  if (sidenav !== lastClassObservedSidenav) {
+    if (sidenavClassObserver) {
+      try { sidenavClassObserver.disconnect(); } catch {}
+      sidenavClassObserver = null;
     }
-    if (relevant) {
-      scheduleScan(180);
+    lastClassObservedSidenav = sidenav || null;
+    if (sidenav) {
+      sidenavClassObserver = new MutationObserver(onClassAttrMutation);
+      try {
+        sidenavClassObserver.observe(sidenav, {attributes: true, attributeFilter: ['class']});
+      } catch {}
     }
-  });
+  }
+}
 
-  domObserver.observe(document.body, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['class'],
-  });
+function onDomMutations(mutations) {
+  if (disposed) return;
+  let relevant = false;
+  for (const m of mutations) {
+    const target = m.target;
+    if (rootEl && (target === rootEl || rootEl.contains(target))) continue;
+    if (popoverEl && (target === popoverEl || popoverEl.contains(target))) continue;
+    if (modalEl && (target === modalEl || modalEl.contains(target))) continue;
+    const el = target?.nodeType === Node.ELEMENT_NODE ? target : target?.parentElement;
+    if (!el) continue;
+    if (
+      el.closest?.('side-navigation-content, bard-sidenav, conversations-list') ||
+      !rootEl?.isConnected
+    ) {
+      relevant = true;
+      break;
+    }
+  }
+  if (relevant) {
+    scheduleScan(180);
+  }
+}
+
+function startObservers() {
+  if (disposed) return;
+  if (!domUnsub && typeof geminiUserscript?.onDomMutation === 'function') {
+    domUnsub = geminiUserscript.onDomMutation(onDomMutations, {childList: true});
+  }
+  syncClassObservers();
+  if (!document.body) {
+    trackTimeout(startObservers, 150);
+  }
 }
 
 // Init
 lastHref = location.href || '';
+lastChatId = currentChatId();
 document.addEventListener('click', onDocClick, true);
 document.addEventListener('keydown', onDocKeyDown, true);
 document.addEventListener('pointerdown', onDocPointerDown, true);
-window.addEventListener('popstate', checkHrefChange);
 
 if (typeof window.geminiNative?.onConnectedFoldersChanged === 'function') {
   try {
@@ -3824,13 +4182,12 @@ if (typeof window.geminiLinuxFolders?.onChanged === 'function') {
   } catch {}
 }
 
-const hasNavigationApi = typeof window.navigation?.addEventListener === 'function';
-if (hasNavigationApi) {
-  window.navigation.addEventListener('currententrychange', checkHrefChange);
-  unsubscribers.push(() => {
-    try { window.navigation.removeEventListener('currententrychange', checkHrefChange); } catch {}
-  });
-} else {
+if (typeof geminiUserscript?.onRouteChange === 'function') {
+  const offRoute = geminiUserscript.onRouteChange(checkHrefChange);
+  if (typeof offRoute === 'function') unsubscribers.push(offRoute);
+}
+
+if (typeof window.navigation?.addEventListener !== 'function') {
   hrefPollTimer = setInterval(checkHrefChange, 600);
 }
 startObservers();
@@ -3845,10 +4202,22 @@ geminiUserscript.onCleanup(() => {
   }
   for (const id of pendingTimers) clearTimeout(id);
   pendingTimers.clear();
-  if (domObserver) {
-    domObserver.disconnect();
-    domObserver = null;
+  if (domUnsub) {
+    try { domUnsub(); } catch {}
+    domUnsub = null;
   }
+  if (themeClassObserver) {
+    try { themeClassObserver.disconnect(); } catch {}
+    themeClassObserver = null;
+  }
+  if (sidenavClassObserver) {
+    try { sidenavClassObserver.disconnect(); } catch {}
+    sidenavClassObserver = null;
+  }
+  observedDocElForTheme = null;
+  observedBodyForTheme = null;
+  lastClassObservedSidenav = null;
+  lastObservedSidenav = null;
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
@@ -3856,7 +4225,6 @@ geminiUserscript.onCleanup(() => {
   document.removeEventListener('click', onDocClick, true);
   document.removeEventListener('keydown', onDocKeyDown, true);
   document.removeEventListener('pointerdown', onDocPointerDown, true);
-  window.removeEventListener('popstate', checkHrefChange);
   for (const off of unsubscribers) {
     try { off(); } catch {}
   }
@@ -3866,6 +4234,15 @@ geminiUserscript.onCleanup(() => {
   modalEl?.remove();
   styleEl?.remove();
   rootEl = null;
+  headerSlotEl = null;
+  toastSlotEl = null;
+  bannerSlotEl = null;
+  searchSlotEl = null;
+  listSlotEl = null;
+  dividerEl = null;
+  searchWrapEl = null;
+  searchInputEl = null;
+  searchComposing = false;
   popoverEl = null;
   modalEl = null;
   styleEl = null;

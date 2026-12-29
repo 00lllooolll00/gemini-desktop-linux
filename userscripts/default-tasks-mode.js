@@ -10,7 +10,7 @@ const TASKS_TEXT_RE = /^(tasks?|任务|任務)$/i;
 const RETRY_DELAYS_MS = [120, 250, 500, 1000];
 
 let disposed = false;
-let observer = null;
+let unsubDom = null;
 let applyTimer = null;
 let isAutoClicking = false;
 let activeToggle = null;
@@ -166,20 +166,22 @@ function onDocClick(ev) {
   handledToggles.add(toggle);
 }
 
-function onPopState() {
+function onPopState(ev) {
   if (disposed) return;
-  lastHref = safeHref();
+  const nextHref = safeHref();
+  if (ev?.type === 'currententrychange' && nextHref === lastHref) return;
+  lastHref = nextHref;
   resetSessionState();
   scheduleApply(60);
 }
 
 function startObserver() {
-  if (disposed || observer || typeof MutationObserver !== 'function') return;
+  if (disposed || unsubDom) return;
   if (!document.body) {
     trackTimeout(startObserver, 100);
     return;
   }
-  observer = new MutationObserver(() => {
+  unsubDom = geminiUserscript.onDomMutation(() => {
     if (disposed) return;
     if (
       safeHref() === lastHref &&
@@ -190,13 +192,12 @@ function startObserver() {
       return;
     }
     scheduleApply(60);
-  });
-  observer.observe(document.body, {childList: true, subtree: true});
+  }, {childList: true});
 }
 
 lastHref = safeHref();
 document.addEventListener?.('click', onDocClick, true);
-window.addEventListener?.('popstate', onPopState);
+const unsubRoute = geminiUserscript.onRouteChange(onPopState);
 
 try {
   const unsubReset = window.geminiNative?.onResetMiniChat?.(() => {
@@ -224,9 +225,9 @@ scheduleApply(60);
 
 return () => {
   disposed = true;
-  if (observer) {
-    observer.disconnect();
-    observer = null;
+  if (unsubDom) {
+    unsubDom();
+    unsubDom = null;
   }
   for (const id of pendingTimers) {
     clearTimeout(id);
@@ -234,7 +235,7 @@ return () => {
   pendingTimers.clear();
   applyTimer = null;
   document.removeEventListener?.('click', onDocClick, true);
-  window.removeEventListener?.('popstate', onPopState);
+  unsubRoute();
   for (const unsub of unsubscribers) {
     try {
       unsub();

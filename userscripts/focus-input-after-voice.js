@@ -86,7 +86,7 @@ let observedComposerRoot = null;
 let hasObservedMic = false;
 let hasExternalMic = false;
 let composerObserver = null;
-let mountObserver = null;
+let unsubMount = null;
 
 const observedTargets = new Set();
 const retries = new Set();
@@ -669,9 +669,11 @@ function onClick(event) {
   }
 }
 
-function onRouteEvent() {
+function onRouteEvent(ev) {
   if (disposed) return;
-  handleRouteChange(safeHref());
+  const nextHref = safeHref();
+  if (ev?.type === 'currententrychange' && nextHref === lastHref) return;
+  handleRouteChange(nextHref);
 }
 
 lastHref = safeHref();
@@ -687,16 +689,12 @@ if (wasListening) {
 if (typeof MutationObserver === 'function') {
   composerObserver = new MutationObserver(onComposerMutations);
   bindComposerObserver(initialEditor);
-
-  const rootObserveTarget = document.body || document.documentElement || document;
-  if (rootObserveTarget) {
-    mountObserver = new MutationObserver(onMountMutations);
-    mountObserver.observe(rootObserveTarget, {childList: true, subtree: true});
-  }
 }
 
+unsubMount = geminiUserscript.onDomMutation(onMountMutations, {childList: true});
+
 document.addEventListener?.('click', onClick, true);
-window.addEventListener?.('popstate', onRouteEvent);
+const unsubRoute = geminiUserscript.onRouteChange(onRouteEvent);
 
 try {
   const unsubReset = window.geminiNative?.onResetMiniChat?.(onRouteEvent);
@@ -709,16 +707,16 @@ return () => {
     composerObserver.disconnect();
     composerObserver = null;
   }
-  if (mountObserver) {
-    mountObserver.disconnect();
-    mountObserver = null;
+  if (unsubMount) {
+    unsubMount();
+    unsubMount = null;
   }
   observedTargets.clear();
   observedComposerRoot = null;
   hasObservedMic = false;
   hasExternalMic = false;
   document.removeEventListener?.('click', onClick, true);
-  window.removeEventListener?.('popstate', onRouteEvent);
+  unsubRoute();
   for (const unsub of unsubscribers) {
     try {
       unsub();
