@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	rgSearchTimeout         = 25 * time.Second
-	maxGrepLineScanBytes    = 2 << 20 // 2 MiB per line cap for fallback scanner
-	maxAuditWalkEntries     = 25000   // cap metadata pre-scan on huge repos so rg stays fast
-	defaultIgnoredDirNames  = ".git,node_modules,target,dist,build,.venv,venv,__pycache__,.cache,.next,.nuxt,.tmp,.gradle,.idea"
+	rgSearchTimeout        = 25 * time.Second
+	maxGrepLineScanBytes   = 2 << 20  // 2 MiB per line cap for scanner
+	maxRipgrepStdoutBytes  = 16 << 20 // 16 MiB total streamed stdout cap
+	maxRipgrepStderrBytes  = 64 << 10 // 64 KiB cap for rg stderr
+	maxAuditWalkEntries    = 25000    // cap metadata pre-scan on huge repos so rg stays fast
+	defaultIgnoredDirNames = ".git,node_modules,target,dist,build,.venv,venv,__pycache__,.cache,.next,.nuxt,.tmp,.gradle,.idea"
 )
 
 var (
@@ -163,6 +165,13 @@ func (d *Dispatcher) findByNameBFS(execCtx ExecContext, root, pattern, typeFilte
 // collectSearchDiagnostics performs a fast metadata-only pass (no file reads) to record
 // unreadable dirs, unauthorized symlinks, and files larger than maxGrepFileBytes.
 func (d *Dispatcher) collectSearchDiagnostics(execCtx ExecContext, root string, isDir bool) (unreadable []string, skippedLarge []string) {
+	return d.collectSearchDiagnosticsContext(context.Background(), execCtx, root, isDir)
+}
+
+func (d *Dispatcher) collectSearchDiagnosticsContext(ctx context.Context, execCtx ExecContext, root string, isDir bool) (unreadable []string, skippedLarge []string) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil
+	}
 	if !isDir {
 		linfo, err := os.Lstat(root)
 		if err != nil {
@@ -179,6 +188,9 @@ func (d *Dispatcher) collectSearchDiagnostics(execCtx ExecContext, root string, 
 
 	seen := 0
 	_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, walkErr error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return fs.SkipAll
+		}
 		seen++
 		if seen > maxAuditWalkEntries {
 			return fs.SkipAll
@@ -210,16 +222,85 @@ func (d *Dispatcher) collectSearchDiagnostics(execCtx ExecContext, root string, 
 	return unreadable, skippedLarge
 }
 
-// runRipgrepSearch invokes ripgrep with strict safety flags, skipping noisy build directories
-// and verifying every matched path against the caller's authorized roots.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len() < b.max {
+		rem := b.max - b.buf.Len()
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
+// readBoundedLine reads one line from r up to maxLineBytes, discarding any excess bytes on
+// an oversized line until '\n' (or until remainingTotal <= 0). Returns the line without trailing
+// '\n', the number of raw bytes consumed, whether the total byte budget was exceeded, and any read error.
+func readBoundedLine(r *bufio.Reader, maxLineBytes int, remainingTotal int64) (line string, consumed int64, budgetHit bool, err error) {
+	var out []byte
+	for {
+		frag, isPrefix, rerr := r.ReadLine()
+		n := int64(len(frag))
+		if !isPrefix && rerr == nil {
+			n++ // account for stripped newline
+		}
+		consumed += n
+		if len(frag) > 0 && len(out) < maxLineBytes {
+			take := frag
+			if len(out)+len(take) > maxLineBytes {
+				take = take[:maxLineBytes-len(out)]
+			}
+			out = append(out, take...)
+		}
+		if remainingTotal >= 0 && consumed > remainingTotal {
+			return string(out), consumed, true, nil
+		}
+		if rerr != nil {
+			return string(out), consumed, false, rerr
+		}
+		if !isPrefix {
+			return string(out), consumed, false, nil
+		}
+	}
+}
+
+// runRipgrepSearch invokes ripgrep with strict safety flags, skipping noisy build directories,
+// streaming stdout line-by-line with global match and byte caps, and verifying every matched path
+// against the caller's authorized roots.
 // Returns (results, truncated, ok); ok=false signals the caller to fall back to pure-Go search.
-func (d *Dispatcher) runRipgrepSearch(execCtx ExecContext, root string, isDir bool, query string, caseInsensitive, isRegex bool) ([]map[string]any, bool, bool) {
+func (d *Dispatcher) runRipgrepSearch(ctx context.Context, execCtx ExecContext, root string, isDir bool, query string, caseInsensitive, isRegex bool) ([]map[string]any, bool, bool) {
+	return d.runRipgrepSearchWithLimits(ctx, execCtx, root, isDir, query, caseInsensitive, isRegex, maxGrepMatches, maxRipgrepStdoutBytes)
+}
+
+func (d *Dispatcher) runRipgrepSearchWithLimits(ctx context.Context, execCtx ExecContext, root string, isDir bool, query string, caseInsensitive, isRegex bool, maxMatches int, maxStdoutBytes int64) ([]map[string]any, bool, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, false, true
+	}
 	rgPath := findRipgrepBinary()
 	if rgPath == "" {
 		return nil, false, false
 	}
+	if maxMatches <= 0 {
+		maxMatches = maxGrepMatches
+	}
+	if maxStdoutBytes <= 0 {
+		maxStdoutBytes = maxRipgrepStdoutBytes
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), rgSearchTimeout)
+	rgCtx, cancel := context.WithTimeout(ctx, rgSearchTimeout)
 	defer cancel()
 
 	args := []string{
@@ -232,7 +313,7 @@ func (d *Dispatcher) runRipgrepSearch(execCtx ExecContext, root string, isDir bo
 		"--no-ignore",
 		"--encoding=auto",
 		"--max-filesize", strconv.Itoa(maxGrepFileBytes),
-		"--max-count", strconv.Itoa(maxGrepMatches + 1),
+		"--max-count", strconv.Itoa(maxMatches + 1),
 	}
 	if !isRegex {
 		args = append(args, "--fixed-strings")
@@ -248,18 +329,89 @@ func (d *Dispatcher) runRipgrepSearch(execCtx ExecContext, root string, isDir bo
 	}
 	args = append(args, "--", query, root)
 
-	cmd := exec.CommandContext(ctx, rgPath, args...)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
+	cmd := exec.CommandContext(rgCtx, rgPath, args...)
+	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		return nil, false, false
+	}
+	stderr := &limitedBuffer{max: maxRipgrepStderrBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, false, false
+	}
+
+	var results []map[string]any
+	truncated := false
+	stoppedEarly := false
+	sawAnyStdout := false
+	var totalBytes int64
+	verifiedPaths := make(map[string]bool)
+
+	br := bufio.NewReaderSize(stdoutPipe, 64*1024)
+	for {
+		if rgCtx.Err() != nil {
+			stoppedEarly = true
+			break
+		}
+		rawLine, consumed, budgetHit, rerr := readBoundedLine(br, maxGrepLineScanBytes, maxStdoutBytes-totalBytes)
+		if consumed > 0 {
+			sawAnyStdout = true
+			totalBytes += consumed
+		}
+		if rawLine != "" {
+			if fp, lineNum, content, ok := parseRipgrepLine(rawLine, root, isDir); ok {
+				allowed, checked := verifiedPaths[fp]
+				if !checked {
+					allowed = d.isRipgrepPathAllowed(execCtx, fp)
+					verifiedPaths[fp] = allowed
+				}
+				if allowed {
+					results = append(results, map[string]any{
+						"path":         fp,
+						"line_number":  lineNum,
+						"line_content": content,
+					})
+					if len(results) >= maxMatches {
+						truncated = true
+						stoppedEarly = true
+						break
+					}
+				}
+			}
+		}
+		if budgetHit {
+			truncated = true
+			stoppedEarly = true
+			break
+		}
+		if rerr != nil {
+			break
+		}
+	}
+
+	if stoppedEarly || rgCtx.Err() != nil {
+		cancel()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+	waitErr := cmd.Wait()
+
+	if ctx.Err() != nil {
+		return results, truncated, true
+	}
+	if stoppedEarly {
+		if rgCtx.Err() != nil && !truncated {
+			truncated = true
+		}
+		return results, truncated, true
+	}
+	if waitErr != nil {
 		var exitErr *exec.ExitError
 		// rg exit codes: 0 = matches found, 1 = no matches, 2 = error (e.g., unsupported regex or I/O error).
-		if errors.As(err, &exitErr) {
-			if exitErr.ExitCode() == 2 && stdout.Len() == 0 {
+		if errors.As(waitErr, &exitErr) {
+			if exitErr.ExitCode() == 2 && !sawAnyStdout {
 				// If regex syntax differs from Go regexp or rg failed outright, fall back to pure Go.
 				if isRegex {
 					return nil, false, false
@@ -274,36 +426,6 @@ func (d *Dispatcher) runRipgrepSearch(execCtx ExecContext, root string, isDir bo
 		}
 	}
 
-	var results []map[string]any
-	truncated := false
-	verifiedPaths := make(map[string]bool)
-
-	scanner := bufio.NewScanner(&stdout)
-	scanner.Buffer(make([]byte, 64*1024), maxGrepLineScanBytes)
-	for scanner.Scan() {
-		rawLine := scanner.Text()
-		fp, lineNum, content, ok := parseRipgrepLine(rawLine, root, isDir)
-		if !ok {
-			continue
-		}
-		allowed, checked := verifiedPaths[fp]
-		if !checked {
-			allowed = d.isRipgrepPathAllowed(execCtx, fp)
-			verifiedPaths[fp] = allowed
-		}
-		if !allowed {
-			continue
-		}
-		results = append(results, map[string]any{
-			"path":         fp,
-			"line_number":  lineNum,
-			"line_content": content,
-		})
-		if len(results) >= maxGrepMatches {
-			truncated = true
-			break
-		}
-	}
 	return results, truncated, true
 }
 
@@ -367,6 +489,10 @@ func parseRipgrepLine(line, root string, isDir bool) (filePath string, lineNum i
 
 // grepSearchGoFallback performs a streaming pure-Go grep when ripgrep is unavailable.
 func (d *Dispatcher) grepSearchGoFallback(execCtx ExecContext, root string, isDir bool, query string, caseInsensitive bool, re *regexp.Regexp) ([]map[string]any, []string, []string, bool) {
+	return d.grepSearchGoFallbackContext(context.Background(), execCtx, root, isDir, query, caseInsensitive, re)
+}
+
+func (d *Dispatcher) grepSearchGoFallbackContext(ctx context.Context, execCtx ExecContext, root string, isDir bool, query string, caseInsensitive bool, re *regexp.Regexp) ([]map[string]any, []string, []string, bool) {
 	lowerQuery := strings.ToLower(query)
 	var results []map[string]any
 	var unreadable []string
@@ -374,6 +500,9 @@ func (d *Dispatcher) grepSearchGoFallback(execCtx ExecContext, root string, isDi
 	truncated := false
 
 	searchFile := func(fp string) error {
+		if ctx != nil && ctx.Err() != nil {
+			return fs.SkipAll
+		}
 		linfo, lerr := os.Lstat(fp)
 		if lerr != nil {
 			unreadable = append(unreadable, fp)
@@ -438,6 +567,9 @@ func (d *Dispatcher) grepSearchGoFallback(execCtx ExecContext, root string, isDi
 		sc.Buffer(make([]byte, 32*1024), maxGrepLineScanBytes)
 		lineNo := 0
 		for sc.Scan() {
+			if ctx != nil && ctx.Err() != nil {
+				return fs.SkipAll
+			}
 			lineNo++
 			line := strings.TrimSuffix(sc.Text(), "\r")
 			if matchGrepLine(line, query, lowerQuery, caseInsensitive, re) {
@@ -459,6 +591,9 @@ func (d *Dispatcher) grepSearchGoFallback(execCtx ExecContext, root string, isDi
 		_ = searchFile(root)
 	} else {
 		_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, walkErr error) error {
+			if ctx != nil && ctx.Err() != nil {
+				return fs.SkipAll
+			}
 			if walkErr != nil {
 				unreadable = append(unreadable, p)
 				return nil

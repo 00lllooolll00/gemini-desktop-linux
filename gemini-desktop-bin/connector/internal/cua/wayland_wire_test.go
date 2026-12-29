@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"image"
+	"image/color"
 	"image/jpeg"
+	"io"
 	"net"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 )
 
@@ -243,4 +248,166 @@ func TestWaylandWlrWireHandshakeAndScreencopy(t *testing.T) {
 	if err := b.KeyEvent(ctx, spec, true, true); err != nil {
 		t.Fatalf("KeyEvent: %v", err)
 	}
+}
+
+func makeSolidJPEG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestWaylandPortalRawJPEGLazyDecode(t *testing.T) {
+	b := &WaylandPortalBackend{
+		sessionPath: dbus.ObjectPath("/org/freedesktop/portal/desktop/session/test"),
+	}
+	b.frameCond = sync.NewCond(&b.capMu)
+
+	// Feed a corrupt-payload SOI..EOI frame followed by two valid JPEG frames.
+	// Because readJPEGStream does not decode frames eagerly, even the corrupt frame
+	// advances lastSeq and is overwritten by the latest valid raw JPEG bytes.
+	corruptFrame := []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x04, 0x00, 0x00, 0x12, 0x34, 0xff, 0xd9}
+	frame1 := makeSolidJPEG(t, 32, 24, color.RGBA{R: 20, G: 40, B: 220, A: 255})
+	frame2 := makeSolidJPEG(t, 64, 48, color.RGBA{R: 220, G: 30, B: 40, A: 255})
+
+	pr, pw := io.Pipe()
+	b.capMu.Lock()
+	b.capRunning = true
+	b.capMu.Unlock()
+
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		b.readJPEGStream(pr)
+	}()
+
+	if _, err := pw.Write(corruptFrame); err != nil {
+		t.Fatalf("write corrupt frame: %v", err)
+	}
+	if _, err := pw.Write(frame1); err != nil {
+		t.Fatalf("write frame1: %v", err)
+	}
+	if _, err := pw.Write(frame2); err != nil {
+		t.Fatalf("write frame2: %v", err)
+	}
+	_ = pw.Close()
+
+	select {
+	case <-streamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("readJPEGStream did not exit after pipe EOF")
+	}
+
+	b.capMu.Lock()
+	gotSeq := b.lastSeq
+	gotRaw := b.lastJPEG
+	b.capMu.Unlock()
+	if gotSeq != 3 {
+		t.Fatalf("lastSeq = %d, want 3 (all raw JPEG frames stored without eager decode)", gotSeq)
+	}
+	if !bytes.Equal(gotRaw, frame2) {
+		t.Fatalf("lastJPEG mismatch: got %d bytes, want %d bytes", len(gotRaw), len(frame2))
+	}
+
+	// ScreenBounds must derive bounds lazily from JPEG header without full pixel decode.
+	bounds, err := b.ScreenBounds(context.Background())
+	if err != nil {
+		t.Fatalf("ScreenBounds: %v", err)
+	}
+	if bounds.Dx() != 64 || bounds.Dy() != 48 {
+		t.Fatalf("ScreenBounds = %v, want 64x48", bounds)
+	}
+
+	// Capture must lazily decode the stored raw JPEG into RGBA.
+	capData, err := b.Capture(context.Background())
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	if capData.Image == nil || capData.Image.Bounds().Dx() != 64 || capData.Image.Bounds().Dy() != 48 {
+		t.Fatalf("unexpected Capture image bounds: %v", capData.Image)
+	}
+	px := capData.Image.RGBAAt(32, 24)
+	if px.R < 180 || px.G > 80 || px.B > 80 {
+		t.Fatalf("decoded Capture pixel = %+v, want reddish (from frame2)", px)
+	}
+
+	// stopCapturePipe must release the cached raw JPEG slice.
+	b.stopCapturePipe()
+	b.capMu.Lock()
+	cleared := len(b.lastJPEG) == 0
+	b.capMu.Unlock()
+	if !cleared {
+		t.Fatal("expected stopCapturePipe to clear lastJPEG")
+	}
+}
+
+func TestWaylandPortalTeardownSignalListenerNoLeakOrPanic(t *testing.T) {
+	b := &WaylandPortalBackend{}
+	b.frameCond = sync.NewCond(&b.capMu)
+
+	sessPath := dbus.ObjectPath("/org/freedesktop/portal/desktop/session/test1")
+	b.mu.Lock()
+	b.sessionPath = sessPath
+	b.startSessionWatcherLocked(sessPath)
+	sigCh := b.sigCh
+	sigStop := b.sigStop
+	b.mu.Unlock()
+
+	// Pre-fill a non-matching signal to verify draining.
+	sigCh <- &dbus.Signal{Path: "/other", Name: "org.example.Other"}
+
+	// First teardown should unsubscribe/drain/close sigStop cleanly; second teardown must not panic.
+	b.mu.Lock()
+	b.teardownSessionLocked()
+	b.teardownSessionLocked()
+	b.mu.Unlock()
+
+	select {
+	case <-sigStop:
+	default:
+		t.Fatal("expected sigStop to be closed after teardownSessionLocked")
+	}
+	if len(sigCh) != 0 {
+		t.Fatalf("expected sigCh drained, still has %d buffered signals", len(sigCh))
+	}
+
+	// Calling Close() repeatedly must also be safe.
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close #1: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close #2: %v", err)
+	}
+
+	// Verify Session.Closed signal triggers automatic teardown without deadlock or panic.
+	b2 := &WaylandPortalBackend{}
+	b2.frameCond = sync.NewCond(&b2.capMu)
+	sessPath2 := dbus.ObjectPath("/org/freedesktop/portal/desktop/session/test2")
+	b2.mu.Lock()
+	b2.sessionPath = sessPath2
+	b2.startSessionWatcherLocked(sessPath2)
+	sigCh2 := b2.sigCh
+	sigStop2 := b2.sigStop
+	b2.mu.Unlock()
+
+	sigCh2 <- &dbus.Signal{Path: sessPath2, Name: portalSessionIface + ".Closed"}
+	select {
+	case <-sigStop2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher goroutine did not teardown session on Session.Closed signal")
+	}
+	b2.mu.Lock()
+	if b2.sessionPath != "" || b2.sigCh != nil || b2.sigStop != nil {
+		b2.mu.Unlock()
+		t.Fatalf("expected session fields cleared after Session.Closed")
+	}
+	b2.mu.Unlock()
 }

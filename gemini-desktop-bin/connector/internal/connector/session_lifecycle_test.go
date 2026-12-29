@@ -6,7 +6,9 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,6 +179,155 @@ func TestSessionHandshakeNeedsProgress(t *testing.T) {
 				}
 			} else if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "handshake timeout") {
 				t.Fatalf("want stream handshake timeout, got %v (parent: %v)", err, ctx.Err())
+			}
+		})
+	}
+}
+
+func TestSessionManagerPreservesChatIDsAcrossReconnectAndHandoff(t *testing.T) {
+	for _, mode := range []string{"reconnect_all", "handoff_pending", "reopen_fresh"} {
+		t.Run(mode, func(t *testing.T) {
+			var (
+				endMu      sync.Mutex
+				endedIDs   []string
+				clockMu    sync.Mutex
+				fakeNow    = time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+				streamNum  atomic.Int32
+				toolDoneCh = make(chan struct{}, 2)
+				stream1End = make(chan struct{})
+				stream2End = make(chan struct{})
+			)
+
+			routingKey := "rk-" + mode
+			convID := "conv-" + mode
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := rpc.ReadFrame(r.Body); err != nil {
+					return
+				}
+				n := streamNum.Add(1)
+				w.Header().Set("Content-Type", "application/grpc")
+				sendLifecycleFrame(t, w, &proto.ExecuteRemoteToolsResponse{
+					ConnectAck: &proto.RemoteToolConnectResponse{Connected: true},
+				})
+				if n == 1 {
+					// Record a distinct ConversationID via a tool call on stream 1.
+					sendLifecycleFrame(t, w, &proto.ExecuteRemoteToolsResponse{
+						ConversationID: convID,
+						ToolCall: &proto.ClientFunctionCallArgs{
+							FunctionCalls: []*proto.FunctionCall{{Name: "ListDir", ID: "tc-1"}},
+						},
+					})
+					if _, err := rpc.ReadFrame(r.Body); err != nil {
+						return
+					}
+					toolDoneCh <- struct{}{}
+					select {
+					case <-stream1End:
+						sendLifecycleFrame(t, w, &proto.ExecuteRemoteToolsResponse{
+							SessionComplete: &proto.RemoteToolSessionComplete{},
+						})
+					case <-r.Context().Done():
+					}
+					return
+				}
+				// Stream 2 receives NO tool calls (no ConversationID) before completing.
+				select {
+				case <-stream2End:
+					sendLifecycleFrame(t, w, &proto.ExecuteRemoteToolsResponse{
+						SessionComplete: &proto.RemoteToolSessionComplete{},
+					})
+				case <-r.Context().Done():
+				}
+			}))
+			srv.Config.Protocols = new(http.Protocols)
+			srv.Config.Protocols.SetUnencryptedHTTP2(true)
+			srv.Start()
+			defer srv.Close()
+
+			client, err := rpc.NewClient(rpc.ClientConfig{Endpoint: srv.URL, Insecure: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+
+			sm := NewSessionManager(SessionManagerConfig{
+				Opener:              client.ExecuteRemoteTools,
+				DeviceID:            func() string { return "dev-1" },
+				AuthState:           func() (string, uint64, bool) { return "acct-1", 1, true },
+				Dispatcher:          &tools.Dispatcher{},
+				RemoveGrace:         50 * time.Millisecond,
+				DetachedIdleTimeout: 5 * time.Minute,
+				Now: func() time.Time {
+					clockMu.Lock()
+					defer clockMu.Unlock()
+					return fakeNow
+				},
+				OnSessionEnd: func(chatID string) {
+					endMu.Lock()
+					endedIDs = append(endedIDs, chatID)
+					endMu.Unlock()
+				},
+				Logger: log.New(io.Discard, "", 0),
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			sm.SetDesired(ctx, []string{routingKey})
+			select {
+			case <-toolDoneCh:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for stream 1 tool call")
+			}
+
+			switch mode {
+			case "reconnect_all":
+				sm.ReconnectAll("test_reconnect")
+			case "handoff_pending":
+				sm.SetDesired(ctx, []string{routingKey}) // sameSet marks handoffPending=true
+				close(stream1End)
+			case "reopen_fresh":
+				sm.SetDesired(ctx, nil) // enters detached keepalive
+				clockMu.Lock()
+				fakeNow = fakeNow.Add(time.Second) // past removeGrace
+				clockMu.Unlock()
+				sm.SetDesired(ctx, []string{routingKey}) // triggers reopenFresh
+			}
+
+			// Wait until replacement stream 2 is opened.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) && streamNum.Load() < 2 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if streamNum.Load() < 2 {
+				t.Fatalf("expected stream 2 to open for %s, got %d", mode, streamNum.Load())
+			}
+
+			// OnSessionEnd must NOT have fired during transition.
+			endMu.Lock()
+			midEnds := append([]string(nil), endedIDs...)
+			endMu.Unlock()
+			if len(midEnds) != 0 {
+				t.Fatalf("OnSessionEnd fired prematurely during %s: %v", mode, midEnds)
+			}
+
+			// Now let stream 2 truly end via SessionComplete.
+			close(stream2End)
+			sm.Wait()
+
+			endMu.Lock()
+			gotEnds := append([]string(nil), endedIDs...)
+			endMu.Unlock()
+			if !slices.Contains(gotEnds, routingKey) || !slices.Contains(gotEnds, convID) {
+				t.Fatalf("%s: expected OnSessionEnd for both %q and %q, got %v", mode, routingKey, convID, gotEnds)
+			}
+
+			sm.mu.Lock()
+			rem := len(sm.keyChatIDs)
+			sm.mu.Unlock()
+			if rem != 0 {
+				t.Fatalf("%s: expected keyChatIDs empty after session end, got %d", mode, rem)
 			}
 		})
 	}

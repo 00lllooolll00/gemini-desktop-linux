@@ -48,7 +48,6 @@ type managedSession struct {
 	// Guarded by SessionManager.mu.
 	skipEnd        bool
 	ended          bool
-	chatIDs        map[string]bool
 	connected      bool
 	inFlightTools  int
 	detached       bool
@@ -83,6 +82,7 @@ type SessionManager struct {
 	rootCtx       context.Context
 	desired       []string
 	active        map[string]*managedSession
+	keyChatIDs    map[string]map[string]struct{}
 	failed        map[string]uint64
 	completed     map[string]uint64
 	keyGen        map[string]uint64
@@ -171,6 +171,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		now:                nowFn,
 		log:                logger,
 		active:             make(map[string]*managedSession),
+		keyChatIDs:         make(map[string]map[string]struct{}),
 		failed:             make(map[string]uint64),
 		completed:          make(map[string]uint64),
 		keyGen:             make(map[string]uint64),
@@ -218,6 +219,7 @@ func (sm *SessionManager) SetDesired(ctx context.Context, keys []string) {
 	}
 	sm.desired = clean
 	sm.generation++
+	var orphanedEnded []string
 	if sameSet {
 		for _, k := range clean {
 			sm.keyGen[k] = sm.generation
@@ -240,11 +242,30 @@ func (sm *SessionManager) SetDesired(ctx context.Context, keys []string) {
 				delete(sm.failed, k)
 				delete(sm.completed, k)
 				delete(sm.keyGen, k)
+				if _, isActive := sm.active[k]; !isActive {
+					if tracked := sm.keyChatIDs[k]; len(tracked) > 0 {
+						orphanedEnded = append(orphanedEnded, k)
+						for id := range tracked {
+							if id != "" && id != k {
+								orphanedEnded = append(orphanedEnded, id)
+							}
+						}
+						delete(sm.keyChatIDs, k)
+					}
+				}
 			}
 		}
 	}
+	if len(orphanedEnded) > 0 {
+		sm.wg.Add(1)
+	}
 	rctx := sm.rootCtx
 	sm.mu.Unlock()
+
+	if len(orphanedEnded) > 0 {
+		sm.notifySessionEnds(orphanedEnded)
+		sm.wg.Done()
+	}
 
 	if rctx != nil && rctx.Err() == nil {
 		sm.Reconcile(rctx)
@@ -541,10 +562,13 @@ func (sm *SessionManager) markEndedLocked(sess *managedSession) []string {
 	}
 	sess.ended = true
 	ids := []string{sess.key}
-	for id := range sess.chatIDs {
-		if id != "" && id != sess.key {
-			ids = append(ids, id)
+	if tracked := sm.keyChatIDs[sess.key]; len(tracked) > 0 {
+		for id := range tracked {
+			if id != "" && id != sess.key {
+				ids = append(ids, id)
+			}
 		}
+		delete(sm.keyChatIDs, sess.key)
 	}
 	return ids
 }
@@ -564,10 +588,17 @@ func (sm *SessionManager) recordChatID(sess *managedSession, chatID string) {
 		return
 	}
 	sm.mu.Lock()
-	if sess.chatIDs == nil {
-		sess.chatIDs = make(map[string]bool)
+	if !sess.ended {
+		if sm.keyChatIDs == nil {
+			sm.keyChatIDs = make(map[string]map[string]struct{})
+		}
+		ids := sm.keyChatIDs[sess.key]
+		if ids == nil {
+			ids = make(map[string]struct{})
+			sm.keyChatIDs[sess.key] = ids
+		}
+		ids[chatID] = struct{}{}
 	}
-	sess.chatIDs[chatID] = true
 	sm.mu.Unlock()
 }
 
@@ -634,9 +665,12 @@ func (sm *SessionManager) runLoop(ctx context.Context, sess *managedSession, dev
 			delete(sm.active, sess.key)
 		}
 		sm.rescheduleGraceLocked(sm.now())
+		reconcileNow := handoff && sm.isDesiredLocked(sess.key)
+		if handoff && !reconcileNow {
+			sess.skipEnd = false
+		}
 		endedChatIDs := sm.markEndedLocked(sess)
 		rctx := sm.rootCtx
-		reconcileNow := handoff && sm.isDesiredLocked(sess.key)
 		sm.mu.Unlock()
 		sm.notifySessionEnds(endedChatIDs)
 		if reconcileNow && rctx != nil && rctx.Err() == nil {

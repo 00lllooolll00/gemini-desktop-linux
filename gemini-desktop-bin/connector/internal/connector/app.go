@@ -75,6 +75,9 @@ type App struct {
 	cuaBackendName   string
 	cuaActiveCount   int
 	cuaActiveChat    string
+	cuaLastChat      string
+	cuaIdleTimer     *time.Timer
+	cuaIdleTimeout   time.Duration
 	cuaNextSeq       uint64
 	cuaCancels       map[uint64]context.CancelFunc
 	lastCuaEffective bool
@@ -867,6 +870,7 @@ func (a *App) ensureCUADispatcher() (*cua.Dispatcher, error) {
 	if a.cuaDispatcher != nil {
 		existing := a.cuaDispatcher
 		a.cuaMu.Unlock()
+		disp.Close()
 		_ = backend.Close()
 		return existing, nil
 	}
@@ -880,8 +884,31 @@ func (a *App) ensureCUADispatcher() (*cua.Dispatcher, error) {
 	return disp, nil
 }
 
+const defaultCuaIdleTimeout = 2 * time.Minute
+
 func (a *App) stopCUA() {
+	a.closeCUA()
+}
+
+func (a *App) stopCUAChat(chatID string) {
+	if chatID == "" {
+		return
+	}
 	a.cuaMu.Lock()
+	activeMatch := a.cuaActiveChat == chatID
+	idleMatch := a.cuaActiveCount == 0 && a.cuaLastChat == chatID && (a.cuaBackend != nil || a.cuaDispatcher != nil)
+	a.cuaMu.Unlock()
+	if activeMatch || idleMatch {
+		a.closeCUA()
+	}
+}
+
+func (a *App) closeCUA() {
+	a.cuaMu.Lock()
+	if a.cuaIdleTimer != nil {
+		a.cuaIdleTimer.Stop()
+		a.cuaIdleTimer = nil
+	}
 	cancels := make([]context.CancelFunc, 0, len(a.cuaCancels))
 	for seq, fn := range a.cuaCancels {
 		if fn != nil {
@@ -890,6 +917,10 @@ func (a *App) stopCUA() {
 		delete(a.cuaCancels, seq)
 	}
 	disp := a.cuaDispatcher
+	backend := a.cuaBackend
+	a.cuaDispatcher = nil
+	a.cuaBackend = nil
+	a.cuaLastChat = ""
 	wasActive := a.cuaActiveCount > 0
 	a.cuaMu.Unlock()
 	for _, cancel := range cancels {
@@ -897,31 +928,44 @@ func (a *App) stopCUA() {
 	}
 	if disp != nil {
 		disp.ReleaseHeldKeys(context.Background())
+		disp.Close()
+	}
+	if backend != nil {
+		_ = backend.Close()
 	}
 	if wasActive && a.ipcServer != nil {
 		a.ipcServer.NotifyCuaStatus(false, "")
 	}
 }
 
-func (a *App) stopCUAChat(chatID string) {
-	a.cuaMu.Lock()
-	match := chatID != "" && a.cuaActiveChat == chatID
-	a.cuaMu.Unlock()
-	if match {
-		a.stopCUA()
+func (a *App) scheduleCUAIdleCloseLocked() {
+	if a.cuaIdleTimer != nil {
+		a.cuaIdleTimer.Stop()
+		a.cuaIdleTimer = nil
 	}
-}
-
-func (a *App) closeCUA() {
-	a.stopCUA()
-	a.cuaMu.Lock()
-	backend := a.cuaBackend
-	a.cuaBackend = nil
-	a.cuaDispatcher = nil
-	a.cuaMu.Unlock()
-	if backend != nil {
-		_ = backend.Close()
+	if a.cuaBackend == nil && a.cuaDispatcher == nil {
+		return
 	}
+	timeout := a.cuaIdleTimeout
+	if timeout < 0 {
+		return
+	}
+	if timeout == 0 {
+		timeout = defaultCuaIdleTimeout
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(timeout, func() {
+		a.cuaMu.Lock()
+		shouldClose := a.cuaIdleTimer == timer && a.cuaActiveCount == 0 && (a.cuaBackend != nil || a.cuaDispatcher != nil)
+		if a.cuaIdleTimer == timer {
+			a.cuaIdleTimer = nil
+		}
+		a.cuaMu.Unlock()
+		if shouldClose {
+			a.closeCUA()
+		}
+	})
+	a.cuaIdleTimer = timer
 }
 
 func (a *App) handleHostCUAToolCall(ctx context.Context, execCtx tools.ExecContext, toolName string, args map[string]any) tools.ToolResult {
@@ -940,6 +984,10 @@ func (a *App) handleHostCUAToolCall(ctx context.Context, execCtx tools.ExecConte
 
 	callCtx, cancel := context.WithCancel(ctx)
 	a.cuaMu.Lock()
+	if a.cuaIdleTimer != nil {
+		a.cuaIdleTimer.Stop()
+		a.cuaIdleTimer = nil
+	}
 	a.cuaNextSeq++
 	seq := a.cuaNextSeq
 	if a.cuaCancels == nil {
@@ -948,6 +996,9 @@ func (a *App) handleHostCUAToolCall(ctx context.Context, execCtx tools.ExecConte
 	a.cuaCancels[seq] = cancel
 	a.cuaActiveCount++
 	a.cuaActiveChat = execCtx.ChatID
+	if execCtx.ChatID != "" {
+		a.cuaLastChat = execCtx.ChatID
+	}
 	a.cuaMu.Unlock()
 	if a.ipcServer != nil {
 		a.ipcServer.NotifyCuaStatus(true, execCtx.ChatID)
@@ -963,6 +1014,7 @@ func (a *App) handleHostCUAToolCall(ctx context.Context, execCtx tools.ExecConte
 			a.cuaActiveCount = 0
 			a.cuaActiveChat = ""
 			notifyIdle = true
+			a.scheduleCUAIdleCloseLocked()
 		}
 		a.cuaMu.Unlock()
 		if notifyIdle && a.ipcServer != nil {

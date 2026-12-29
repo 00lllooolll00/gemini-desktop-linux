@@ -943,3 +943,131 @@ func TestServerSetComputerUseEnabledWithoutHook(t *testing.T) {
 		t.Fatalf("unexpected fallback SET_COMPUTER_USE_ENABLED reply: %#v", rep)
 	}
 }
+
+func TestUDSServerNewConnPreemptsIdleAndStuckConn(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "preempt.sock")
+	hookStarted := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var helloMu sync.Mutex
+	var helloDevices []string
+
+	srv, err := Listen(sock, Hooks{
+		OnHello: func(dev string) {
+			helloMu.Lock()
+			helloDevices = append(helloDevices, dev)
+			helloMu.Unlock()
+		},
+		OnCuaStop: func() (string, error) {
+			close(hookStarted)
+			<-releaseHook
+			return "STOPPED", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Serve(ctx) }()
+
+	// 1. Connect conn1 and leave it idle after HELLO.
+	conn1, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial conn1: %v", err)
+	}
+	defer conn1.Close()
+	r1 := bufio.NewReader(conn1)
+	if _, err := conn1.Write([]byte(`{"id":"c1-1","cmd":"HELLO","device_id":"d1"}` + "\n")); err != nil {
+		t.Fatalf("write conn1 HELLO: %v", err)
+	}
+	if _, err := r1.ReadBytes('\n'); err != nil {
+		t.Fatalf("read conn1 HELLO reply: %v", err)
+	}
+
+	// 2. Connect conn2 while conn1 is idle; conn2 must preempt conn1 immediately.
+	conn2, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial conn2: %v", err)
+	}
+	defer conn2.Close()
+	r2 := bufio.NewReader(conn2)
+	_ = conn2.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn2.Write([]byte(`{"id":"c2-1","cmd":"HELLO","device_id":"d2"}` + "\n")); err != nil {
+		t.Fatalf("write conn2 HELLO: %v", err)
+	}
+	line2, err := r2.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("conn2 did not preempt idle conn1: %v", err)
+	}
+	var rep2 Reply
+	if err := json.Unmarshal(line2, &rep2); err != nil || !rep2.OK || rep2.ID != "c2-1" {
+		t.Fatalf("unexpected conn2 HELLO reply: %q err=%v", string(line2), err)
+	}
+	// Old conn1 must be closed by server.
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := r1.ReadBytes('\n'); err == nil {
+		t.Fatal("expected old conn1 to be closed after preemption")
+	}
+
+	// 3. Block conn2 inside a slow CUA_STOP hook; conn3 must preempt without head-of-line blocking
+	// and must NOT receive conn2's stale reply after releaseHook is closed.
+	if _, err := conn2.Write([]byte(`{"id":"c2-stuck","cmd":"CUA_STOP"}` + "\n")); err != nil {
+		t.Fatalf("write conn2 CUA_STOP: %v", err)
+	}
+	select {
+	case <-hookStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for conn2 slow hook to start")
+	}
+
+	conn3, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial conn3: %v", err)
+	}
+	defer conn3.Close()
+	r3 := bufio.NewReader(conn3)
+	_ = conn3.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn3.Write([]byte(`{"id":"c3-1","cmd":"HELLO","device_id":"d3"}` + "\n")); err != nil {
+		t.Fatalf("write conn3 HELLO: %v", err)
+	}
+	line3, err := r3.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("conn3 head-of-line blocked by stuck conn2: %v", err)
+	}
+	var rep3 Reply
+	if err := json.Unmarshal(line3, &rep3); err != nil || !rep3.OK || rep3.ID != "c3-1" {
+		t.Fatalf("unexpected conn3 HELLO reply: %q err=%v", string(line3), err)
+	}
+
+	// Unblock conn2's slow hook and ensure its stale reply is NOT sent to conn3.
+	close(releaseHook)
+	time.Sleep(50 * time.Millisecond)
+	if _, err := conn3.Write([]byte(`{"id":"c3-2","cmd":"CUA_STATUS"}` + "\n")); err != nil {
+		t.Fatalf("write conn3 CUA_STATUS: %v", err)
+	}
+	line3b, err := r3.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read conn3 CUA_STATUS reply: %v", err)
+	}
+	var rep3b Reply
+	if err := json.Unmarshal(line3b, &rep3b); err != nil || !rep3b.OK || rep3b.ID != "c3-2" {
+		t.Fatalf("expected c3-2 reply (no cross-talk from c2-stuck), got %q err=%v", string(line3b), err)
+	}
+
+	// Clean shutdown via BYE on conn3.
+	if _, err := conn3.Write([]byte(`{"id":"c3-bye","cmd":"BYE"}` + "\n")); err != nil {
+		t.Fatalf("write conn3 BYE: %v", err)
+	}
+	_, _ = r3.ReadBytes('\n')
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not exit after BYE")
+	}
+}

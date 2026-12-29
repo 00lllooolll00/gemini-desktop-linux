@@ -295,6 +295,8 @@ func (m *BrowserManager) getClient(ctx context.Context) (*cdpClient, error) {
 	m.client = nil
 	clear(m.sessions)
 	clear(m.sessToTarget)
+	clear(m.dialogs)
+	clear(m.snapshots)
 	m.mu.Unlock()
 
 	if stale != nil {
@@ -318,6 +320,9 @@ func (m *BrowserManager) getClient(ctx context.Context) (*cdpClient, error) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("connect CDP %s: %w", wsURL, err)
 	}
+	// Enable browser-level target discovery so Target.targetDestroyed fires
+	// and evicts closed tab sessions/dialogs/snapshots.
+	_ = c.Call(ctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}, nil)
 
 	m.mu.Lock()
 	if m.client != nil && !m.client.isClosed() {
@@ -1591,22 +1596,38 @@ func (m *BrowserManager) EvaluateScript(ctx context.Context, execCtx ExecContext
 // --- Injected Page Helpers (ES2020+, Shadow DOM aware) ---
 
 const browserUIDHelperJS = `
+const __hasWeakRef = typeof WeakRef === "function";
 const __uidMap = (window.__geminiBrowserUids = window.__geminiBrowserUids || new Map());
 const __elToUid = (window.__geminiBrowserElToUid = window.__geminiBrowserElToUid || new WeakMap());
 let __genSeq = (window.__geminiBrowserGenSeq = (window.__geminiBrowserGenSeq || 0) + 1);
 let __uidIdx = 0;
+function __derefUidEntry(entry) {
+  if (!entry) return null;
+  return (__hasWeakRef && entry instanceof WeakRef) ? entry.deref() : entry;
+}
+function __pruneUids() {
+  for (const [k, entry] of __uidMap) {
+    const el = __derefUidEntry(entry);
+    if (!el || !el.isConnected) __uidMap.delete(k);
+  }
+}
 function __uidFor(el) {
   let id = __elToUid.get(el);
-  if (id && __uidMap.get(id) === el) return id;
+  if (id) {
+    const cur = __derefUidEntry(__uidMap.get(id));
+    if (cur === el && el.isConnected) return id;
+    __uidMap.delete(id);
+  }
   id = "b" + __genSeq + "_" + (++__uidIdx);
-  __uidMap.set(id, el);
+  __uidMap.set(id, __hasWeakRef ? new WeakRef(el) : el);
   __elToUid.set(el, id);
   return id;
 }
 function __resolveUid(uid) {
   if (!uid) return null;
-  const el = __uidMap.get(uid);
+  const el = __derefUidEntry(__uidMap.get(uid));
   if (el && el.isConnected) return el;
+  __uidMap.delete(uid);
   return null;
 }
 function __isVisible(el) {
@@ -1726,6 +1747,7 @@ function __walkElements(root, fn) {
 
 const browserSnapshotJS = `function(opts) {
 ` + browserUIDHelperJS + `
+  __pruneUids();
   let root = document.body || document.documentElement;
   if (!root) return {url: location.href, title: document.title || "", lines: []};
   if (opts.scope && opts.scope.startsWith("uid:")) {
@@ -1753,6 +1775,7 @@ const browserSnapshotJS = `function(opts) {
 
 const browserFindJS = `function(opts) {
 ` + browserUIDHelperJS + `
+  __pruneUids();
   const root = document.body || document.documentElement;
   if (!root) return {matches: [], totalMatches: 0};
   const q = String(opts.query || "").toLowerCase();

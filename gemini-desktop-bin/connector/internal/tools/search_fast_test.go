@@ -298,3 +298,74 @@ func TestFolderStoreDefaultDirsExistingAccountAndDismissal(t *testing.T) {
 		t.Fatalf("expected re-mounted defaultDir to work again, got %#v", got)
 	}
 }
+
+func TestGrepSearchRipgrepGlobalCapAndByteCap(t *testing.T) {
+	disp, _, workDir, _, _ := setupTestEnv(t)
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	// Create 40 files x 10 matching lines = 400 matches (> maxGrepMatches=200),
+	// while each file is well below per-file --max-count.
+	for i := range 40 {
+		var sb strings.Builder
+		for j := range 10 {
+			fmt.Fprintf(&sb, "NEEDLE_TOKEN file=%02d line=%02d %s\n", i, j, strings.Repeat("a", 80))
+		}
+		if err := os.WriteFile(filepath.Join(workDir, fmt.Sprintf("f_%02d.txt", i)), []byte(sb.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res := disp.Dispatch(ctx, ec, "GrepSearch", map[string]any{
+		"SearchPath": workDir,
+		"Query":      "NEEDLE_TOKEN",
+	})
+	if res.Data["error"] != nil {
+		t.Fatalf("GrepSearch failed: %#v", res.Data)
+	}
+	if res.Data["match_count"] != maxGrepMatches {
+		t.Fatalf("match_count = %v, want %d", res.Data["match_count"], maxGrepMatches)
+	}
+	note, _ := res.Data["note"].(string)
+	if !strings.Contains(note, "truncated") {
+		t.Fatalf("expected truncation note, got %q", note)
+	}
+
+	// Verify streaming byte cap terminates rg early and marks truncated.
+	if findRipgrepBinary() != "" {
+		limitedRes, trunc, ok := disp.runRipgrepSearchWithLimits(ctx, ec, workDir, true, "NEEDLE_TOKEN", false, false, 1000, 600)
+		if !ok || !trunc {
+			t.Fatalf("expected ok=true trunc=true under 600B stdout cap, got ok=%v trunc=%v len=%d", ok, trunc, len(limitedRes))
+		}
+		if len(limitedRes) >= 400 {
+			t.Fatalf("expected byte cap to stop before reading all 400 matches, got %d", len(limitedRes))
+		}
+	}
+}
+
+func TestGrepSearchContextCancellation(t *testing.T) {
+	disp, _, workDir, _, _ := setupTestEnv(t)
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	if err := os.WriteFile(filepath.Join(workDir, "sample.txt"), []byte("MATCH_ME\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res := disp.Dispatch(canceledCtx, ec, "GrepSearch", map[string]any{
+		"SearchPath": workDir,
+		"Query":      "MATCH_ME",
+	})
+	errStr, _ := res.Data["error"].(string)
+	if !strings.Contains(strings.ToLower(errStr), "canceled") {
+		t.Fatalf("expected canceled error from GrepSearch, got %#v", res.Data)
+	}
+
+	// Pure-Go fallback also honors context cancellation.
+	goRes, _, _, _ := disp.grepSearchGoFallbackContext(canceledCtx, ec, workDir, true, "MATCH_ME", false, nil)
+	if len(goRes) != 0 {
+		t.Fatalf("expected 0 results from canceled Go fallback, got %d", len(goRes))
+	}
+}

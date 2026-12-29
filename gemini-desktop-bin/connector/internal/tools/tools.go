@@ -139,7 +139,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, execCtx ExecContext, toolName
 	case "FindByName":
 		return d.handleFindByName(execCtx, args)
 	case "GrepSearch":
-		return d.handleGrepSearch(execCtx, args)
+		return d.handleGrepSearch(ctx, execCtx, args)
 	case "RunCommand":
 		return d.handleRunCommand(ctx, execCtx, args)
 	case "CommandStatus":
@@ -1374,7 +1374,10 @@ func (d *Dispatcher) handleFindByName(execCtx ExecContext, args map[string]any) 
 	return d.findByNameBFS(execCtx, root, pattern, typeFilter, maxDepth)
 }
 
-func (d *Dispatcher) handleGrepSearch(execCtx ExecContext, args map[string]any) ToolResult {
+func (d *Dispatcher) handleGrepSearch(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("GrepSearch canceled: %v", ctx.Err())
+	}
 	rawPath, ok := ArgString(args, "SearchPath", "search_path")
 	if !ok || strings.TrimSpace(rawPath) == "" {
 		return SoftError("Missing required parameter: SearchPath")
@@ -1412,12 +1415,18 @@ func (d *Dispatcher) handleGrepSearch(execCtx ExecContext, args map[string]any) 
 	var skippedLarge []string
 	truncated := false
 
-	if rgResults, rgTrunc, rgOK := d.runRipgrepSearch(execCtx, root, info.IsDir(), query, caseInsensitive, isRegex); rgOK {
+	if rgResults, rgTrunc, rgOK := d.runRipgrepSearch(ctx, execCtx, root, info.IsDir(), query, caseInsensitive, isRegex); rgOK {
+		if ctx != nil && ctx.Err() != nil {
+			return SoftError("GrepSearch canceled: %v", ctx.Err())
+		}
 		results = rgResults
 		truncated = rgTrunc
-		unreadable, skippedLarge = d.collectSearchDiagnostics(execCtx, root, info.IsDir())
+		unreadable, skippedLarge = d.collectSearchDiagnosticsContext(ctx, execCtx, root, info.IsDir())
 	} else {
-		results, unreadable, skippedLarge, truncated = d.grepSearchGoFallback(execCtx, root, info.IsDir(), query, caseInsensitive, re)
+		results, unreadable, skippedLarge, truncated = d.grepSearchGoFallbackContext(ctx, execCtx, root, info.IsDir(), query, caseInsensitive, re)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return SoftError("GrepSearch canceled: %v", ctx.Err())
 	}
 
 	out := map[string]any{

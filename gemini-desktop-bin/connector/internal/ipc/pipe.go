@@ -189,12 +189,14 @@ type Server struct {
 	ln       net.Listener
 	log      *log.Logger
 
-	wmu  sync.Mutex
-	conn net.Conn
+	wmu   sync.Mutex
+	conn  net.Conn
+	conns map[net.Conn]struct{}
 
 	pushCh chan any
 	done   chan struct{}
 	once   sync.Once
+	wg     sync.WaitGroup
 }
 
 // Listen creates a Server bound to the resolved UDS path with 0600 permissions.
@@ -252,6 +254,7 @@ func Listen(rawPipe string, hooks Hooks) (*Server, error) {
 		hooks:    hooks,
 		ln:       ln,
 		log:      logger,
+		conns:    make(map[net.Conn]struct{}),
 		pushCh:   make(chan any, 64),
 		done:     make(chan struct{}),
 	}, nil
@@ -264,13 +267,25 @@ func (s *Server) SocketPath() string {
 
 // Serve accepts shell connections and processes NDJSON until ctx is canceled or BYE arrives.
 func (s *Server) Serve(ctx context.Context) error {
-	defer s.Close()
-
-	go func() {
-		<-ctx.Done()
+	defer func() {
 		_ = s.Close()
+		s.wg.Wait()
 	}()
-	go s.pushLoop(ctx)
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-s.done:
+		}
+	}()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.pushLoop(ctx)
+	}()
 
 	for {
 		conn, err := s.ln.Accept()
@@ -287,7 +302,11 @@ func (s *Server) Serve(ctx context.Context) error {
 				return fmt.Errorf("ipc: accept: %w", err)
 			}
 		}
-		s.handleConn(ctx, conn)
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer s.wg.Done()
+			s.handleConn(ctx, c)
+		}(conn)
 	}
 }
 
@@ -298,11 +317,19 @@ func (s *Server) Close() error {
 		close(s.done)
 		err = s.ln.Close()
 		s.wmu.Lock()
+		var toClose []net.Conn
 		if s.conn != nil {
-			_ = s.conn.Close()
+			toClose = append(toClose, s.conn)
 			s.conn = nil
 		}
+		for c := range s.conns {
+			toClose = append(toClose, c)
+			delete(s.conns, c)
+		}
 		s.wmu.Unlock()
+		for _, c := range toClose {
+			_ = c.Close()
+		}
 		if s.sockInfo == nil {
 			_ = os.Remove(s.sockPath)
 		} else if curInfo, serr := os.Lstat(s.sockPath); serr == nil && os.SameFile(s.sockInfo, curInfo) {
@@ -382,11 +409,25 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	default:
 	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[conn] = struct{}{}
 	hasActive := s.conn != nil
 	if !hasActive {
 		s.conn = conn
 	}
 	s.wmu.Unlock()
+
+	defer func() {
+		s.wmu.Lock()
+		delete(s.conns, conn)
+		if s.conn == conn {
+			s.conn = nil
+		}
+		s.wmu.Unlock()
+		_ = conn.Close()
+	}()
 
 	if hasActive {
 		// Ignore zero-byte liveness probes (e.g. a duplicate connector checking ErrPipeInUse)
@@ -395,32 +436,22 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		_, peekErr := reader.Peek(1)
 		_ = conn.SetReadDeadline(time.Time{})
 		if peekErr != nil && !os.IsTimeout(peekErr) {
-			_ = conn.Close()
 			return
 		}
 		s.wmu.Lock()
 		select {
 		case <-s.done:
 			s.wmu.Unlock()
-			_ = conn.Close()
 			return
 		default:
 		}
-		if s.conn != nil {
-			_ = s.conn.Close()
-		}
+		old := s.conn
 		s.conn = conn
 		s.wmu.Unlock()
-	}
-
-	defer func() {
-		s.wmu.Lock()
-		if s.conn == conn {
-			s.conn = nil
+		if old != nil && old != conn {
+			_ = old.Close()
 		}
-		s.wmu.Unlock()
-		_ = conn.Close()
-	}()
+	}
 
 	for {
 		select {
@@ -446,7 +477,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			s.log.Printf("[connector] Session pipe: invalid JSON message: %v", err)
 			continue
 		}
-		if s.handleMessage(&msg) {
+		if s.handleMessage(conn, &msg) {
 			_ = s.Close()
 			return
 		}
@@ -473,6 +504,10 @@ func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
 }
 
 func (s *Server) writeJSON(v any) error {
+	return s.writeJSONToConn(nil, v)
+}
+
+func (s *Server) writeJSONToConn(target net.Conn, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -480,22 +515,27 @@ func (s *Server) writeJSON(v any) error {
 	data = append(data, '\n')
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	if s.conn == nil {
-		return nil
+	if target == nil {
+		if s.conn == nil {
+			return nil
+		}
+		target = s.conn
+	} else if s.conn != target {
+		return net.ErrClosed
 	}
-	_, err = s.conn.Write(data)
+	_, err = target.Write(data)
 	return err
 }
 
-func (s *Server) sendReply(rep Reply) {
+func (s *Server) sendReply(conn net.Conn, rep Reply) {
 	rep.Cmd = "REPLY"
-	if err := s.writeJSON(rep); err != nil {
+	if err := s.writeJSONToConn(conn, rep); err != nil && !errors.Is(err, net.ErrClosed) {
 		s.log.Printf("[connector] Session pipe write error: %v", err)
 	}
 }
 
 // handleMessage returns true if BYE was received and the server should shut down.
-func (s *Server) handleMessage(msg *Message) bool {
+func (s *Server) handleMessage(conn net.Conn, msg *Message) bool {
 	cmd := strings.ToUpper(strings.TrimSpace(msg.Cmd))
 	switch cmd {
 	case "HELLO":
@@ -517,12 +557,12 @@ func (s *Server) handleMessage(msg *Message) bool {
 				v := s.hooks.SandboxAvail()
 				avail = &v
 			}
-			s.sendReply(Reply{ID: msg.ID, OK: true, SandboxAvailable: avail})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: true, SandboxAvailable: avail})
 		}
 	case "BYE":
 		s.log.Printf("[connector] Session pipe: shell sent BYE; shutting down with the app.")
 		if msg.ID != "" {
-			s.sendReply(Reply{ID: msg.ID, OK: true})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: true})
 		}
 		if s.hooks.OnBye != nil {
 			s.hooks.OnBye()
@@ -535,7 +575,7 @@ func (s *Server) handleMessage(msg *Message) bool {
 			s.hooks.OnToken(msg.AccessToken, msg.ExpiresAtMs, msg.AccountKey)
 		}
 		if msg.ID != "" {
-			s.sendReply(Reply{ID: msg.ID, OK: true})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: true})
 		}
 	case "CLEAR_ACCOUNT":
 		ok := false
@@ -550,7 +590,7 @@ func (s *Server) handleMessage(msg *Message) bool {
 			if !ok {
 				rep.Error = "missing or invalid account_key"
 			}
-			s.sendReply(rep)
+			s.sendReply(conn, rep)
 		}
 	case "SET_SESSIONS":
 		if s.hooks.OnSetSessions != nil {
@@ -558,13 +598,13 @@ func (s *Server) handleMessage(msg *Message) bool {
 		}
 		s.log.Printf("[connector] Session pipe: desired set updated (%d conversation(s)).", len(msg.Keys))
 		if msg.ID != "" {
-			s.sendReply(Reply{ID: msg.ID, OK: true})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: true})
 		}
 	case "SET_LOCAL_FILE_SYSTEM_FLAG":
 		if msg.LocalFileSystemFlag == nil {
 			s.log.Printf("[connector] Session pipe: ignoring SET_LOCAL_FILE_SYSTEM_FLAG without local_file_system_flag.")
 			if msg.ID != "" {
-				s.sendReply(Reply{ID: msg.ID, OK: false, Error: "local_file_system_flag is required"})
+				s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "local_file_system_flag is required"})
 			}
 			return false
 		}
@@ -573,13 +613,13 @@ func (s *Server) handleMessage(msg *Message) bool {
 			s.hooks.OnSetLocalFileSystemFlag(val)
 		}
 		if msg.ID != "" {
-			s.sendReply(Reply{ID: msg.ID, OK: true, Status: "UPDATED", LocalFileSystemFlag: &val})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: "UPDATED", LocalFileSystemFlag: &val})
 		}
 	case "SET_COMPUTER_USE_FLAG":
 		if msg.ComputerUseFlag == nil {
 			s.log.Printf("[connector] Session pipe: ignoring SET_COMPUTER_USE_FLAG without computer_use_flag.")
 			if msg.ID != "" {
-				s.sendReply(Reply{ID: msg.ID, OK: false, Error: "computer_use_flag is required"})
+				s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "computer_use_flag is required"})
 			}
 			return false
 		}
@@ -588,25 +628,25 @@ func (s *Server) handleMessage(msg *Message) bool {
 			s.hooks.OnSetComputerUseFlag(val)
 		}
 		if msg.ID != "" {
-			s.sendReply(Reply{ID: msg.ID, OK: true, Status: "UPDATED", ComputerUseFlag: &val})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: "UPDATED", ComputerUseFlag: &val})
 		}
 	case "SET_COMPUTER_USE_ENABLED":
 		if msg.ComputerUseEnabled == nil || strings.TrimSpace(msg.AccountKey) == "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "computer_use_enabled and account_key are required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "computer_use_enabled and account_key are required"})
 			return false
 		}
 		if s.hooks.OnSetComputerUseEnabled == nil {
 			disabled := false
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: "FAILED_UNSUPPORTED", Error: "computer use is not supported on Linux", ComputerUseEnabled: &disabled})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: "FAILED_UNSUPPORTED", Error: "computer use is not supported on Linux", ComputerUseEnabled: &disabled})
 			return false
 		}
 		effective, status, err := s.hooks.OnSetComputerUseEnabled(strings.TrimSpace(msg.AccountKey), *msg.ComputerUseEnabled)
 		s.log.Printf("[connector] Session pipe: %s -> ok=%v status=%s enabled=%v", cmd, err == nil, status, effective)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error(), ComputerUseEnabled: &effective})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error(), ComputerUseEnabled: &effective})
 			return false
 		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, ComputerUseEnabled: &effective})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, ComputerUseEnabled: &effective})
 	case "CUA_STATUS":
 		active, enabled := false, false
 		if s.hooks.CuaStatus != nil {
@@ -618,7 +658,7 @@ func (s *Server) handleMessage(msg *Message) bool {
 		} else if enabled {
 			status = "IDLE"
 		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, Active: &active, ComputerUseEnabled: &enabled})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, Active: &active, ComputerUseEnabled: &enabled})
 	case "CUA_STOP":
 		status := "STOPPED"
 		if s.hooks.OnCuaStop != nil {
@@ -626,7 +666,7 @@ func (s *Server) handleMessage(msg *Message) bool {
 			status, err = s.hooks.OnCuaStop()
 			if err != nil {
 				if msg.ID != "" {
-					s.sendReply(Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
+					s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
 				}
 				return false
 			}
@@ -639,25 +679,25 @@ func (s *Server) handleMessage(msg *Message) bool {
 			if s.hooks.CuaStatus != nil {
 				active, enabled = s.hooks.CuaStatus()
 			}
-			s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, Active: &active, ComputerUseEnabled: &enabled})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, Active: &active, ComputerUseEnabled: &enabled})
 		}
 	case "LIVE_CUA_START", "LIVE_CUA_STOP", "LIVE_CUA_AUDIO", "LIVE_CUA_MUTE", "LIVE_CUA_BARGE_IN":
 		// Upstream 1.30.5 recognizes Live CUA commands and replies unavailable until wired to a live backend.
 		if msg.ID != "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "live CUA is not available"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "live CUA is not available"})
 		}
 	case "LIST_FOLDERS", "MOUNT_FOLDER", "ATTACH_FOLDER", "DETACH_FOLDER", "UNMOUNT_FOLDER", "SET_ALLOW_FOLDER_SEARCH", "SET_ALERT_ON_BACKUP_FAILURE", "GET_BACKUP_INFO":
-		s.handleFolderRequest(cmd, msg)
+		s.handleFolderRequest(conn, cmd, msg)
 	case "SET_SANDBOX_POLICY":
 		if s.hooks.OnSetSandboxPolicy == nil && s.hooks.OnSetBrowserPolicy == nil && s.hooks.OnSetMcpPolicy == nil && s.hooks.OnSetBackupPolicy == nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "sandbox policy updates are not available"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "sandbox policy updates are not available"})
 			return false
 		}
 		rep := Reply{ID: msg.ID, OK: true}
 		if s.hooks.OnSetSandboxPolicy != nil {
 			cmdSandbox, restrictFiles, sandboxAvail, err := s.hooks.OnSetSandboxPolicy(msg.CommandSandbox, msg.RestrictFileTools)
 			if err != nil {
-				s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+				s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: err.Error()})
 				return false
 			}
 			rep.SandboxAvailable = &sandboxAvail
@@ -667,7 +707,7 @@ func (s *Server) handleMessage(msg *Message) bool {
 		if s.hooks.OnSetBrowserPolicy != nil {
 			browserOn, scriptsOn, err := s.hooks.OnSetBrowserPolicy(msg.BrowserTools, msg.BrowserScriptTools)
 			if err != nil {
-				s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+				s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: err.Error()})
 				return false
 			}
 			rep.BrowserTools = &browserOn
@@ -676,7 +716,7 @@ func (s *Server) handleMessage(msg *Message) bool {
 		if s.hooks.OnSetMcpPolicy != nil {
 			useAntigravity, err := s.hooks.OnSetMcpPolicy(msg.UseAntigravityMcp)
 			if err != nil {
-				s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+				s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: err.Error()})
 				return false
 			}
 			rep.UseAntigravityMcp = &useAntigravity
@@ -684,33 +724,33 @@ func (s *Server) handleMessage(msg *Message) bool {
 		if s.hooks.OnSetBackupPolicy != nil {
 			fileBackupsOn, err := s.hooks.OnSetBackupPolicy(msg.FileBackups)
 			if err != nil {
-				s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+				s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: err.Error()})
 				return false
 			}
 			rep.FileBackups = &fileBackupsOn
 		}
 		s.log.Printf("[connector] Session pipe: SET_SANDBOX_POLICY -> cmd=%v files=%v browser=%v scripts=%v use_antigravity_mcp=%v file_backups=%v",
 			derefBool(rep.CommandSandbox), derefBool(rep.RestrictFileTools), derefBool(rep.BrowserTools), derefBool(rep.BrowserScriptTools), derefBool(rep.UseAntigravityMcp), derefBool(rep.FileBackups))
-		s.sendReply(rep)
+		s.sendReply(conn, rep)
 	default:
 		s.log.Printf("[connector] Session pipe: ignoring unknown cmd %q.", msg.Cmd)
 		if msg.ID != "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: fmt.Sprintf("unknown cmd %q", msg.Cmd)})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: fmt.Sprintf("unknown cmd %q", msg.Cmd)})
 		}
 	}
 	return false
 }
 
-func (s *Server) handleFolderRequest(cmd string, msg *Message) {
+func (s *Server) handleFolderRequest(conn net.Conn, cmd string, msg *Message) {
 	if s.hooks.Folders == nil {
-		s.sendReply(Reply{ID: msg.ID, OK: false, Error: "folder requests are not available"})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "folder requests are not available"})
 		return
 	}
 	switch cmd {
 	case "LIST_FOLDERS":
 		mounted, attached, allowSearch, sandboxAvail, err := s.hooks.Folders.ListFolders(msg.Chat)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: err.Error()})
 			return
 		}
 		accountKey := s.hooks.Folders.ActiveAccountKey()
@@ -747,99 +787,99 @@ func (s *Server) handleFolderRequest(cmd string, msg *Message) {
 			cua := s.hooks.ComputerUseEnabled()
 			rep.ComputerUseEnabled = &cua
 		}
-		s.sendReply(rep)
+		s.sendReply(conn, rep)
 	case "MOUNT_FOLDER":
 		if s.hooks.LocalFileSystemEnabled != nil && !s.hooks.LocalFileSystemEnabled() {
 			s.log.Printf("[connector] Folders: refused: local file system is disabled.")
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: "FAILED_ACCESS_DENIED", Error: "local file system is disabled"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: "FAILED_ACCESS_DENIED", Error: "local file system is disabled"})
 			return
 		}
 		if strings.TrimSpace(msg.Path) == "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "path is required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "path is required"})
 			return
 		}
 		status, resolvedPath, mounted, err := s.hooks.Folders.MountFolderWithOptions(msg.Chat, msg.Path, msg.ConfirmedPath)
 		s.log.Printf("[connector] Session pipe: %s -> ok=%v status=%s", cmd, err == nil, status)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
 			return
 		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, Path: resolvedPath, Mounted: mounted})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, Path: resolvedPath, Mounted: mounted})
 	case "ATTACH_FOLDER":
 		if s.hooks.LocalFileSystemEnabled != nil && !s.hooks.LocalFileSystemEnabled() {
 			s.log.Printf("[connector] Folders: refused: local file system is disabled.")
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: "FAILED_ACCESS_DENIED", Error: "local file system is disabled"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: "FAILED_ACCESS_DENIED", Error: "local file system is disabled"})
 			return
 		}
 		if strings.TrimSpace(msg.Chat) == "" || strings.TrimSpace(msg.Path) == "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "chat and path are required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "chat and path are required"})
 			return
 		}
 		status, attached, err := s.hooks.Folders.AttachFolder(msg.Chat, msg.Path)
 		s.log.Printf("[connector] Session pipe: %s -> ok=%v status=%s", cmd, err == nil, status)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
 			return
 		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, Attached: attached})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, Attached: attached})
 	case "DETACH_FOLDER":
 		if strings.TrimSpace(msg.Chat) == "" || strings.TrimSpace(msg.Path) == "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "chat and path are required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "chat and path are required"})
 			return
 		}
 		status, attached, err := s.hooks.Folders.DetachFolder(msg.Chat, msg.Path)
 		s.log.Printf("[connector] Session pipe: %s -> ok=%v status=%s", cmd, err == nil, status)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
 			return
 		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, Attached: attached})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, Attached: attached})
 	case "UNMOUNT_FOLDER":
 		if strings.TrimSpace(msg.Path) == "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "path is required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "path is required"})
 			return
 		}
 		status, mounted, err := s.hooks.Folders.UnmountFolder(msg.Path)
 		s.log.Printf("[connector] Session pipe: %s -> ok=%v status=%s", cmd, err == nil, status)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
 			return
 		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, Mounted: mounted})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, Mounted: mounted})
 	case "SET_ALLOW_FOLDER_SEARCH":
 		if msg.AllowFolderSearch == nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "allow_folder_search is required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "allow_folder_search is required"})
 			return
 		}
 		err := s.hooks.Folders.SetAllowFolderSearch(*msg.AllowFolderSearch)
 		s.log.Printf("[connector] Session pipe: %s -> ok=%v", cmd, err == nil)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: err.Error()})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: err.Error()})
 			return
 		}
 		allow := *msg.AllowFolderSearch
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: "UPDATED", AllowFolderSearch: &allow})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: "UPDATED", AllowFolderSearch: &allow})
 	case "SET_ALERT_ON_BACKUP_FAILURE":
 		if msg.AlertOnBackupFailure == nil || strings.TrimSpace(msg.AccountKey) == "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "alert_on_backup_failure and account_key are required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "alert_on_backup_failure and account_key are required"})
 			return
 		}
 		alert := *msg.AlertOnBackupFailure
 		status, err := s.hooks.Folders.SetAlertOnBackupFailure(msg.AccountKey, alert)
 		s.log.Printf("[connector] Session pipe: %s -> ok=%v status=%s", cmd, err == nil, status)
 		if err != nil {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Status: status, Error: err.Error()})
 			return
 		}
-		s.sendReply(Reply{ID: msg.ID, OK: true, Status: status, AlertOnBackupFailure: &alert})
+		s.sendReply(conn, Reply{ID: msg.ID, OK: true, Status: status, AlertOnBackupFailure: &alert})
 	case "GET_BACKUP_INFO":
 		if strings.TrimSpace(msg.Chat) == "" {
-			s.sendReply(Reply{ID: msg.ID, OK: false, Error: "chat is required"})
+			s.sendReply(conn, Reply{ID: msg.ID, OK: false, Error: "chat is required"})
 			return
 		}
 		hasBackups, retentionHours, backupDir := s.hooks.Folders.BackupInfo(msg.Chat)
 		s.log.Printf("[connector] Session pipe: %s -> ok=true has_backups=%v retention_hours=%d", cmd, hasBackups, retentionHours)
-		s.sendReply(Reply{
+		s.sendReply(conn, Reply{
 			ID:             msg.ID,
 			OK:             true,
 			HasBackups:     &hasBackups,

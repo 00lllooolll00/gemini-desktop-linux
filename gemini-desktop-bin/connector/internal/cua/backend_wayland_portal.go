@@ -86,11 +86,12 @@ type WaylandPortalBackend struct {
 	streamH     int
 	closed      bool
 	sigCh       chan *dbus.Signal
+	sigStop     chan struct{}
 
 	capMu      sync.Mutex
 	gstCmd     *exec.Cmd
 	pwFile     *os.File
-	lastFrame  *image.RGBA
+	lastJPEG   []byte
 	lastSeq    uint64
 	frameCond  *sync.Cond
 	capRunning bool
@@ -141,17 +142,76 @@ func (b *WaylandPortalBackend) Close() error {
 
 func (b *WaylandPortalBackend) teardownSessionLocked() {
 	b.stopCapturePipe()
-	if b.sessionPath != "" {
-		_ = b.conn.Object(portalBusName, b.sessionPath).Call(portalSessionIface+".Close", 0).Err
-		b.sessionPath = ""
+	sessPath := b.sessionPath
+	b.sessionPath = ""
+	if sessPath != "" && b.conn != nil {
+		_ = b.conn.RemoveMatchSignal(
+			dbus.WithMatchInterface(portalSessionIface),
+			dbus.WithMatchMember("Closed"),
+			dbus.WithMatchObjectPath(sessPath),
+		)
+		_ = b.conn.Object(portalBusName, sessPath).Call(portalSessionIface+".Close", 0).Err
 	}
 	if b.sigCh != nil {
-		b.conn.RemoveSignal(b.sigCh)
+		ch := b.sigCh
 		b.sigCh = nil
+		if b.conn != nil {
+			b.conn.RemoveSignal(ch)
+		}
+		for {
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					goto drained
+				}
+			default:
+				goto drained
+			}
+		}
+	drained:
+	}
+	if b.sigStop != nil {
+		close(b.sigStop)
+		b.sigStop = nil
 	}
 	b.streamNode = 0
 	b.streamW = 0
 	b.streamH = 0
+}
+
+func (b *WaylandPortalBackend) startSessionWatcherLocked(sessPath dbus.ObjectPath) {
+	sigCh := make(chan *dbus.Signal, 4)
+	sigStop := make(chan struct{})
+	b.sigCh = sigCh
+	b.sigStop = sigStop
+	if b.conn != nil {
+		b.conn.Signal(sigCh)
+		_ = b.conn.AddMatchSignal(
+			dbus.WithMatchInterface(portalSessionIface),
+			dbus.WithMatchMember("Closed"),
+			dbus.WithMatchObjectPath(sessPath),
+		)
+	}
+	go func(target dbus.ObjectPath, ch chan *dbus.Signal, stop chan struct{}) {
+		for {
+			select {
+			case <-stop:
+				return
+			case sig, ok := <-ch:
+				if !ok {
+					return
+				}
+				if sig != nil && sig.Path == target && sig.Name == portalSessionIface+".Closed" {
+					b.mu.Lock()
+					if b.sessionPath == target {
+						b.teardownSessionLocked()
+					}
+					b.mu.Unlock()
+					return
+				}
+			}
+		}
+	}(sessPath, sigCh, sigStop)
 }
 
 func (b *WaylandPortalBackend) stopCapturePipe() {
@@ -160,8 +220,11 @@ func (b *WaylandPortalBackend) stopCapturePipe() {
 	pw := b.pwFile
 	b.gstCmd = nil
 	b.pwFile = nil
+	b.lastJPEG = nil
 	b.capRunning = false
-	b.frameCond.Broadcast()
+	if b.frameCond != nil {
+		b.frameCond.Broadcast()
+	}
 	b.capMu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
@@ -328,26 +391,7 @@ func (b *WaylandPortalBackend) ensureSessionLocked(ctx context.Context) error {
 	b.sessionPath = sessPath
 
 	// Watch Session.Closed to invalidate state if user revokes sharing.
-	sigCh := make(chan *dbus.Signal, 4)
-	b.sigCh = sigCh
-	b.conn.Signal(sigCh)
-	_ = b.conn.AddMatchSignal(
-		dbus.WithMatchInterface(portalSessionIface),
-		dbus.WithMatchMember("Closed"),
-		dbus.WithMatchObjectPath(sessPath),
-	)
-	go func(target dbus.ObjectPath, ch chan *dbus.Signal) {
-		for sig := range ch {
-			if sig != nil && sig.Path == target && sig.Name == portalSessionIface+".Closed" {
-				b.mu.Lock()
-				if b.sessionPath == target {
-					b.teardownSessionLocked()
-				}
-				b.mu.Unlock()
-				return
-			}
-		}
-	}(sessPath, sigCh)
+	b.startSessionWatcherLocked(sessPath)
 
 	restoreTok := b.loadRestoreToken()
 
@@ -499,10 +543,15 @@ func (b *WaylandPortalBackend) startPipeWireCaptureLocked() {
 }
 
 func (b *WaylandPortalBackend) readJPEGStream(r io.Reader) {
+	if c, ok := r.(io.Closer); ok {
+		defer c.Close()
+	}
 	defer func() {
 		b.capMu.Lock()
 		b.capRunning = false
-		b.frameCond.Broadcast()
+		if b.frameCond != nil {
+			b.frameCond.Broadcast()
+		}
 		b.capMu.Unlock()
 	}()
 	br := bufio.NewReaderSize(r, 256*1024)
@@ -511,15 +560,16 @@ func (b *WaylandPortalBackend) readJPEGStream(r io.Reader) {
 		if err != nil {
 			return
 		}
-		img, _, err := image.Decode(bytes.NewReader(frame))
-		if err != nil {
+		if len(frame) == 0 {
 			continue
 		}
-		rgba := imageToRGBA(img)
+		rawCopy := bytes.Clone(frame)
 		b.capMu.Lock()
-		b.lastFrame = rgba
+		b.lastJPEG = rawCopy
 		b.lastSeq++
-		b.frameCond.Broadcast()
+		if b.frameCond != nil {
+			b.frameCond.Broadcast()
+		}
 		b.capMu.Unlock()
 	}
 }
@@ -637,14 +687,14 @@ func imageToRGBA(src image.Image) *image.RGBA {
 	return dst
 }
 
-func (b *WaylandPortalBackend) waitPipeWireFrame(ctx context.Context, minWait time.Duration) (*image.RGBA, bool) {
+func (b *WaylandPortalBackend) waitPipeWireFrame(ctx context.Context, minWait time.Duration) ([]byte, bool) {
 	b.capMu.Lock()
 	defer b.capMu.Unlock()
-	if !b.capRunning && b.lastFrame == nil {
+	if !b.capRunning && len(b.lastJPEG) == 0 {
 		return nil, false
 	}
-	if b.lastFrame != nil && minWait == 0 {
-		return b.lastFrame, true
+	if len(b.lastJPEG) > 0 && minWait == 0 {
+		return b.lastJPEG, true
 	}
 	startSeq := b.lastSeq
 	deadline := time.Now().Add(2 * time.Second)
@@ -667,10 +717,24 @@ func (b *WaylandPortalBackend) waitPipeWireFrame(ctx context.Context, minWait ti
 	for b.lastSeq == startSeq && b.capRunning && time.Now().Before(deadline) && ctx.Err() == nil {
 		b.frameCond.Wait()
 	}
-	if b.lastFrame != nil {
-		return b.lastFrame, true
+	if len(b.lastJPEG) > 0 {
+		return b.lastJPEG, true
 	}
 	return nil, false
+}
+
+func (b *WaylandPortalBackend) lastJPEGConfigBounds() image.Rectangle {
+	b.capMu.Lock()
+	raw := b.lastJPEG
+	b.capMu.Unlock()
+	if len(raw) == 0 {
+		return image.Rectangle{}
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return image.Rectangle{}
+	}
+	return image.Rect(0, 0, cfg.Width, cfg.Height)
 }
 
 func (b *WaylandPortalBackend) captureViaPortalScreenshotLocked(ctx context.Context) (*image.RGBA, error) {
@@ -712,9 +776,12 @@ func (b *WaylandPortalBackend) Capture(ctx context.Context) (CaptureData, error)
 	b.mu.Unlock()
 
 	var rgba *image.RGBA
-	if frame, ok := b.waitPipeWireFrame(ctx, 300*time.Millisecond); ok {
-		rgba = frame
-	} else {
+	if rawJPEG, ok := b.waitPipeWireFrame(ctx, 300*time.Millisecond); ok {
+		if dec, _, derr := image.Decode(bytes.NewReader(rawJPEG)); derr == nil {
+			rgba = imageToRGBA(dec)
+		}
+	}
+	if rgba == nil {
 		b.mu.Lock()
 		img, err := b.captureViaPortalScreenshotLocked(ctx)
 		b.mu.Unlock()
@@ -768,10 +835,8 @@ func (b *WaylandPortalBackend) logicalBoundsLocked() image.Rectangle {
 	if b.streamW > 0 && b.streamH > 0 {
 		return image.Rect(0, 0, b.streamW, b.streamH)
 	}
-	b.capMu.Lock()
-	defer b.capMu.Unlock()
-	if b.lastFrame != nil {
-		return b.lastFrame.Bounds()
+	if bounds := b.lastJPEGConfigBounds(); bounds.Dx() > 0 && bounds.Dy() > 0 {
+		return bounds
 	}
 	return image.Rect(0, 0, 1920, 1080)
 }
@@ -787,13 +852,7 @@ func (b *WaylandPortalBackend) ScreenBounds(ctx context.Context) (image.Rectangl
 		b.mu.Unlock()
 		return image.Rect(0, 0, w, h), nil
 	}
-	b.capMu.Lock()
-	var frameBounds image.Rectangle
-	if b.lastFrame != nil {
-		frameBounds = b.lastFrame.Bounds()
-	}
-	b.capMu.Unlock()
-	if frameBounds.Dx() > 0 && frameBounds.Dy() > 0 {
+	if frameBounds := b.lastJPEGConfigBounds(); frameBounds.Dx() > 0 && frameBounds.Dy() > 0 {
 		b.mu.Unlock()
 		return frameBounds, nil
 	}

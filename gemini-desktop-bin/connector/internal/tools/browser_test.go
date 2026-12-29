@@ -13,26 +13,30 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // mockCDPServer implements an RFC 6455 WebSocket + HTTP /json/version CDP mock in pure stdlib.
 type mockCDPServer struct {
 	srv *httptest.Server
 
-	sendFragPing  atomic.Bool
-	mu            sync.Mutex
-	targets       []cdpTargetInfo
-	histIdx       int
-	dialogOpen    bool
-	dialogHandled []string
-	mouseEvents   []string
-	filledValues  map[string]string
-	lastEval      string
+	sendFragPing    atomic.Bool
+	mu              sync.Mutex
+	targets         []cdpTargetInfo
+	histIdx         int
+	dialogOpen      bool
+	dialogHandled   []string
+	mouseEvents     []string
+	filledValues    map[string]string
+	lastEval        string
+	discoverTargets bool
+	sendFn          func(any)
 }
 
 func newMockCDPServer(t *testing.T) *mockCDPServer {
@@ -129,6 +133,14 @@ func (m *mockCDPServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = writeFrame(true, 0x1, b)
 	}
+	m.mu.Lock()
+	m.sendFn = writeText
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.sendFn = nil
+		m.mu.Unlock()
+	}()
 
 	for {
 		msg, op, err := readClientWSFrame(brw.Reader)
@@ -212,6 +224,11 @@ func (m *mockCDPServer) dispatchMockCDP(id int64, sessionID, method string, rawP
 	defer m.mu.Unlock()
 
 	switch method {
+	case "Target.setDiscoverTargets":
+		if d, ok := params["discover"].(bool); ok {
+			m.discoverTargets = d
+		}
+		reply(map[string]any{})
 	case "Target.getTargets":
 		reply(map[string]any{"targetInfos": m.targets})
 	case "Target.createTarget":
@@ -587,5 +604,104 @@ func TestBrowserInvalidateProbeCache(t *testing.T) {
 	mgr.mu.Unlock()
 	if mgr.Available() {
 		t.Fatal("expected Available() to re-probe and return false after InvalidateProbeCache")
+	}
+}
+
+func TestBrowserTargetDiscoveryAndDestroyedEviction(t *testing.T) {
+	srv := newMockCDPServer(t)
+	mgr := NewBrowserManager(srv.srv.URL, false, "none", nil)
+	t.Cleanup(mgr.CloseAll)
+
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-evict", AccountKey: "acct-1"}
+
+	res := mgr.Snapshot(ctx, ec, map[string]any{})
+	if res.Data["error"] != nil {
+		t.Fatalf("Snapshot failed: %#v", res.Data)
+	}
+
+	srv.mu.Lock()
+	discovered := srv.discoverTargets
+	sendFn := srv.sendFn
+	srv.mu.Unlock()
+	if !discovered {
+		t.Fatal("expected Target.setDiscoverTargets({discover: true}) to be sent on CDP connect")
+	}
+	if sendFn == nil {
+		t.Fatal("expected active mock CDP WS connection")
+	}
+
+	// Verify tab-1 is cached before destruction.
+	mgr.mu.Lock()
+	if mgr.snapshots["tab-1"] == nil || mgr.sessions["tab-1"] == "" || mgr.currentPage[normalizeChatKey(ec.ChatID)] != "tab-1" {
+		mgr.mu.Unlock()
+		t.Fatal("expected tab-1 snapshot, session, and currentPage populated before Target.targetDestroyed")
+	}
+	mgr.mu.Unlock()
+
+	// Emit Target.targetDestroyed from browser.
+	sendFn(map[string]any{
+		"method": "Target.targetDestroyed",
+		"params": map[string]any{"targetId": "tab-1"},
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		evicted := mgr.snapshots["tab-1"] == nil &&
+			mgr.sessions["tab-1"] == "" &&
+			len(mgr.sessToTarget) == 0 &&
+			mgr.currentPage[normalizeChatKey(ec.ChatID)] == ""
+		mgr.mu.Unlock()
+		if evicted {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("expected Target.targetDestroyed to evict snapshots, sessions, sessToTarget, and currentPage")
+}
+
+func TestBrowserUIDHelperWeakRefAndPruning(t *testing.T) {
+	if !strings.Contains(browserUIDHelperJS, "new WeakRef(el)") || !strings.Contains(browserUIDHelperJS, "__pruneUids") {
+		t.Fatalf("browserUIDHelperJS must use WeakRef and __pruneUids")
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available to execute browserUIDHelperJS test")
+	}
+	script := `
+const window = {};
+` + browserUIDHelperJS + `
+const liveEl = { isConnected: true };
+const detachedEl = { isConnected: true };
+const idLive = __uidFor(liveEl);
+const idDetached = __uidFor(detachedEl);
+if (!(window.__geminiBrowserUids.get(idLive) instanceof WeakRef)) {
+  throw new Error("expected WeakRef stored in __geminiBrowserUids");
+}
+if (__resolveUid(idLive) !== liveEl) {
+  throw new Error("expected liveEl resolved");
+}
+detachedEl.isConnected = false;
+if (__resolveUid(idDetached) !== null) {
+  throw new Error("expected detachedEl to resolve to null");
+}
+if (window.__geminiBrowserUids.has(idDetached)) {
+  throw new Error("expected detachedEl deleted from map on resolve");
+}
+const detachedEl2 = { isConnected: true };
+const idDetached2 = __uidFor(detachedEl2);
+detachedEl2.isConnected = false;
+__pruneUids();
+if (window.__geminiBrowserUids.has(idDetached2)) {
+  throw new Error("expected __pruneUids to remove disconnected element");
+}
+if (!window.__geminiBrowserUids.has(idLive)) {
+  throw new Error("expected __pruneUids to keep connected element");
+}
+`
+	out, err := exec.Command(nodePath, "-e", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node execution of browserUIDHelperJS failed: %v\n%s", err, string(out))
 	}
 }

@@ -1159,9 +1159,10 @@ func TestApp1287CuaAndLocalFSFlagCompatibility(t *testing.T) {
 }
 
 type mockCUABackend struct {
-	mu      sync.Mutex
-	stopped bool
-	img     *image.RGBA
+	mu         sync.Mutex
+	stopped    bool
+	img        *image.RGBA
+	closeCount atomic.Int32
 }
 
 func (m *mockCUABackend) Name() string { return "mock-cua" }
@@ -1193,7 +1194,10 @@ func (m *mockCUABackend) LaunchApp(_ context.Context, appName string) (cua.Windo
 }
 func (m *mockCUABackend) UserIdle(_ context.Context) (time.Duration, error) { return 0, nil }
 func (m *mockCUABackend) SelfPIDs() map[int]bool                           { return map[int]bool{9999: true} }
-func (m *mockCUABackend) Close() error                                     { return nil }
+func (m *mockCUABackend) Close() error {
+	m.closeCount.Add(1)
+	return nil
+}
 
 func TestAppCuaEnabledEndToEndAndStop(t *testing.T) {
 	stateDir := t.TempDir()
@@ -1690,5 +1694,93 @@ func TestSessionManagerImmediateReconnect(t *testing.T) {
 	case <-thirdOpened:
 		t.Fatal("reconnected immediately after short-lived stream")
 	case <-time.After(400 * time.Millisecond):
+	}
+}
+
+func TestAppCuaStopDisableSessionEndAndIdleTeardown(t *testing.T) {
+	stateDir := t.TempDir()
+	app, err := NewApp(Options{
+		StateDir:          stateDir,
+		RegisterOnly:      true,
+		EnableComputerUse: true,
+	})
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	var backends []*mockCUABackend
+	var bMu sync.Mutex
+	app.cuaProbe = func(_ cua.BackendConfig) (bool, string) { return true, "mock-cua" }
+	app.cuaFactory = func(_ cua.BackendConfig) (cua.Backend, error) {
+		mb := &mockCUABackend{img: img}
+		bMu.Lock()
+		backends = append(backends, mb)
+		bMu.Unlock()
+		return mb, nil
+	}
+	app.cuaIdleTimeout = -1 // disable idle timer for first sub-checks
+
+	// 1. First CUA call initializes backend & dispatcher; stopCUA tears both down.
+	res := app.handleHostCUAToolCall(context.Background(), tools.ExecContext{ChatID: "chat-1"}, "take_screenshot", nil)
+	if res.Data["success"] != "true" {
+		t.Fatalf("take_screenshot #1 failed: %#v", res.Data)
+	}
+	app.stopCUA()
+	bMu.Lock()
+	b0 := backends[0]
+	bMu.Unlock()
+	if b0.closeCount.Load() != 1 {
+		t.Fatalf("expected stopCUA to close backend once, got %d", b0.closeCount.Load())
+	}
+	app.cuaMu.Lock()
+	if app.cuaBackend != nil || app.cuaDispatcher != nil {
+		app.cuaMu.Unlock()
+		t.Fatal("expected cuaBackend and cuaDispatcher cleared after stopCUA")
+	}
+	app.cuaMu.Unlock()
+
+	// 2. Subsequent call recreates backend; multi-turn calls in same chat reuse it;
+	// ending a different chat does NOT tear it down, ending chat-2 DOES tear it down.
+	res2 := app.handleHostCUAToolCall(context.Background(), tools.ExecContext{ChatID: "chat-2"}, "take_screenshot", nil)
+	res3 := app.handleHostCUAToolCall(context.Background(), tools.ExecContext{ChatID: "chat-2"}, "take_screenshot", nil)
+	if res2.Data["success"] != "true" || res3.Data["success"] != "true" {
+		t.Fatalf("multi-turn calls failed: %#v %#v", res2.Data, res3.Data)
+	}
+	bMu.Lock()
+	if len(backends) != 2 {
+		bMu.Unlock()
+		t.Fatalf("expected multi-turn calls to reuse backend #2, got %d backends", len(backends))
+	}
+	b1 := backends[1]
+	bMu.Unlock()
+
+	app.stopCUAChat("chat-other")
+	if b1.closeCount.Load() != 0 {
+		t.Fatalf("ending unrelated chat should not close CUA backend, closeCount=%d", b1.closeCount.Load())
+	}
+	app.stopCUAChat("chat-2")
+	if b1.closeCount.Load() != 1 {
+		t.Fatalf("ending CUA chat should close backend once, closeCount=%d", b1.closeCount.Load())
+	}
+
+	// 3. Idle timeout automatically tears down backend after inactivity.
+	app.cuaIdleTimeout = 60 * time.Millisecond
+	res4 := app.handleHostCUAToolCall(context.Background(), tools.ExecContext{ChatID: "chat-3"}, "take_screenshot", nil)
+	if res4.Data["success"] != "true" {
+		t.Fatalf("take_screenshot #4 failed: %#v", res4.Data)
+	}
+	bMu.Lock()
+	b2 := backends[2]
+	bMu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b2.closeCount.Load() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if b2.closeCount.Load() != 1 {
+		t.Fatalf("expected idle timeout to close CUA backend, closeCount=%d", b2.closeCount.Load())
 	}
 }
