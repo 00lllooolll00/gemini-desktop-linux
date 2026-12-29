@@ -1922,6 +1922,71 @@ function initConnectorBridge(hooks) {
   }
 }
 
+function getActiveAccountKey() {
+  if (process.env.GEMINI_ACCESS_TOKEN) {
+    return computeConnectorAccountKey(CREDENTIAL_CONTEXT_DEFAULT, 'env-token');
+  }
+  const active = findAccount(activeUserAlias);
+  if (!active) return '';
+  return computeConnectorAccountKey(active.credentialContext, active.userAlias);
+}
+
+function hasConnectorAuth() {
+  return Boolean(
+    bridgeHooks?.isAuthenticated?.() ||
+    argoLib.isActiveAccountSignedIn()
+  );
+}
+
+async function refreshConnectorToken(force = false) {
+  if (process.env.GEMINI_ACCESS_TOKEN) {
+    if (bridgeHooks && typeof bridgeHooks.setToken === 'function') {
+      const accountKey = computeConnectorAccountKey(CREDENTIAL_CONTEXT_DEFAULT, 'env-token');
+      try {
+        bridgeHooks.setToken(process.env.GEMINI_ACCESS_TOKEN, Date.now() + 3600_000, accountKey);
+      } catch {}
+    }
+    notifyBridgeAuthChanged();
+    return true;
+  }
+  if (!initialized && accounts.length === 0) {
+    loadAccountsFromDisk();
+  }
+  const active = findAccount(activeUserAlias);
+  if (!active) return false;
+  if (!force && active.accessToken && Number(active.accessTokenExpirationTimeMs) > Date.now() + TOKEN_VALID_MARGIN_MS) {
+    syncActiveTokenToBridge();
+    notifyBridgeAuthChanged();
+    return true;
+  }
+  if (!active.refreshToken) return false;
+  const ok = await refreshAccessTokenInternal('connector_refresh');
+  if (ok) {
+    syncActiveTokenToBridge();
+    notifyBridgeAuthChanged();
+  }
+  return ok;
+}
+
+function clearConnectorAuth() {
+  try { fs.rmSync(legacyConnectorAuthPath(), {force: true}); } catch {}
+  if (isNativeSignInEnabled()) {
+    return;
+  }
+  if (!initialized && accounts.length === 0) {
+    loadAccountsFromDisk();
+  }
+  const oldKey = getActiveAccountKey();
+  argoLib.removeActiveAccount();
+  if (bridgeHooks && typeof bridgeHooks.setToken === 'function') {
+    try { bridgeHooks.setToken('', 0, ''); } catch {}
+  }
+  if (oldKey && bridgeHooks && typeof bridgeHooks.clearAccount === 'function') {
+    try { bridgeHooks.clearAccount(oldKey); } catch {}
+  }
+  notifyBridgeAuthChanged();
+}
+
 function connectorAuthFields() {
   const linux = getLinuxModule();
   const sandbox = linux && typeof linux.getSandboxPolicy === 'function'
@@ -2037,6 +2102,10 @@ module.exports = {
   notifyCookieExchangeFailed,
   handlePowerResume,
   initConnectorBridge,
+  getActiveAccountKey,
+  hasConnectorAuth,
+  refreshConnectorToken,
+  clearConnectorAuth,
   connectorAuthFields,
   authorizeTasks,
   SigninStatus,

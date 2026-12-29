@@ -348,14 +348,35 @@ test('fetchWithTimeout falls back to global fetch outside Electron and enforces 
   );
 });
 
-test('linux.cjs fallback refreshConnectorToken reuses electron.net.fetch via linux-auth.cjs', async t => {
+test('linux.cjs delegates OAuth refresh and connector auth status to linux-auth.cjs via electron.net.fetch', async t => {
   const xdgConfig = makeTempDir(t, 'test-proxy-refresh-');
   const authDir = path.join(xdgConfig, 'gemini-desktop');
   fs.mkdirSync(authDir, {recursive: true});
-  fs.writeFileSync(path.join(authDir, 'connector-auth.json'), JSON.stringify({
-    refreshToken: 'rt-test',
-    accountKey: 'acct-key-1',
-    email: 'user@example.test',
+  const requiredScopes = [
+    'openid',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile',
+    'https://www.googleapis.com/auth/assistant',
+    'https://www.googleapis.com/auth/experimentsandconfigs',
+    'https://www.googleapis.com/auth/cclog',
+    'https://www.googleapis.com/auth/supportcontent',
+    'https://www.googleapis.com/auth/drive',
+  ];
+  fs.writeFileSync(path.join(authDir, 'accounts.json'), JSON.stringify({
+    version: 1,
+    activeUserAlias: 'user1',
+    accounts: [{
+      userAlias: 'user1',
+      credentialContext: 1,
+      gaiaId: 'gaia-delegate-1',
+      email: 'user@example.test',
+      refreshToken: 'rt-test',
+      accessToken: '',
+      accessTokenExpirationTimeMs: 0,
+      hasSigninCookies: false,
+      signinCookiesExpirationTimeMs: 0,
+      scopes: requiredScopes,
+    }],
   }));
 
   const netCalls = [];
@@ -379,7 +400,11 @@ test('linux.cjs fallback refreshConnectorToken reuses electron.net.fetch via lin
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({access_token: 'new-token', expires_in: 3600}),
+          text: async () => JSON.stringify({
+            access_token: 'new-token',
+            expires_in: 3600,
+            scope: requiredScopes.join(' '),
+          }),
         };
       },
     },
@@ -398,7 +423,9 @@ test('linux.cjs fallback refreshConnectorToken reuses electron.net.fetch via lin
 
   const savedXdg = process.env.XDG_CONFIG_HOME;
   const savedAccessToken = process.env.GEMINI_ACCESS_TOKEN;
+  const savedDisableNative = process.env.GEMINI_DISABLE_NATIVE_SIGN_IN;
   process.env.XDG_CONFIG_HOME = xdgConfig;
+  process.env.GEMINI_DISABLE_NATIVE_SIGN_IN = '1';
   delete process.env.GEMINI_ACCESS_TOKEN;
 
   delete require.cache[authPath];
@@ -416,15 +443,54 @@ test('linux.cjs fallback refreshConnectorToken reuses electron.net.fetch via lin
     else process.env.XDG_CONFIG_HOME = savedXdg;
     if (savedAccessToken === undefined) delete process.env.GEMINI_ACCESS_TOKEN;
     else process.env.GEMINI_ACCESS_TOKEN = savedAccessToken;
+    if (savedDisableNative === undefined) delete process.env.GEMINI_DISABLE_NATIVE_SIGN_IN;
+    else process.env.GEMINI_DISABLE_NATIVE_SIGN_IN = savedDisableNative;
   });
 
   const linux = require(linuxPath);
+  const auth = require(authPath);
+  const pushedTokens = [];
+  const clearedAccounts = [];
+  let tokenRequestHandler = null;
+  let authed = false;
+
+  linux.initConnectorAuth({
+    setToken(tok, exp, acctKey) {
+      pushedTokens.push({tok, exp, acctKey});
+      authed = Boolean(tok);
+    },
+    clearAccount(acctKey) {
+      clearedAccounts.push(acctKey);
+      authed = false;
+    },
+    onTokenRequest(cb) { tokenRequestHandler = cb; },
+    isAuthenticated: () => authed,
+    onAuthChanged() {},
+  });
+
+  assert.equal(typeof tokenRequestHandler, 'function');
   const ok = await linux.refreshConnectorToken(true);
   assert.equal(ok, true);
   assert.equal(netCalls.length, 1);
   assert.equal(netCalls[0].url, 'https://www.googleapis.com/oauth2/v4/token');
   assert.equal(netCalls[0].opts.credentials, 'omit');
   assert.ok(netCalls[0].opts.signal instanceof AbortSignal);
+
+  const activeKey = auth.getActiveAccountKey();
+  assert.match(activeKey, /^[0-9a-f]{64}$/);
+  assert.ok(pushedTokens.some(p => p.tok === 'new-token' && p.acctKey === activeKey));
+  assert.equal(linux.hasConnectorAuth(), true);
+  assert.deepEqual(linux.connectorAuthStatus(), {authorized: true, email: 'user@example.test'});
+  const fields = linux.connectorAuthFields();
+  assert.equal(fields.tasksAuthorized, true);
+  assert.equal(fields.tasksAccountEmail, 'user@example.test');
+  assert.equal(fields.tasksNativeSignIn, undefined);
+
+  // Clearing auth in non-native mode clears active account & notifies connector hooks
+  linux.clearConnectorAuth();
+  assert.deepEqual(clearedAccounts, [activeKey]);
+  assert.equal(auth.getActiveAccountKey(), '');
+  assert.equal(linux.hasConnectorAuth(), false);
 });
 
 test('sanitizeDownloadFilename strips path traversal, control chars, invalid chars, and clamps UTF-8 length', t => {
@@ -928,4 +994,536 @@ test('1.30.5 linux-patches.json preserves narrow settings sidebar width and wire
 
   assert.ok(byId.get('linux-connector-disconnect-cua-reset'), 'missing linux-connector-disconnect-cua-reset');
   assert.ok(byId.get('linux-minichat-wayland-plain-shape'), 'missing linux-minichat-wayland-plain-shape');
+});
+
+test('getProjectMemoryState excludes /tmp scopes and save/import reject ephemeral /tmp project memory', t => {
+  const base = makeTempDir(t, 'memory-tmp-scope-');
+  const dataDir = path.join(base, 'data');
+  const configFile = path.join(base, 'chat-folders.json');
+  const memoryRoot = path.join(dataDir, 'memory');
+  const realProj = path.join(base, 'demo-proj');
+  fs.mkdirSync(path.join(realProj, '.git'), {recursive: true});
+  fs.mkdirSync(dataDir, {recursive: true});
+
+  fs.writeFileSync(path.join(dataDir, 'connected_folders.json'), JSON.stringify({
+    version: 2,
+    accounts: {
+      acct1: {
+        mounted: ['/tmp', '/var/tmp', realProj],
+        byChat: {},
+      },
+    },
+  }));
+
+  const {linux} = loadLinuxWithMocks(t);
+
+  // Seed global and real project memories via public API.
+  const saveGlobal = linux.saveProjectMemoryScope({
+    scopeKey: 'global',
+    entries: [{title: 'Global Pref', description: 'Use zh-CN', content: 'Always use Simplified Chinese.'}],
+  }, {dataDir, configFile, memoryRoot, silent: true});
+  assert.equal(saveGlobal.ok, true);
+
+  const saveReal = linux.saveProjectMemoryScope({
+    scopeKey: `local:${realProj}`,
+    entries: [{title: 'Real Note', description: 'Run tests', content: 'Run make test.'}],
+  }, {dataDir, configFile, memoryRoot, silent: true});
+  assert.equal(saveReal.ok, true);
+
+  // Reject saving or importing project memory for /tmp and /var/tmp.
+  for (const tmpScope of ['local:/tmp', 'local:/var/tmp']) {
+    const saveTmp = linux.saveProjectMemoryScope({
+      scopeKey: tmpScope,
+      entries: [{title: 'Bad Tmp', description: 'Should fail', content: 'Never persist /tmp project memory.'}],
+    }, {dataDir, configFile, memoryRoot, silent: true});
+    assert.equal(saveTmp.ok, false);
+    assert.equal(saveTmp.error, 'ephemeral_tmp_scope_not_supported');
+
+    const importTmp = linux.importLegacyBasicMemoryScope({
+      scopeKey: tmpScope,
+    }, {dataDir, configFile, memoryRoot, silent: true});
+    assert.equal(importTmp.ok, false);
+    assert.equal(importTmp.error, 'ephemeral_tmp_scope_not_supported');
+  }
+
+  // Even if stale /tmp project files exist on disk, getProjectMemoryState omits /tmp scopes completely.
+  const tmpKeyHash = require('node:crypto').createHash('sha256').update(fs.realpathSync('/tmp')).digest('hex').slice(0, 8);
+  const staleTmpDir = path.join(memoryRoot, 'projects', `tmp-${tmpKeyHash}`);
+  fs.mkdirSync(staleTmpDir, {recursive: true});
+  fs.writeFileSync(path.join(staleTmpDir, 'stale.md'), '---\nid: "stale"\ntitle: "Stale"\n---\n\nOld tmp note\n');
+
+  const state = linux.getProjectMemoryState({dataDir, configFile, memoryRoot});
+  assert.equal(state.ok, true);
+  assert.equal(state.global.entries.length, 1);
+  assert.ok(state.scopes[`local:${realProj}`]);
+  assert.equal(state.scopes['local:/tmp'], undefined);
+  assert.equal(state.scopes['local:/var/tmp'], undefined);
+  assert.equal(state.scopeMeta['local:/tmp'], undefined);
+  assert.equal(state.scopeMeta['local:/var/tmp'], undefined);
+});
+
+test('pending virtual draft group resets draft folder to /tmp, binds newly created chat, and skips existing chats', t => {
+  const base = makeTempDir(t, 'virtual-draft-bind-');
+  const dataDir = path.join(base, 'data');
+  const configFile = path.join(base, 'chat-folders.json');
+  const realProj = path.join(base, 'local-proj');
+  fs.mkdirSync(dataDir, {recursive: true});
+  fs.mkdirSync(realProj, {recursive: true});
+
+  fs.writeFileSync(path.join(dataDir, 'connected_folders.json'), JSON.stringify({
+    version: 2,
+    accounts: {
+      acct1: {
+        mounted: ['/tmp', realProj],
+        byChat: {},
+      },
+    },
+  }));
+
+  const {linux} = loadLinuxWithMocks(t);
+  t.after(() => {
+    linux.registerDraftFolderController(null);
+    linux.resetAllDraftDefaultFolders();
+  });
+
+  const saved = linux.saveChatFoldersState({
+    virtualFolders: [{id: 'vf_cfg', name: 'Router Config', pinned: false, chatIds: []}],
+    chatIndex: {oldchat1: {title: 'Old Chat', href: '/app/oldchat1', updatedAt: 1000}},
+  }, {dataDir, configFile, silent: true});
+  assert.equal(saved.ok, true);
+
+  const appliedDirs = [];
+  linux.registerDraftFolderController((wc, fp) => {
+    appliedDirs.push({id: wc.id, fp});
+    return true;
+  });
+
+  const wc = {id: 77, isDestroyed: () => false, getURL: () => 'https://gemini.google.com/app'};
+
+  // 1. Preparing a virtual project draft in blank /app switches draft folder to /tmp and stores pending group.
+  const prep = linux.prepareDraftVirtualGroupForWebContents(wc, 'vf_cfg', {dataDir, configFile});
+  assert.equal(prep.ok, true);
+  assert.equal(prep.groupId, 'vf_cfg');
+  assert.equal(prep.groupName, 'Router Config');
+  assert.equal(prep.appliedImmediately, true);
+  assert.equal(appliedDirs.length, 1);
+  assert.equal(appliedDirs[0].fp, fs.realpathSync('/tmp'));
+
+  const pendingNow = linux.getPendingDraftVirtualGroup(wc.id, {dataDir, configFile});
+  assert.equal(pendingNow.groupId, 'vf_cfg');
+
+  // 2. Navigating to a pre-existing chat in chatIndex consumes pending state WITHOUT mis-assigning the old chat.
+  linux.handleDraftInPageNavigation(wc.id, 'https://gemini.google.com/app/oldchat1', {dataDir, configFile, silent: true});
+  assert.equal(linux.getPendingDraftVirtualGroup(wc.id, {dataDir, configFile}).groupId, '');
+  let st = linux.getChatFoldersState({dataDir, configFile});
+  assert.deepEqual(st.prefs.virtualFolders[0].chatIds, []);
+
+  // 3. Re-arming and receiving a brand-new chatId binds it immediately into chat-folders.json.
+  assert.equal(linux.prepareDraftVirtualGroupForWebContents(wc, 'vf_cfg', {dataDir, configFile}).ok, true);
+  linux.noteConversationLoaded(wc.id, 'c_newchat99', {dataDir, configFile, silent: true});
+  assert.equal(linux.getPendingDraftVirtualGroup(wc.id, {dataDir, configFile}).groupId, '');
+  st = linux.getChatFoldersState({dataDir, configFile});
+  assert.deepEqual(st.prefs.virtualFolders[0].chatIds, ['newchat99']);
+
+  // 4. Switching to a real local folder or customizing draft folder clears pending virtual group.
+  assert.equal(linux.prepareDraftVirtualGroupForWebContents(wc, 'vf_cfg', {dataDir, configFile}).ok, true);
+  linux.setPendingDraftFolder(wc.id, realProj);
+  assert.equal(linux.getPendingDraftVirtualGroup(wc.id, {dataDir, configFile}).groupId, '');
+
+  assert.equal(linux.prepareDraftVirtualGroupForWebContents(wc, 'vf_cfg', {dataDir, configFile}).ok, true);
+  linux.markDraftDefaultFolderCustomized(wc.id);
+  assert.equal(linux.getPendingDraftVirtualGroup(wc.id, {dataDir, configFile}).groupId, '');
+
+  // 5. Clearing explicitly via empty groupId works cleanly.
+  assert.equal(linux.prepareDraftVirtualGroupForWebContents(wc, 'vf_cfg', {dataDir, configFile}).ok, true);
+  const cleared = linux.prepareDraftVirtualGroupForWebContents(wc, '', {dataDir, configFile});
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.cleared, true);
+  assert.equal(linux.getPendingDraftVirtualGroup(wc.id, {dataDir, configFile}).groupId, '');
+
+  // 6. Verify preload patch exposes virtual draft IPC helpers.
+  const rules = JSON.parse(fs.readFileSync(path.join(__dirname, 'linux-patches.json'), 'utf8'));
+  const preloadRule = rules.find(r => r.id === 'linux-preload-early-userscripts');
+  assert.ok(preloadRule);
+  assert.match(preloadRule.fix, /prepareDraftVirtualGroup/);
+  assert.match(preloadRule.fix, /getPendingDraftVirtualGroup/);
+});
+
+test('hidden /usage BrowserWindow synchronously marks webContents before userscripts & crashGuard', async t => {
+  const xdgConfig = makeTempDir(t, 'usage-wc-guard-');
+  const builtinDir = path.join(xdgConfig, 'empty-builtins');
+  fs.mkdirSync(builtinDir, {recursive: true});
+
+  const observedInOrder = [];
+  let createdUsageWc = null;
+
+  const {linux, appEmitter, mockElectron} = loadLinuxWithMocks(t, {
+    extraEnv: {XDG_CONFIG_HOME: xdgConfig},
+    electronOverrides: {
+      BrowserWindow: class MockUsageBrowserWindow extends EventEmitter {
+        constructor() {
+          super();
+          this._destroyed = false;
+          const wc = new EventEmitter();
+          wc.getType = () => 'window';
+          wc.getURL = () => 'https://gemini.google.com/usage';
+          wc.isDestroyed = () => this._destroyed;
+          wc.setAudioMuted = () => {};
+          wc.setWindowOpenHandler = () => {};
+          wc.setZoomFactor = () => { observedInOrder.push('zoom-applied'); };
+          wc.executeJavaScript = async () => {
+            observedInOrder.push('exec-js');
+            return {
+              plan: 'PRO',
+              updatedText: 'Just now',
+              currentRaw: 'Current\n25% used\nResets 12:00',
+              weeklyRaw: 'Weekly\n10% used\nResets Mon',
+              extraRaws: [],
+              updatedAt: Date.now(),
+            };
+          };
+          wc.loadURL = async () => {
+            queueMicrotask(() => wc.emit('did-finish-load'));
+          };
+          this.webContents = wc;
+          createdUsageWc = wc;
+          // Electron emits web-contents-created synchronously inside new BrowserWindow(...)
+          appEmitter.emit('web-contents-created', {}, wc);
+        }
+        isDestroyed() { return this._destroyed; }
+        destroy() {
+          this._destroyed = true;
+          this.webContents.emit('render-process-gone', {}, {reason: 'killed'});
+          this.emit('closed');
+        }
+      },
+    },
+  });
+
+  const userscripts = require('./linux-userscripts.cjs');
+  const mgr = userscripts._createManagerForTests({
+    env: {XDG_CONFIG_HOME: xdgConfig, LANG: 'en_US.UTF-8'},
+    builtinDir,
+    electron: mockElectron,
+    console: {log() {}, warn() {}, error() {}},
+  });
+  t.after(() => mgr.stopWatcher());
+
+  const userDir = mgr.userscriptsDir();
+  fs.mkdirSync(userDir, {recursive: true});
+  fs.writeFileSync(path.join(userDir, 'probe.js'), '// @run-at document-start\nwindow.__probe = 1;\n', 'utf8');
+  mgr.saveConfig({enabled: true, autoReload: false, disabledScripts: []});
+
+  // Register userscripts BEFORE linux usage guard to prove prependListener protects even worst-case ordering.
+  mgr.init(mockElectron);
+
+  let seenMarkedDuringCreate = false;
+  appEmitter.on('web-contents-created', (_ev, wc) => {
+    if (wc === createdUsageWc) {
+      seenMarkedDuringCreate =
+        wc.__geminiInternalUsageWindow === true &&
+        linux.isInternalUsageWebContents(wc) === true;
+    }
+  });
+
+  const res = await linux.getUsageSnapshot({force: true}, 'https://gemini.google.com/app');
+  assert.equal(res.ok, true);
+  assert.ok(createdUsageWc, 'expected hidden usage BrowserWindow to be created');
+  assert.equal(seenMarkedDuringCreate, true, 'webContents must be marked synchronously inside web-contents-created');
+  assert.equal(Object.keys(createdUsageWc).includes('__geminiInternalUsageWindow'), false, 'flag should be non-enumerable');
+  assert.equal(mgr._trackedContents.has(createdUsageWc), false, 'userscripts must not track internal usage webContents');
+  assert.equal(mgr.getEarlyScriptsPayload(createdUsageWc, 'https://gemini.google.com/usage'), null);
+  const injectRes = await mgr.injectIntoWebContents(createdUsageWc);
+  assert.equal(injectRes.skipped, true);
+  assert.equal(injectRes.injected, 0);
+  assert.equal(mgr.getState().crashGuard.paused, false, 'destroying hidden usage window must never trip crashGuard');
+  assert.equal(observedInOrder.includes('zoom-applied'), false, 'zoom must not apply to internal usage webContents');
+});
+
+test('fileIndexCache enforces bounded LRU eviction and prunes expired entries with fzfPayloadCache', t => {
+  const {linux} = loadLinuxWithMocks(t);
+  const cache = linux._fileIndexCache;
+  const fzfCache = linux._fzfPayloadCache;
+  cache.clear();
+
+  const maxRoots = linux._FILE_SEARCH_MAX_CACHED_ROOTS;
+  assert.ok(maxRoots >= 8 && maxRoots <= 12);
+
+  const now = 1_000_000;
+  const records = [];
+  for (let i = 0; i < maxRoots + 4; i++) {
+    const rec = {
+      ts: now,
+      files: [{relPath: `file-${i}.txt`}],
+      truncated: false,
+      engine: 'fs',
+    };
+    records.push(rec);
+    cache.set(`/fake/root-${i}`, rec);
+    linux._getCachedFzfSingleBuffer(rec);
+    assert.ok(fzfCache.has(rec));
+  }
+
+  linux._pruneFileIndexCache(now + 100);
+  assert.equal(cache.size, maxRoots);
+  // Oldest 4 evicted and their fzfPayloadCache entries cleared
+  for (let i = 0; i < 4; i++) {
+    assert.equal(cache.has(`/fake/root-${i}`), false);
+    assert.equal(fzfCache.has(records[i]), false);
+  }
+  for (let i = 4; i < maxRoots + 4; i++) {
+    assert.equal(cache.has(`/fake/root-${i}`), true);
+    assert.equal(fzfCache.has(records[i]), true);
+  }
+
+  // Expired entries are pruned completely
+  linux._pruneFileIndexCache(now + 20_000);
+  assert.equal(cache.size, 0);
+  for (const rec of records) {
+    assert.equal(fzfCache.has(rec), false);
+  }
+});
+
+test('rawCaptureSourceIds stays bounded and legacyCaptureWindowSource clears fullDataUrl on consume', async t => {
+  let captureCounter = 0;
+  const fakeImage = label => ({
+    isEmpty: () => false,
+    getSize: () => ({width: 100, height: 100}),
+    toDataURL: () => `data:image/png;base64,${label}`,
+    resize: () => ({
+      isEmpty: () => false,
+      getSize: () => ({width: 50, height: 50}),
+      toDataURL: () => `data:image/png;base64,thumb-${label}`,
+    }),
+  });
+
+  const {linux} = loadLinuxWithMocks(t, {
+    electronOverrides: {
+      desktopCapturer: {
+        async getSources() {
+          captureCounter += 1;
+          return [{
+            id: `screen:${captureCounter}:0`,
+            name: `Screen ${captureCounter}`,
+            thumbnail: fakeImage(`fresh-${captureCounter}`),
+          }];
+        },
+      },
+    },
+  });
+
+  const reg = linux._captureSourceRegistry;
+  const rawMap = linux._rawCaptureSourceIds;
+  const maxEntries = linux._CAPTURE_REGISTRY_MAX_ENTRIES;
+  reg.clear();
+  rawMap.clear();
+
+  // Register > maxEntries distinct rawIds and prune to only the latest 2
+  let lastTwo = [];
+  for (let i = 0; i < maxEntries + 25; i++) {
+    const item = linux._registerSyntheticSource({
+      kind: 'desktop-capturer',
+      rawId: `window:raw-${i}:0`,
+      fullDataUrl: `data:image/png;base64,payload-${i}`,
+      capturedAtMs: Date.now(),
+      consumed: false,
+    }, `Win ${i}`, 'data:image/png;base64,thumb');
+    lastTwo = [lastTwo[1], item.id].filter(Boolean);
+  }
+  linux._pruneCaptureRegistry(new Set(lastTwo));
+  assert.ok(reg.size <= maxEntries, `registry size ${reg.size} exceeded ${maxEntries}`);
+  assert.ok(rawMap.size <= maxEntries, `rawCaptureSourceIds size ${rawMap.size} exceeded ${maxEntries}`);
+  for (const [, exposedId] of rawMap) {
+    assert.equal(reg.has(exposedId), true, 'rawCaptureSourceIds must not retain stale evicted IDs');
+  }
+
+  // First consume returns cached fullDataUrl and immediately clears it from memory
+  const activeId = lastTwo[lastTwo.length - 1];
+  const entry = reg.get(activeId);
+  assert.ok(entry.fullDataUrl.length > 0);
+  const firstPayload = await linux._legacyCaptureWindowSource(activeId);
+  assert.match(firstPayload, /^data:image\/png;base64,payload-/);
+  assert.equal(entry.consumed, true);
+  assert.equal(entry.fullDataUrl, '', 'consumed entry must immediately clear fullDataUrl');
+
+  // Second consume recaptures via desktopCapturer and also does not retain fullDataUrl on entry
+  const secondPayload = await linux._legacyCaptureWindowSource(activeId);
+  assert.match(secondPayload, /^data:image\/png;base64,fresh-/);
+  assert.equal(entry.fullDataUrl, '', 'recaptured entry must not retain fullDataUrl');
+});
+
+test('handleWebContentsShortcutInput skips DevTools config checks on non-DevTools keys and userscripts config is cached', t => {
+  const xdgConfig = makeTempDir(t, 'shortcut-io-cache-');
+  const builtinDir = path.join(xdgConfig, 'empty-builtins');
+  fs.mkdirSync(builtinDir, {recursive: true});
+
+  let readCalls = 0;
+  const wrappedFs = {
+    ...fs,
+    readFileSync(...args) {
+      if (String(args[0] || '').endsWith('userscripts.json')) {
+        readCalls += 1;
+      }
+      return fs.readFileSync(...args);
+    },
+  };
+
+  const userscripts = require('./linux-userscripts.cjs');
+  const mgr = userscripts._createManagerForTests({
+    fs: wrappedFs,
+    env: {XDG_CONFIG_HOME: xdgConfig},
+    builtinDir,
+  });
+
+  // First call reads disk once; subsequent hot-path calls hit memory cache
+  assert.equal(mgr.isDevToolsMenuEnabled(), false);
+  assert.equal(readCalls, 1);
+  for (let i = 0; i < 100; i++) {
+    assert.equal(mgr.isDevToolsMenuEnabled(), false);
+  }
+  assert.equal(readCalls, 1, 'hot-path config reads must hit in-memory cache');
+
+  // Write-through save updates cache without re-reading disk
+  mgr.applyConfigPatch({showDevToolsMenu: true});
+  assert.equal(mgr.isDevToolsMenuEnabled(), true);
+  assert.equal(readCalls, 1);
+
+  // Explicit cache invalidation re-reads disk once
+  mgr.invalidateConfigCache();
+  assert.equal(mgr.isDevToolsMenuEnabled(), true);
+  assert.equal(readCalls, 2);
+
+  // Now verify handleWebContentsShortcutInput does not touch userscripts.json on normal typing
+  const {linux} = loadLinuxWithMocks(t, {extraEnv: {XDG_CONFIG_HOME: xdgConfig}});
+  const origReadFileSync = fs.readFileSync;
+  let shortcutConfigReads = 0;
+  fs.readFileSync = function spyReadFileSync(...args) {
+    if (String(args[0] || '').endsWith('userscripts.json')) {
+      shortcutConfigReads += 1;
+    }
+    return origReadFileSync.apply(this, args);
+  };
+  t.after(() => { fs.readFileSync = origReadFileSync; });
+
+  userscripts.invalidateConfigCache();
+  const fakeWc = {
+    isDestroyed: () => false,
+    getType: () => 'window',
+    getURL: () => 'https://gemini.google.com/app',
+    isDevToolsOpened: () => false,
+    openDevTools() {},
+  };
+
+  for (const key of ['a', 'b', 'Enter', 'Backspace', 'ArrowDown', 'i']) {
+    assert.equal(linux.handleWebContentsShortcutInput(fakeWc, {type: 'keyDown', key}), false);
+  }
+  assert.equal(shortcutConfigReads, 0, 'non-DevTools keydowns must not check userscripts config');
+});
+
+test('isTmpRootDir caches resolved tmp realpaths and avoids sync syscalls in @file scoring loop', t => {
+  const {linux} = loadLinuxWithMocks(t);
+  const origRealpathSync = fs.realpathSync;
+  let realpathCalls = 0;
+  fs.realpathSync = function spyRealpathSync(...args) {
+    realpathCalls += 1;
+    return origRealpathSync.apply(this, args);
+  };
+  t.after(() => { fs.realpathSync = origRealpathSync; });
+
+  assert.equal(linux._isTmpRootDir('/tmp'), true);
+  assert.equal(linux._isTmpRootDir('/var/tmp'), true);
+  assert.equal(linux._isTmpRootDir('/home/user/project'), false);
+  const callsAfterWarmup = realpathCalls;
+  assert.ok(callsAfterWarmup <= 3, `expected <= 3 realpathSync warmup calls, got ${callsAfterWarmup}`);
+
+  // Simulate scoring 5,000 items on an empty @ query
+  const tmpItem = {root: '/tmp', depth: 0, isDir: false, nameLower: 'a.txt', relLower: 'a.txt', relPath: 'a.txt'};
+  const projItem = {root: '/home/user/project', depth: 0, isDir: false, nameLower: 'a.txt', relLower: 'a.txt', relPath: 'a.txt'};
+  for (let i = 0; i < 2500; i++) {
+    assert.equal(linux._matchFileQuery(tmpItem, ''), 60);
+    assert.equal(linux._matchFileQuery(projItem, ''), 100);
+  }
+  assert.equal(realpathCalls, callsAfterWarmup, 'scoring loop must perform 0 fs.realpathSync calls');
+});
+
+test('linux.cjs facade wires extracted modules cleanly without duplicated OAuth loopback code', t => {
+  const linuxSrc = fs.readFileSync(path.join(__dirname, 'linux.cjs'), 'utf8');
+  assert.match(linuxSrc, /require\(['"]\.\/linux-window\.cjs['"]\)/);
+  assert.match(linuxSrc, /require\(['"]\.\/linux-capture-mgr\.cjs['"]\)/);
+  assert.match(linuxSrc, /require\(['"]\.\/linux-workspace\.cjs['"]\)/);
+  assert.match(linuxSrc, /require\(['"]\.\/linux-memory\.cjs['"]\)/);
+  assert.doesNotMatch(linuxSrc, /http\.createServer/, 'duplicated OAuth loopback server must be removed from linux.cjs');
+  assert.doesNotMatch(linuxSrc, /OAUTH_TOKEN_ENDPOINT/, 'duplicated OAuth endpoints must be removed from linux.cjs');
+  assert.doesNotMatch(linuxSrc, /connector-auth\.json/, 'duplicated legacy token store must be removed from linux.cjs');
+
+  const {linux} = loadLinuxWithMocks(t);
+  const undefinedExports = Object.entries(linux).filter(([, v]) => v === undefined).map(([k]) => k);
+  assert.deepEqual(undefinedExports, []);
+  assert.ok(Object.keys(linux).length >= 120);
+
+  // Verify workspaceMgr selects the active account key reported by linux-auth.cjs
+  const base = makeTempDir(t, 'facade-acct-key-');
+  const dataDir = path.join(base, 'data');
+  const configFile = path.join(base, 'chat-folders.json');
+  const xdgConfig = path.join(base, 'config');
+  const projA = path.join(base, 'proj-a');
+  const projB = path.join(base, 'proj-b');
+  fs.mkdirSync(path.join(xdgConfig, 'gemini-desktop'), {recursive: true});
+  fs.mkdirSync(dataDir, {recursive: true});
+  fs.mkdirSync(projA, {recursive: true});
+  fs.mkdirSync(projB, {recursive: true});
+
+  const savedXdg = process.env.XDG_CONFIG_HOME;
+  const authPath = path.join(__dirname, 'linux-auth.cjs');
+  process.env.XDG_CONFIG_HOME = xdgConfig;
+  delete require.cache[authPath];
+  t.after(() => {
+    delete require.cache[authPath];
+    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedXdg;
+  });
+
+  const futureExp = Date.now() + 3600_000;
+  fs.writeFileSync(path.join(xdgConfig, 'gemini-desktop', 'accounts.json'), JSON.stringify({
+    version: 1,
+    activeUserAlias: 'user2',
+    accounts: [{
+      userAlias: 'user2',
+      credentialContext: 1,
+      gaiaId: 'gaia-2',
+      email: 'two@example.test',
+      refreshToken: 'rt-2',
+      accessToken: 'at-2',
+      accessTokenExpirationTimeMs: futureExp,
+      hasSigninCookies: true,
+      signinCookiesExpirationTimeMs: futureExp,
+      scopes: [
+        'https://www.googleapis.com/auth/userinfo.email',
+        'https://www.googleapis.com/auth/userinfo.profile',
+        'https://www.googleapis.com/auth/assistant',
+        'https://www.googleapis.com/auth/experimentsandconfigs',
+        'https://www.googleapis.com/auth/cclog',
+        'https://www.googleapis.com/auth/supportcontent',
+        'https://www.googleapis.com/auth/drive',
+      ],
+    }],
+  }));
+
+  const auth = require(authPath);
+  auth.argoLib.initialize();
+  const acct2Key = auth.getActiveAccountKey();
+  assert.match(acct2Key, /^[0-9a-f]{64}$/);
+
+  fs.writeFileSync(path.join(dataDir, 'connected_folders.json'), JSON.stringify({
+    version: 2,
+    accounts: {
+      other_account_with_more_folders: {mounted: [projA, projB], byChat: {}},
+      [acct2Key]: {mounted: [projB], byChat: {}},
+    },
+  }));
+
+  const st = linux.getChatFoldersState({dataDir, configFile});
+  assert.equal(st.ok, true);
+  assert.equal(st.accountKey, acct2Key);
+  assert.deepEqual(st.mounted, [fs.realpathSync(projB)]);
 });

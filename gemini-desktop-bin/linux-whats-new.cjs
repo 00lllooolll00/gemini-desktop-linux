@@ -452,6 +452,7 @@ function open(explicitWin, options = {}) {
   }
 
   // Record seen version immediately once displayed so unexpected exits never loop popups.
+  autoTriggeredThisSession = true;
   markSeen();
   return true;
 }
@@ -491,7 +492,10 @@ function maybeAutoShow(explicitWin) {
   if (!win) return;
   const curKey = resolveCurrentReleaseKey();
   const mode = shouldAutoShow({currentVersion: curKey, state: readState()});
-  if (!mode) return;
+  if (!mode) {
+    autoTriggeredThisSession = true;
+    return;
+  }
   if (!isWindowReadyForAutoShow(win)) return;
   if (autoShowTimer !== null) return;
 
@@ -501,7 +505,10 @@ function maybeAutoShow(explicitWin) {
     const liveWin = getTargetWindow(win);
     if (!liveWin || !isWindowReadyForAutoShow(liveWin)) return;
     const freshMode = shouldAutoShow({currentVersion: resolveCurrentReleaseKey(), state: readState()});
-    if (!freshMode) return;
+    if (!freshMode) {
+      autoTriggeredThisSession = true;
+      return;
+    }
     autoTriggeredThisSession = true;
     open(liveWin, {mode: freshMode, source: 'auto'});
   }, AUTO_SHOW_SETTLE_MS);
@@ -549,6 +556,7 @@ function init(nextHooks) {
 
 function stop() {
   close({skipFocus: true});
+  autoTriggeredThisSession = false;
   hooks = null;
 }
 

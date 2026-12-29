@@ -9,6 +9,36 @@ const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
 const METADATA_SCAN_LINES = 40;
 const VALID_TARGETS = new Set(['all', 'main', 'minichat']);
 const VALID_RUN_AT = new Set(['document-idle', 'document-start']);
+const SHARED_MODULES = Object.freeze({
+  'chat-serializer': 'linux-chat-serializer.js',
+});
+const sharedModuleCache = new Map();
+
+function loadSharedModuleCode(name) {
+  if (!Object.prototype.hasOwnProperty.call(SHARED_MODULES, name)) return '';
+  if (sharedModuleCache.has(name)) return sharedModuleCache.get(name);
+  const code = defaultFs.readFileSync(path.join(__dirname, SHARED_MODULES[name]), 'utf8');
+  sharedModuleCache.set(name, code);
+  return code;
+}
+
+function collectRequiredModules(scripts) {
+  const needed = new Set();
+  for (const s of scripts || []) {
+    if (!Array.isArray(s?.requires)) continue;
+    for (const req of s.requires) {
+      if (Object.prototype.hasOwnProperty.call(SHARED_MODULES, req)) {
+        needed.add(req);
+      }
+    }
+  }
+  const out = [];
+  for (const name of needed) {
+    const code = loadSharedModuleCode(name);
+    if (code) out.push({name, code});
+  }
+  return out;
+}
 
 const MESSAGES = {
   en: {
@@ -227,6 +257,407 @@ const BOOTSTRAP_CODE = `(() => {
   const existing = window.__geminiUserscripts;
   if (existing && existing.version === 1) return true;
   const loaded = Object.create(null);
+  let chatSerializerApi = null;
+
+  // --- Shared Route Hub ---
+  const routeSubs = new Set();
+  let routeAttached = false;
+  let routeNavRef = null;
+  function onRouteEvent(ev) {
+    const snapshot = [...routeSubs];
+    for (let i = 0; i < snapshot.length; i++) {
+      const entry = snapshot[i];
+      if (!routeSubs.has(entry)) continue;
+      try {
+        entry.cb(ev);
+      } catch (err) {
+        console.error('[gemini-userscripts] route subscriber error:', err);
+      }
+    }
+  }
+  function attachRouteListeners() {
+    if (routeAttached) return;
+    routeAttached = true;
+    try {
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('popstate', onRouteEvent);
+      }
+    } catch {}
+    routeNavRef = window.navigation || null;
+    try {
+      if (routeNavRef && typeof routeNavRef.addEventListener === 'function') {
+        routeNavRef.addEventListener('currententrychange', onRouteEvent);
+      }
+    } catch {}
+  }
+  function detachRouteListeners() {
+    if (!routeAttached) return;
+    routeAttached = false;
+    try {
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('popstate', onRouteEvent);
+      }
+    } catch {}
+    const nav = routeNavRef || window.navigation || null;
+    routeNavRef = null;
+    try {
+      if (nav && typeof nav.removeEventListener === 'function') {
+        nav.removeEventListener('currententrychange', onRouteEvent);
+      }
+    } catch {}
+  }
+  function onRouteChange(cb) {
+    if (typeof cb !== 'function') return () => {};
+    const entry = {cb};
+    const wasEmpty = routeSubs.size === 0;
+    routeSubs.add(entry);
+    if (wasEmpty) attachRouteListeners();
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      routeSubs.delete(entry);
+      if (routeSubs.size === 0) detachRouteListeners();
+    };
+  }
+
+  // --- Single-Instance DOM Mutation Hub ---
+  const STREAMING_ROOT_SEL =
+    'message-content, .markdown, code-block, .code-block, katex, .katex, .math-block, .math-inline, model-thoughts, spark-thinking-steps, .thoughts-content, .thoughts-container';
+  const NON_STREAMING_UI_ANCESTOR_SEL =
+    'button, [role="button"], [role="dialog"], [role="menu"], [role="menuitem"], [role="alertdialog"], bard-sidenav, side-navigation-content, conversations-list, chat-spark-toggle, rich-textarea, input-area-v2, top-bar-actions, conversation-actions-icon, mat-dialog-container, .cdk-overlay-pane, .cdk-overlay-container, .mat-mdc-menu-panel, gem-menu, form, [contenteditable="true"]';
+  const INTERACTIVE_OR_STRUCTURAL_SEL =
+    'button, [role="button"], [role="dialog"], [role="menu"], [role="menuitem"], [role="alertdialog"], a, img, canvas, svg, video, audio, iframe, input, textarea, select, form, model-response, user-query, conversation-container, .conversation-container, bard-sidenav, side-navigation-content, conversations-list, chat-spark-toggle, rich-textarea, input-area-v2, mat-dialog-container, .cdk-overlay-pane, .cdk-overlay-container, .mat-mdc-menu-panel, gem-menu, conversation-actions-icon, top-bar-actions, message-actions, response-container-footer, response-container-header, model-thoughts, spark-thinking-steps, [data-gdu-mcp-img-gallery]';
+  const STREAMING_TARGET_TAGS = new Set([
+    'message-content', 'code-block', 'katex',
+    'pre', 'code', 'p', 'li', 'ul', 'ol', 'span', 'strong', 'em', 'b', 'i', 'u', 's', 'del',
+    'mark', 'small', 'sub', 'sup', 'td', 'th', 'tr', 'tbody', 'thead', 'tfoot', 'table',
+    'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'dl', 'dt', 'dd', 'math',
+  ]);
+  const INLINE_PROSE_TAGS = new Set([
+    'p', 'li', 'ul', 'ol', 'span', 'strong', 'em', 'b', 'i', 'u', 's', 'del',
+    'mark', 'small', 'sub', 'sup', 'br', 'wbr', 'hr', 'code', 'pre', 'blockquote',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
+    'dl', 'dt', 'dd', 'katex', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub',
+    'mfrac', 'mtext', 'annotation',
+  ]);
+
+  function safeClosest(el, sel) {
+    if (!el || el.nodeType !== 1 || typeof el.closest !== 'function') return null;
+    try {
+      return el.closest(sel);
+    } catch {
+      return null;
+    }
+  }
+  function safeMatches(el, sel) {
+    if (!el || el.nodeType !== 1 || typeof el.matches !== 'function') return false;
+    try {
+      return Boolean(el.matches(sel));
+    } catch {
+      return false;
+    }
+  }
+  function safeQuerySelector(el, sel) {
+    if (!el || el.nodeType !== 1 || typeof el.querySelector !== 'function') return null;
+    try {
+      return el.querySelector(sel);
+    } catch {
+      return null;
+    }
+  }
+  function isPureProseNode(node) {
+    if (!node) return true;
+    const nt = node.nodeType;
+    if (nt === 3 || nt === 8) return true;
+    if (nt !== 1) return false;
+    const tag = String(node.tagName || '').toLowerCase();
+    if (!INLINE_PROSE_TAGS.has(tag)) return false;
+    if (safeMatches(node, INTERACTIVE_OR_STRUCTURAL_SEL)) return false;
+    if (typeof node.querySelector === 'function') {
+      if (safeQuerySelector(node, INTERACTIVE_OR_STRUCTURAL_SEL)) return false;
+      return true;
+    }
+    // Fallback traversal for minimal stub DOM nodes without querySelector
+    const stack = Array.isArray(node.childNodes) ? [...node.childNodes] : [];
+    let visited = 0;
+    while (stack.length > 0) {
+      if (++visited > 64) return false;
+      const cur = stack.pop();
+      if (!cur || cur.nodeType === 3 || cur.nodeType === 8) continue;
+      if (cur.nodeType !== 1) return false;
+      const cTag = String(cur.tagName || '').toLowerCase();
+      if (!INLINE_PROSE_TAGS.has(cTag)) return false;
+      if (safeMatches(cur, INTERACTIVE_OR_STRUCTURAL_SEL)) return false;
+      if (Array.isArray(cur.childNodes)) {
+        for (let i = 0; i < cur.childNodes.length; i++) stack.push(cur.childNodes[i]);
+      }
+    }
+    return true;
+  }
+  function isPureStreamingTextMutation(m) {
+    if (!m) return false;
+    if (m.type === 'characterData') return true;
+    if (m.type && m.type !== 'childList') return false;
+    const rawTarget = m.target;
+    const targetEl = rawTarget && rawTarget.nodeType === 1
+      ? rawTarget
+      : (rawTarget && rawTarget.parentElement && rawTarget.parentElement.nodeType === 1 ? rawTarget.parentElement : null);
+    if (!targetEl) return false;
+    if (safeClosest(targetEl, NON_STREAMING_UI_ANCESTOR_SEL)) return false;
+    const targetTag = String(targetEl.tagName || '').toLowerCase();
+    const inStreamingContainer = Boolean(safeClosest(targetEl, STREAMING_ROOT_SEL)) || STREAMING_TARGET_TAGS.has(targetTag);
+    if (!inStreamingContainer) return false;
+    const added = m.addedNodes;
+    const removed = m.removedNodes;
+    const addedLen = added && typeof added.length === 'number' ? added.length : 0;
+    const removedLen = removed && typeof removed.length === 'number' ? removed.length : 0;
+    if (addedLen === 0 && removedLen === 0) return false;
+    for (let i = 0; i < addedLen; i++) {
+      if (!isPureProseNode(added[i])) return false;
+    }
+    for (let i = 0; i < removedLen; i++) {
+      if (!isPureProseNode(removed[i])) return false;
+    }
+    return true;
+  }
+
+  const domSubs = new Set();
+  let domObserver = null;
+  let domTarget = null;
+  let domObserving = false;
+  let domObsKey = '';
+  let domAttributes = false;
+  let domAttributeFilter = null;
+  let domUpgradeAttached = false;
+
+  function onDomReadyUpgrade() {
+    detachDomUpgradeListener();
+    syncDomObserver();
+  }
+  function attachDomUpgradeListener() {
+    if (domUpgradeAttached || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    domUpgradeAttached = true;
+    try {
+      document.addEventListener('DOMContentLoaded', onDomReadyUpgrade);
+    } catch {}
+  }
+  function detachDomUpgradeListener() {
+    if (!domUpgradeAttached) return;
+    domUpgradeAttached = false;
+    try {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('DOMContentLoaded', onDomReadyUpgrade);
+      }
+    } catch {}
+  }
+
+  function recordMatchesSub(m, sub, streamingCache, idx) {
+    if (!m) return false;
+    const type = m.type;
+    if (type === 'attributes') {
+      if (!sub.attributes) return false;
+      if (sub.attributeFilterSet) {
+        return typeof m.attributeName === 'string' && sub.attributeFilterSet.has(m.attributeName);
+      }
+      return true;
+    }
+    if (type === 'characterData') {
+      return Boolean(sub.characterData || sub.includeStreamingText);
+    }
+    // childList (or minimal stub record without type)
+    if (!sub.childList) return false;
+    if (!sub.includeStreamingText) {
+      let isStream = streamingCache[idx];
+      if (isStream === undefined) {
+        isStream = isPureStreamingTextMutation(m);
+        streamingCache[idx] = isStream;
+      }
+      if (isStream) return false;
+    }
+    return true;
+  }
+
+  function handleDomMutations(records) {
+    if (domSubs.size === 0) return;
+    if (typeof document !== 'undefined' && document.body && domTarget && domTarget !== document.body) {
+      syncDomObserver();
+    }
+    const list = Array.isArray(records) ? records : (records ? [...records] : []);
+    if (list.length === 0) return;
+    const streamingCache = new Array(list.length);
+    const snapshot = [...domSubs];
+    for (let i = 0; i < snapshot.length; i++) {
+      const sub = snapshot[i];
+      if (!domSubs.has(sub)) continue;
+      let filtered = null;
+      for (let j = 0; j < list.length; j++) {
+        if (recordMatchesSub(list[j], sub, streamingCache, j)) {
+          if (!filtered) filtered = [];
+          filtered.push(list[j]);
+        }
+      }
+      if (filtered && filtered.length > 0) {
+        try {
+          sub.cb(filtered);
+        } catch (err) {
+          console.error('[gemini-userscripts] DOM observer subscriber error:', err);
+        }
+      }
+    }
+  }
+
+  function disconnectDomObserver() {
+    detachDomUpgradeListener();
+    if (domObserver) {
+      try {
+        domObserver.disconnect();
+      } catch {}
+      domObserver = null;
+    }
+    domTarget = null;
+    domObserving = false;
+    domObsKey = '';
+    domAttributes = false;
+    domAttributeFilter = null;
+  }
+
+  function syncDomObserver() {
+    if (domSubs.size === 0) {
+      disconnectDomObserver();
+      return;
+    }
+    if (typeof MutationObserver !== 'function') return;
+    const doc = typeof document !== 'undefined' ? document : null;
+    const target = doc ? (doc.body || doc.documentElement || null) : null;
+    if (!target) {
+      attachDomUpgradeListener();
+      return;
+    }
+
+    let wantChildList = false;
+    let wantAttributes = false;
+    let allAttributes = false;
+    let wantCharacterData = false;
+    const attrUnion = new Set();
+
+    for (const sub of domSubs) {
+      if (sub.childList) wantChildList = true;
+      if (sub.characterData) wantCharacterData = true;
+      if (sub.attributes) {
+        wantAttributes = true;
+        if (!sub.attributeFilter) {
+          allAttributes = true;
+        } else {
+          for (let i = 0; i < sub.attributeFilter.length; i++) {
+            attrUnion.add(sub.attributeFilter[i]);
+          }
+        }
+      }
+    }
+    if (!wantChildList && !wantAttributes && !wantCharacterData) {
+      wantChildList = true;
+    }
+    const filterList = wantAttributes && !allAttributes && attrUnion.size > 0
+      ? [...attrUnion].sort()
+      : null;
+
+    const key = JSON.stringify([wantChildList, wantAttributes, filterList, wantCharacterData]);
+    if (domObserver && domObserving && domTarget === target && domObsKey === key) {
+      if (doc && doc.body && target === doc.body) detachDomUpgradeListener();
+      return;
+    }
+
+    const obsOpts = {childList: wantChildList, subtree: true};
+    if (wantAttributes) {
+      obsOpts.attributes = true;
+      if (filterList) obsOpts.attributeFilter = filterList;
+    }
+    if (wantCharacterData) {
+      obsOpts.characterData = true;
+    }
+
+    if (!domObserver) {
+      domObserver = new MutationObserver(handleDomMutations);
+    } else if (domObserving) {
+      try {
+        domObserver.disconnect();
+      } catch {}
+    }
+
+    try {
+      domObserver.observe(target, obsOpts);
+      domTarget = target;
+      domObserving = true;
+      domObsKey = key;
+      domAttributes = wantAttributes;
+      domAttributeFilter = filterList;
+      if (doc && !doc.body && target === doc.documentElement) {
+        attachDomUpgradeListener();
+      } else {
+        detachDomUpgradeListener();
+      }
+    } catch (err) {
+      console.error('[gemini-userscripts] DOM observer attach error:', err);
+    }
+  }
+
+  function onDomMutation(cb, opts) {
+    if (typeof cb !== 'function') return () => {};
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const childList = o.childList !== false;
+    const attributes = o.attributes === true;
+    const characterData = o.characterData === true;
+    const includeStreamingText = o.includeStreamingText === true;
+    let attributeFilter = null;
+    let attributeFilterSet = null;
+    if (attributes && Array.isArray(o.attributeFilter)) {
+      const cleaned = [];
+      const seen = new Set();
+      for (let i = 0; i < o.attributeFilter.length; i++) {
+        const a = o.attributeFilter[i];
+        if (typeof a === 'string' && a && !seen.has(a)) {
+          seen.add(a);
+          cleaned.push(a);
+        }
+      }
+      if (cleaned.length > 0) {
+        attributeFilter = cleaned;
+        attributeFilterSet = seen;
+      }
+    }
+    const entry = {
+      cb,
+      childList,
+      attributes,
+      attributeFilter,
+      attributeFilterSet,
+      characterData,
+      includeStreamingText,
+    };
+    domSubs.add(entry);
+    syncDomObserver();
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      domSubs.delete(entry);
+      syncDomObserver();
+    };
+  }
+
+  function hubStatus() {
+    return {
+      domSubscribers: domSubs.size,
+      domObserving: Boolean(domObserving),
+      domAttributes: Boolean(domObserving && domAttributes),
+      domAttributeFilter: domObserving && domAttributes && Array.isArray(domAttributeFilter)
+        ? [...domAttributeFilter]
+        : null,
+      routeSubscribers: routeSubs.size,
+    };
+  }
+
   function cleanupScript(id) {
     const entry = loaded[id];
     if (!entry) return false;
@@ -265,14 +696,26 @@ const BOOTSTRAP_CODE = `(() => {
     }
     return out;
   }
+  const registry = {
+    version: 1,
+    loaded,
+    cleanupScript,
+    cleanupAll,
+    status,
+    onRouteChange,
+    onDomMutation,
+    hubStatus,
+    get chatSerializer() {
+      return chatSerializerApi;
+    },
+    set chatSerializer(val) {
+      if (!chatSerializerApi && val && typeof val === 'object') {
+        chatSerializerApi = val;
+      }
+    },
+  };
   Object.defineProperty(window, '__geminiUserscripts', {
-    value: Object.freeze({
-      version: 1,
-      loaded,
-      cleanupScript,
-      cleanupAll,
-      status,
-    }),
+    value: Object.freeze(registry),
     configurable: false,
     writable: false,
     enumerable: false,
@@ -328,6 +771,8 @@ function lookupLocalizedValue(map, defaultValue, locale, fallbackValue) {
 function parseScriptMetadata(source, filename, locale = 'en') {
   const names = new Map();
   const descriptions = new Map();
+  const requires = [];
+  const seenRequires = new Set();
   let defaultName = null;
   let defaultDescription = null;
   let target = 'all';
@@ -336,7 +781,7 @@ function parseScriptMetadata(source, filename, locale = 'en') {
   if (typeof source === 'string' && source) {
     const lines = source.split(/\r?\n/, METADATA_SCAN_LINES);
     for (const line of lines) {
-      const match = /^\s*\/\/\s*@(name|description|target|run-at)(?::([A-Za-z0-9_-]+))?\s+(.+?)\s*$/.exec(line);
+      const match = /^\s*\/\/\s*@(name|description|target|run-at|require)(?::([A-Za-z0-9_-]+))?\s+(.+?)\s*$/.exec(line);
       if (!match) continue;
       const key = match[1];
       const langRaw = match[2] || '';
@@ -352,6 +797,15 @@ function parseScriptMetadata(source, filename, locale = 'en') {
       if (key === 'run-at' && !langRaw) {
         const normalized = value.toLowerCase();
         runAt = VALID_RUN_AT.has(normalized) ? normalized : 'document-idle';
+        continue;
+      }
+
+      if (key === 'require' && !langRaw) {
+        const normalized = value.toLowerCase();
+        if (/^[a-z0-9][a-z0-9_-]*$/.test(normalized) && !seenRequires.has(normalized)) {
+          seenRequires.add(normalized);
+          requires.push(normalized);
+        }
         continue;
       }
 
@@ -373,12 +827,23 @@ function parseScriptMetadata(source, filename, locale = 'en') {
     }
   }
 
-  return {
+  const result = {
     name: lookupLocalizedValue(names, defaultName, locale, filename),
     description: lookupLocalizedValue(descriptions, defaultDescription, locale, ''),
     target,
     runAt,
   };
+  if (requires.length > 0) {
+    result.requires = requires;
+  } else {
+    Object.defineProperty(result, 'requires', {
+      value: [],
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return result;
 }
 
 function buildScriptCode(script, surface, locale = 'en', pageLoad = false) {
@@ -421,6 +886,20 @@ function buildScriptCode(script, surface, locale = 'en', pageLoad = false) {
     if (hit !== undefined && hit !== null) return String(hit);
     return fallback !== undefined && fallback !== null ? String(fallback) : '';
   }
+  function __wrapHubSub(unsub) {
+    let done = false;
+    const wrapped = () => {
+      if (done) return;
+      done = true;
+      const idx = __cleanups.indexOf(wrapped);
+      if (idx !== -1) __cleanups.splice(idx, 1);
+      try {
+        unsub();
+      } catch {}
+    };
+    __cleanups.push(wrapped);
+    return wrapped;
+  }
   const __ctx = Object.freeze({
     id: __id,
     filename: __filename,
@@ -433,6 +912,19 @@ function buildScriptCode(script, surface, locale = 'en', pageLoad = false) {
       if (typeof fn === 'function') {
         __cleanups.push(fn);
       }
+    },
+    onRouteChange(cb) {
+      if (typeof cb !== 'function' || !__reg || typeof __reg.onRouteChange !== 'function') return () => {};
+      if (__reg.loaded && __reg.loaded[__id] !== __entry) return () => {};
+      return __wrapHubSub(__reg.onRouteChange(cb));
+    },
+    onDomMutation(cb, opts) {
+      if (typeof cb !== 'function' || !__reg || typeof __reg.onDomMutation !== 'function') return () => {};
+      if (__reg.loaded && __reg.loaded[__id] !== __entry) return () => {};
+      return __wrapHubSub(__reg.onDomMutation(cb, opts));
+    },
+    get chatSerializer() {
+      return (__reg && __reg.chatSerializer) || null;
     },
     log(...args) {
       console.log('[gemini-userscript:' + __id + ']', ...args);
@@ -548,13 +1040,37 @@ function createUserscriptsManager(deps = {}) {
     return cfg;
   }
 
+  let rawConfigCache = null; // { file, config }
+
+  function cloneNormalizedConfig(cfg) {
+    return {
+      enabled: cfg.enabled,
+      autoReload: cfg.autoReload,
+      showDevToolsMenu: cfg.showDevToolsMenu,
+      cdpEnabled: cfg.cdpEnabled,
+      disabledScripts: [...cfg.disabledScripts],
+      enabledBuiltins: [...cfg.enabledBuiltins],
+    };
+  }
+
+  function invalidateConfigCache() {
+    rawConfigCache = null;
+  }
+
   function loadRawConfig() {
-    try {
-      const raw = fs.readFileSync(userscriptsConfigFile(), 'utf8');
-      return normalizeConfig(JSON.parse(raw));
-    } catch {
-      return normalizeConfig(null);
+    const filename = userscriptsConfigFile();
+    if (rawConfigCache && rawConfigCache.file === filename) {
+      return cloneNormalizedConfig(rawConfigCache.config);
     }
+    let normalized;
+    try {
+      const raw = fs.readFileSync(filename, 'utf8');
+      normalized = normalizeConfig(JSON.parse(raw));
+    } catch {
+      normalized = normalizeConfig(null);
+    }
+    rawConfigCache = {file: filename, config: normalized};
+    return cloneNormalizedConfig(normalized);
   }
 
   function getConfig() {
@@ -585,7 +1101,8 @@ function createUserscriptsManager(deps = {}) {
     const tmp = `${filename}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, `${JSON.stringify(normalized, null, 2)}\n`, {mode: 0o600});
     fs.renameSync(tmp, filename);
-    return normalized;
+    rawConfigCache = {file: filename, config: normalized};
+    return cloneNormalizedConfig(normalized);
   }
 
   const trackedContents = new Set();
@@ -867,6 +1384,7 @@ function createUserscriptsManager(deps = {}) {
         description: meta.description,
         target: meta.target,
         runAt: meta.runAt,
+        requires: Array.isArray(meta.requires) ? [...meta.requires] : [],
         enabled,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
@@ -1010,8 +1528,19 @@ function createUserscriptsManager(deps = {}) {
     };
   }
 
+  function isInternalUsageWebContents(wc) {
+    if (!wc || typeof wc !== 'object') return false;
+    if (wc.__geminiInternalUsageWindow === true) return true;
+    if (typeof deps.isInternalUsageWebContents === 'function') {
+      try {
+        if (deps.isInternalUsageWebContents(wc)) return true;
+      } catch {}
+    }
+    return false;
+  }
+
   function isLiveAllowedWebContents(wc) {
-    if (!wc) return false;
+    if (!wc || isInternalUsageWebContents(wc)) return false;
     try {
       if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) return false;
       const url = typeof wc.getURL === 'function' ? wc.getURL() : '';
@@ -1022,6 +1551,7 @@ function createUserscriptsManager(deps = {}) {
   }
 
   function getEarlyScriptsPayload(wc, rawUrl) {
+    if (isInternalUsageWebContents(wc)) return null;
     if (!isAllowedTargetUrl(rawUrl)) return null;
     if (isSafeMode() || crashGuard.paused) {
       if (wc) wcEarlyScripts.delete(wc);
@@ -1043,8 +1573,12 @@ function createUserscriptsManager(deps = {}) {
       wcEarlyScripts.set(wc, {url: rawUrl, ids: new Set(ids)});
       wcInjectedScripts.set(wc, {ids, at: Date.now()});
     }
+    const requiredMods = collectRequiredModules(earlyScripts);
+    const bootstrap = requiredMods.length > 0
+      ? [BOOTSTRAP_CODE, ...requiredMods.map(m => m.code)].join('\n')
+      : BOOTSTRAP_CODE;
     return {
-      bootstrap: BOOTSTRAP_CODE,
+      bootstrap,
       scripts: earlyScripts.map(s => ({
         id: s.id || s.filename,
         code: buildScriptCode(s, surface, locale),
@@ -1132,6 +1666,16 @@ function createUserscriptsManager(deps = {}) {
     }
     if (isStale()) return {ok: true, skipped: true, injected: 0};
 
+    const requiredMods = collectRequiredModules(activeScripts);
+    for (const mod of requiredMods) {
+      try {
+        await wc.executeJavaScript(mod.code);
+      } catch (err) {
+        logger.warn(`[userscripts] Failed to load shared module ${mod.name}:`, err?.message || err);
+      }
+      if (isStale()) return {ok: true, skipped: true, injected: 0};
+    }
+
     const activeIdsJson = JSON.stringify(activeScripts.map(s => s.id || s.filename));
     const cleanupCode = forceReload
       ? '(() => { try { window.__geminiUserscripts?.cleanupAll?.(); } catch {} return true; })()'
@@ -1207,7 +1751,7 @@ function createUserscriptsManager(deps = {}) {
   }
 
   function attachWebContents(wc) {
-    if (!wc || trackedContents.has(wc)) return;
+    if (!wc || isInternalUsageWebContents(wc) || trackedContents.has(wc)) return;
     trackedContents.add(wc);
     if (typeof wc.once === 'function') {
       wc.once('destroyed', () => {
@@ -1223,11 +1767,18 @@ function createUserscriptsManager(deps = {}) {
         }
       });
       wc.on('dom-ready', () => {
+        if (isInternalUsageWebContents(wc)) return;
         injectIntoWebContents(wc, {forceReload: false, cleanupWhenDisabled: false, pageLoad: true}).catch(err => {
           logger.warn('[userscripts] dom-ready injection error:', err?.message || err);
         });
       });
       wc.on('render-process-gone', (_ev, details) => {
+        if (isInternalUsageWebContents(wc)) {
+          wcInjectedScripts.delete(wc);
+          wcEarlyScripts.delete(wc);
+          trackedContents.delete(wc);
+          return;
+        }
         if (!details || details.reason === 'clean-exit') return;
         const info = wcInjectedScripts.get(wc);
         wcInjectedScripts.delete(wc);
@@ -1328,6 +1879,10 @@ function createUserscriptsManager(deps = {}) {
     earlyIpcRegistered = true;
 
     ipcMain.on('linux:get-early-userscripts', (ev, rawUrl) => {
+      if (isInternalUsageWebContents(ev.sender)) {
+        ev.returnValue = null;
+        return;
+      }
       if (ev.senderFrame && ev.sender?.mainFrame && ev.senderFrame !== ev.sender.mainFrame) {
         ev.returnValue = null;
         return;
@@ -1342,6 +1897,7 @@ function createUserscriptsManager(deps = {}) {
     });
 
     ipcMain.on('linux:early-userscript-result', (ev, payload) => {
+      if (isInternalUsageWebContents(ev.sender)) return;
       if (ev.senderFrame && ev.sender?.mainFrame && ev.senderFrame !== ev.sender.mainFrame) return;
       const frameUrl = ev.senderFrame?.url || ev.sender?.getURL?.() || '';
       if (!isAllowedTargetUrl(frameUrl)) return;
@@ -1364,6 +1920,7 @@ function createUserscriptsManager(deps = {}) {
     initialized = true;
     registerEarlyIpc(electron);
     app.on('web-contents-created', (_ev, wc) => {
+      if (isInternalUsageWebContents(wc)) return;
       attachWebContents(wc);
     });
     app.once?.('before-quit', stopWatcher);
@@ -1498,6 +2055,7 @@ function createUserscriptsManager(deps = {}) {
 
     ipcHelper.handleIpc('settings:reload-userscripts', async ev => {
       if (!guard(ev)) return {ok: false, error: 'Unauthorized.'};
+      invalidateConfigCache();
       syncWatcher();
       const cfg = getConfig();
       const scripts = listScripts(cfg);
@@ -1624,6 +2182,8 @@ function createUserscriptsManager(deps = {}) {
     loadRawConfig,
     getConfig,
     saveConfig,
+    invalidateConfigCache,
+    isInternalUsageWebContents,
     applyConfigPatch,
     disableAllScripts,
     getSafeModeInfo,

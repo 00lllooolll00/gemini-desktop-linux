@@ -103,3 +103,53 @@ test('buildLocalizedPayload localizes release-notes.json for zh_CN, zh_TW, and e
   assert.equal(en.labels.tab_changelog, 'Update History');
   assert.equal(en.releasesUrl, 'https://github.com/00lllooolll00/gemini-desktop-linux/releases');
 });
+
+test('maybeAutoShow latches autoTriggeredThisSession when current version is already seen', t => {
+  const xdg = path.join(path.resolve(__dirname, '..'), '.tmp', `wn-latch-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(xdg, {recursive: true});
+  const savedXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = xdg;
+  const origReadFileSync = fs.readFileSync;
+  t.after(() => {
+    fs.readFileSync = origReadFileSync;
+    wn.stop();
+    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedXdg;
+    fs.rmSync(xdg, {recursive: true, force: true});
+  });
+
+  wn.stop();
+  const curKey = wn.resolveCurrentReleaseKey();
+  assert.equal(wn.writeState(wn.defaultStateFile(), {
+    lastSeenVersion: curKey,
+    dismissedAt: '2026-12-29T00:00:00Z',
+  }), true);
+
+  let notesReads = 0;
+  let stateReads = 0;
+  fs.readFileSync = function spyReadFileSync(filePath, ...rest) {
+    const p = String(filePath || '');
+    if (p.endsWith('release-notes.json')) notesReads += 1;
+    if (p.endsWith('whats-new.json')) stateReads += 1;
+    return origReadFileSync.call(this, filePath, ...rest);
+  };
+
+  const fakeWin = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    contentView: {children: []},
+  };
+
+  // First check reads release-notes.json and whats-new.json once, sees !mode, and latches session flag
+  wn.maybeAutoShow(fakeWin);
+  assert.equal(notesReads, 1);
+  assert.equal(stateReads, 1);
+
+  // Subsequent SPA chat switches must not re-read release-notes.json or whats-new.json
+  for (let i = 0; i < 20; i++) {
+    wn.maybeAutoShow(fakeWin);
+  }
+  assert.equal(notesReads, 1, 'release-notes.json must not be re-read after seen version latch');
+  assert.equal(stateReads, 1, 'whats-new.json must not be re-read after seen version latch');
+});
