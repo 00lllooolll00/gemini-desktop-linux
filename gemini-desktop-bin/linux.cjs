@@ -836,6 +836,7 @@ let memoryMgr;
 
 const workspaceMgr = createWorkspaceManager({
   dataDir,
+  configDir,
   chatFoldersConfigFile,
   getCachedAuth: () => {
     const accountKey = getActiveAccountKeySafe();

@@ -119,6 +119,14 @@ function createWorkspaceManager(deps = {}) {
     ? deps.chatFoldersConfigFile
     : () => path.join((process.env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config'), 'gemini-desktop', 'chat-folders.json');
 
+  const configDir = typeof deps.configDir === 'function'
+    ? deps.configDir
+    : () => path.dirname(chatFoldersConfigFile());
+
+  const antigravityMcpConfigFile = typeof deps.antigravityMcpConfigFile === 'function'
+    ? deps.antigravityMcpConfigFile
+    : () => path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+
   const getCachedAuth = typeof deps.getCachedAuth === 'function'
     ? deps.getCachedAuth
     : () => null;
@@ -860,11 +868,163 @@ function createWorkspaceManager(deps = {}) {
     });
   }
 
+  // --- Local MCP Server Discovery (for @mcp mentions) ---
+
+  function readJsonFileSafe(filePath) {
+    if (!filePath) return null;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function formatMcpServerDetail(cfg, override) {
+    const parts = [];
+    const transportRaw = typeof cfg?.type === 'string' ? cfg.type.trim().toLowerCase() : '';
+    const urlRaw = String(cfg?.serverUrl || cfg?.url || '').trim();
+    const cmdRaw = String(cfg?.command || '').trim();
+    const argsRaw = Array.isArray(cfg?.args) ? cfg.args.filter(a => typeof a === 'string' && a.trim()) : [];
+
+    if (urlRaw) {
+      const transport = transportRaw || 'http';
+      parts.push(transport);
+      parts.push(urlRaw.replace(/^https?:\/\//i, '').slice(0, 56));
+    } else if (cmdRaw) {
+      const transport = transportRaw || 'stdio';
+      const cmdBase = path.basename(cmdRaw);
+      const previewArgs = argsRaw
+        .slice(0, 3)
+        .map(a => (a.startsWith('/') || a.startsWith('~') ? path.basename(a) : a))
+        .join(' ');
+      const cmdText = previewArgs ? `${cmdBase} ${previewArgs}` : cmdBase;
+      parts.push(transport);
+      parts.push(cmdText.slice(0, 56));
+    } else {
+      parts.push(transportRaw || 'mcp');
+    }
+
+    const prefix = typeof override?.toolPrefix === 'string' ? override.toolPrefix.trim() : '';
+    if (prefix) parts.push(`prefix:${prefix}`);
+    return parts.join(' · ');
+  }
+
+  function listConfiguredMcpServers() {
+    const cfgDir = configDir();
+    const sandboxCfg = readJsonFileSafe(path.join(cfgDir, 'sandbox.json'));
+    const useAntigravity = sandboxCfg?.useAntigravityMcp === true;
+    const envOverridePath = typeof process.env.GEMINI_MCP_CONFIG === 'string' ? process.env.GEMINI_MCP_CONFIG.trim() : '';
+    const mcpConfigPath = envOverridePath || (useAntigravity
+      ? antigravityMcpConfigFile()
+      : path.join(cfgDir, 'mcp_config.json'));
+    const source = envOverridePath ? 'env' : (useAntigravity ? 'antigravity' : 'desktop');
+
+    const rawConfig = readJsonFileSafe(mcpConfigPath);
+    const rawServers = rawConfig && rawConfig.mcpServers && typeof rawConfig.mcpServers === 'object'
+      ? rawConfig.mcpServers
+      : {};
+
+    const rawOverrides = readJsonFileSafe(path.join(cfgDir, 'mcp-overrides.json'));
+    const overrideMap = rawOverrides && rawOverrides.mcpServers && typeof rawOverrides.mcpServers === 'object'
+      ? rawOverrides.mcpServers
+      : (rawOverrides || {});
+
+    const servers = [];
+    const seen = new Set();
+
+    for (const [rawName, cfg] of Object.entries(rawServers)) {
+      const name = String(rawName || '').trim();
+      if (!name || !cfg || typeof cfg !== 'object') continue;
+      const ov = overrideMap && typeof overrideMap[name] === 'object' ? overrideMap[name] : null;
+      const disabled = typeof ov?.disabled === 'boolean' ? ov.disabled : cfg.disabled === true;
+      if (disabled) continue;
+      seen.add(name);
+      const urlRaw = String(cfg.serverUrl || cfg.url || '').trim();
+      const transport = urlRaw
+        ? (typeof cfg.type === 'string' && cfg.type.trim() ? cfg.type.trim().toLowerCase() : 'http')
+        : (typeof cfg.type === 'string' && cfg.type.trim() ? cfg.type.trim().toLowerCase() : 'stdio');
+      servers.push({
+        name,
+        relPath: `mcp:${name}`,
+        absPath: `mcp:${name}`,
+        detail: formatMcpServerDetail(cfg, ov),
+        transport,
+        toolPrefix: typeof ov?.toolPrefix === 'string' ? ov.toolPrefix.trim() : '',
+        source,
+        builtin: false,
+        isDir: false,
+        type: 'mcp',
+      });
+    }
+
+    // Built-in Kettu-style virtual memory MCP server
+    if (!seen.has('memory')) {
+      const memOv = overrideMap && typeof overrideMap.memory === 'object' ? overrideMap.memory : null;
+      if (memOv?.disabled !== true) {
+        servers.push({
+          name: 'memory',
+          relPath: 'mcp:memory',
+          absPath: 'mcp:memory',
+          detail: 'built-in · cross-session memory',
+          transport: 'builtin',
+          toolPrefix: typeof memOv?.toolPrefix === 'string' ? memOv.toolPrefix.trim() : '',
+          source: 'builtin',
+          builtin: true,
+          isDir: false,
+          type: 'mcp',
+        });
+      }
+    }
+
+    servers.sort((a, b) => {
+      if (a.builtin !== b.builtin) return a.builtin ? 1 : -1;
+      return a.name.localeCompare(b.name, 'en');
+    });
+    return {servers, source};
+  }
+
+  function scoreMcpServer(item, qLower) {
+    if (!qLower) return 100;
+    const nameLower = item.name.toLowerCase();
+    const detailLower = String(item.detail || '').toLowerCase();
+    if (nameLower === qLower) return 1000;
+    if (nameLower.startsWith(qLower)) return 850 - (nameLower.length - qLower.length);
+    const nameIdx = nameLower.indexOf(qLower);
+    if (nameIdx !== -1) return 700 - nameIdx * 4 - (nameLower.length - qLower.length);
+    let qi = 0;
+    for (let i = 0; i < nameLower.length && qi < qLower.length; i++) {
+      if (nameLower[i] === qLower[qi]) qi++;
+    }
+    if (qi === qLower.length) return 520 - (nameLower.length - qLower.length);
+    const detailIdx = detailLower.indexOf(qLower);
+    if (detailIdx !== -1) return 320 - Math.min(detailIdx, 100);
+    return 0;
+  }
+
+  function searchLocalMcpServers(mcpQuery, limit) {
+    const {servers, source} = listConfiguredMcpServers();
+    const qLower = String(mcpQuery || '').trim().toLowerCase();
+    const scored = [];
+    for (const item of servers) {
+      const score = scoreMcpServer(item, qLower);
+      if (score > 0) scored.push({score, item});
+    }
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.item.builtin !== b.item.builtin) return a.item.builtin ? 1 : -1;
+      return a.item.name.localeCompare(b.item.name, 'en');
+    });
+    return {
+      items: scored.slice(0, limit).map(x => x.item),
+      total: servers.length,
+      source,
+    };
+  }
+
   async function searchConnectedFiles(opts = {}, senderUrl = '', explicitFolders = null) {
     const queryRaw = typeof opts?.query === 'string' ? opts.query.trim() : '';
-    const {pathQuery, lineSuffix} = parseFileQueryLineSuffix(queryRaw);
-    const queryNormalized = pathQuery.replace(/\\/g, '/');
-    const queryLower = queryNormalized.toLowerCase();
     const limitRaw = Number(opts?.limit);
     const limit = Number.isFinite(limitRaw) && limitRaw > 0
       ? Math.min(FILE_SEARCH_MAX_LIMIT, Math.max(1, Math.trunc(limitRaw)))
@@ -874,6 +1034,9 @@ function createWorkspaceManager(deps = {}) {
       ? opts.chatId.trim()
       : extractChatIdFromUrl(senderUrl);
 
+    const mcpExplicitMatch = /^mcp[:/](.*)$/i.exec(queryRaw);
+    const mcpBareMatch = /^mcp$/i.test(queryRaw);
+
     let folders;
     let scope;
     if (Array.isArray(explicitFolders)) {
@@ -882,8 +1045,105 @@ function createWorkspaceManager(deps = {}) {
     } else {
       ({folders, scope} = readConnectedFoldersForChat(chatId));
     }
+
+    if (mcpExplicitMatch) {
+      const mcpSubQuery = mcpExplicitMatch[1] || '';
+      const mcpRes = searchLocalMcpServers(mcpSubQuery, limit);
+      return {
+        ok: true,
+        mode: 'mcp',
+        scope: 'mcp',
+        folders,
+        files: mcpRes.items,
+        mcpCount: mcpRes.total,
+        mcpSource: mcpRes.source,
+        lineSuffix: '',
+        truncated: false,
+        engine: 'mcp',
+      };
+    }
+
+    const {pathQuery, lineSuffix} = parseFileQueryLineSuffix(queryRaw);
+    const queryNormalized = pathQuery.replace(/\\/g, '/');
+    const queryLower = queryNormalized.toLowerCase();
+
+    const mcpCatalog = listConfiguredMcpServers();
+
+    if (mcpBareMatch) {
+      const mcpItems = mcpCatalog.servers.slice(0, limit);
+      if (folders.length === 0) {
+        return {
+          ok: true,
+          mode: 'mcp',
+          scope: 'mcp',
+          folders: [],
+          files: mcpItems,
+          mcpCount: mcpCatalog.servers.length,
+          mcpSource: mcpCatalog.source,
+          lineSuffix: '',
+          truncated: false,
+          engine: 'mcp',
+        };
+      }
+      // When folders are attached, put all local MCP servers first and append matching files below.
+      const remaining = Math.max(0, limit - mcpItems.length);
+      let fileMatches = [];
+      if (remaining > 0) {
+        const indexed = await Promise.all(folders.map(rootDir => indexRootFolder(rootDir, forceRefresh)));
+        const allItems = indexed.length === 1 ? indexed[0].files : indexed.flatMap(idx => idx.files);
+        const fzfMatched = await rankFilesWithFzf(
+          allItems,
+          queryNormalized,
+          remaining,
+          folders.length > 1,
+          indexed.length === 1 ? indexed[0] : null
+        );
+        let chosen = Array.isArray(fzfMatched) ? fzfMatched : null;
+        if (chosen === null) {
+          const scored = [];
+          for (const item of allItems) {
+            const score = matchFileQuery(item, queryLower);
+            if (score > 0) scored.push({score, item});
+          }
+          scored.sort((a, b) => b.score - a.score || a.item.depth - b.item.depth || a.item.relPath.localeCompare(b.item.relPath));
+          chosen = scored.slice(0, remaining).map(x => x.item);
+        }
+        fileMatches = chosen.map(item => ({
+          name: item.name,
+          relPath: item.relPath,
+          absPath: item.absPath,
+          root: item.root,
+          rootName: item.rootName,
+          isDir: Boolean(item.isDir),
+          type: item.isDir ? 'dir' : 'file',
+        }));
+      }
+      return {
+        ok: true,
+        mode: 'mcp',
+        scope: 'mcp',
+        folders,
+        files: [...mcpItems, ...fileMatches],
+        mcpCount: mcpCatalog.servers.length,
+        mcpSource: mcpCatalog.source,
+        lineSuffix: '',
+        truncated: false,
+        engine: 'mcp+files',
+      };
+    }
+
     if (folders.length === 0) {
-      return {ok: true, scope, folders: [], files: [], lineSuffix, truncated: false, engine: 'none'};
+      return {
+        ok: true,
+        mode: 'files',
+        scope,
+        folders: [],
+        files: [],
+        mcpCount: mcpCatalog.servers.length,
+        lineSuffix,
+        truncated: false,
+        engine: 'none',
+      };
     }
 
     // Index connected roots concurrently without blocking Electron's event loop
@@ -951,9 +1211,11 @@ function createWorkspaceManager(deps = {}) {
 
     return {
       ok: true,
+      mode: 'files',
       scope,
       folders,
       files,
+      mcpCount: mcpCatalog.servers.length,
       lineSuffix,
       truncated,
       engine: `${indexEngine}+${matchEngine}`,
@@ -1919,6 +2181,7 @@ function createWorkspaceManager(deps = {}) {
     extractChatIdFromUrl,
     normalizeConnectorChatId,
     searchConnectedFiles,
+    listConfiguredMcpServers,
     listMcpImages,
     readMcpImage,
     saveMcpImage,

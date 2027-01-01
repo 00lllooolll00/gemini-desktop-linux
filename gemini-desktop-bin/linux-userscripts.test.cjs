@@ -6876,3 +6876,113 @@ test('built-in wrap-code-blocks.js wraps markdown/text by default, toggles per b
     assert.equal(env.getUnsubResetCalls(), 1);
   }
 });
+
+test('built-in file-mention.js lists local MCP servers on @mcp even without attached folders and inserts @mcp:<name>', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir: realBuiltinDir,
+    electron: {app: {getLocale: () => 'zh_CN'}},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['file-mention.js']});
+
+  const wc = makeVmWebContents('https://gemini.google.com/app/chat-mcp-1');
+  t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+  const {document, MiniElement, MiniText, h} = createTestDomWithH();
+  document.createElementNS = (_ns, tag) => new MiniElement(tag);
+  class FakeNode {}
+  FakeNode.ELEMENT_NODE = 1;
+  FakeNode.TEXT_NODE = 3;
+  Object.setPrototypeOf(MiniElement.prototype, FakeNode.prototype);
+  Object.setPrototypeOf(MiniText.prototype, FakeNode.prototype);
+
+  const caretNode = new MiniText('用 @mcp:obs');
+  caretNode.isConnected = true;
+  const editor = h('div', {class: 'ql-editor', contenteditable: 'true'}, [caretNode]);
+  editor.focus = () => { document.activeElement = editor; };
+  editor.getBoundingClientRect = () => ({left: 100, top: 300, bottom: 320, width: 300, height: 24});
+  document.body.appendChild(h('rich-textarea', {}, [editor]));
+  document.activeElement = editor;
+
+  let activeRange = {
+    startContainer: caretNode,
+    startOffset: caretNode.textContent.length,
+    getClientRects: () => [{left: 100, top: 300, bottom: 320, width: 10, height: 20}],
+  };
+  let insertedTexts = [];
+  document.createRange = () => ({
+    start: 0,
+    end: 0,
+    setStart(_n, s) { this.start = s; },
+    setEnd(_n, e) { this.end = e; },
+    collapse() {},
+    deleteContents() {},
+    insertNode() {},
+  });
+  document.execCommand = (cmd, _ui, val) => {
+    if (cmd === 'insertText') {
+      insertedTexts.push(val);
+      return true;
+    }
+    return false;
+  };
+
+  Object.assign(wc._ctx, {
+    document,
+    Node: FakeNode,
+    location: {href: 'https://gemini.google.com/app/chat-mcp-1', pathname: '/app/chat-mcp-1'},
+    innerWidth: 1280,
+    innerHeight: 800,
+    setTimeout,
+    clearTimeout,
+    getSelection: () => ({
+      isCollapsed: true,
+      rangeCount: 1,
+      getRangeAt: () => activeRange,
+      removeAllRanges() {},
+      addRange() {},
+    }),
+    localStorage: {getItem: () => null, setItem() {}},
+    geminiLinuxFiles: {
+      async search({query}) {
+        if (/^mcp/i.test(query)) {
+          return {
+            ok: true,
+            mode: 'mcp',
+            scope: 'mcp',
+            folders: [],
+            mcpCount: 2,
+            files: [
+              {name: 'obscura', relPath: 'mcp:obscura', absPath: 'mcp:obscura', detail: 'stdio · obscura mcp --stealth --slim', type: 'mcp', isDir: false},
+              {name: 'memory', relPath: 'mcp:memory', absPath: 'mcp:memory', detail: 'built-in · cross-session memory', type: 'mcp', builtin: true, isDir: false},
+            ],
+          };
+        }
+        return {ok: true, mode: 'files', scope: 'none', folders: [], mcpCount: 2, files: []};
+      },
+    },
+  });
+
+  await mgr.injectIntoWebContents(wc);
+  for (const fn of [...(document._listeners.get('input') || [])]) fn({target: editor});
+  await new Promise(r => setTimeout(r, 30));
+
+  const popup = document.getElementById('gdu-file-mention-popup');
+  assert.equal(popup.style.display, 'flex', '@mcp:obs should open popup even with 0 attached folders');
+  const titleEl = popup.querySelector('.gdu-fm-title');
+  assert.match(titleEl.textContent, /MCP/);
+  const rows = popup.querySelectorAll('.gdu-fm-item');
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /obscura/);
+  assert.match(rows[0].textContent, /stdio · obscura mcp --stealth --slim/);
+
+  // Press Enter -> inserts "@mcp:obscura "
+  for (const fn of [...(document._listeners.get('keydown') || [])]) {
+    fn({key: 'Enter', preventDefault() {}, stopImmediatePropagation() {}});
+  }
+  assert.deepEqual(insertedTexts, ['@mcp:obscura ']);
+  assert.equal(popup.style.display, 'none');
+});

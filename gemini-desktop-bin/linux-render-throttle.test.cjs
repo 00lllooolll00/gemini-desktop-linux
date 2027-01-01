@@ -1137,3 +1137,93 @@ test('searchConnectedFiles parses :line / #Lline suffixes and boosts exact basen
   assert.equal(resBase.ok, true);
   assert.equal(resBase.files[0]?.name, 'linux.cjs');
 });
+
+test('searchConnectedFiles supports @mcp / @mcp:server local MCP discovery without attached folders and honors overrides', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-mcp-mention-home-'));
+  const tmpCfgHome = path.join(tmpHome, '.config');
+  const tmpDataHome = path.join(tmpHome, '.local', 'share');
+  const desktopCfgDir = path.join(tmpCfgHome, 'gemini-desktop');
+  const agCfgDir = path.join(tmpHome, '.gemini', 'config');
+  fs.mkdirSync(desktopCfgDir, {recursive: true});
+  fs.mkdirSync(agCfgDir, {recursive: true});
+  fs.mkdirSync(tmpDataHome, {recursive: true});
+  t.after(() => fs.rmSync(tmpHome, {recursive: true, force: true}));
+
+  fs.writeFileSync(path.join(desktopCfgDir, 'sandbox.json'), JSON.stringify({
+    useAntigravityMcp: true,
+  }));
+  fs.writeFileSync(path.join(agCfgDir, 'mcp_config.json'), JSON.stringify({
+    mcpServers: {
+      obscura: {
+        type: 'stdio',
+        command: '/home/tester/.local/bin/obscura',
+        args: ['mcp', '--stealth', '--slim'],
+      },
+      'chrome-devtools': {
+        command: 'npx',
+        args: ['-y', 'chrome-devtools-mcp@latest'],
+      },
+      'cua-driver': {
+        command: 'cua-driver',
+        args: ['mcp'],
+      },
+      'disabled-srv': {
+        command: 'disabled-bin',
+        disabled: true,
+      },
+      'remote-docs': {
+        serverUrl: 'https://docs.example.com/mcp',
+      },
+    },
+  }));
+  fs.writeFileSync(path.join(desktopCfgDir, 'mcp-overrides.json'), JSON.stringify({
+    mcpServers: {
+      'cua-driver': {toolPrefix: 'cua_'},
+      'remote-docs': {disabled: true},
+    },
+  }));
+
+  const linux = loadLinuxWithMockElectron(t, {
+    HOME: tmpHome,
+    XDG_CONFIG_HOME: tmpCfgHome,
+    XDG_DATA_HOME: tmpDataHome,
+  });
+
+  // 1. Bare 'mcp' with NO attached folders lists all enabled local MCP servers + built-in memory
+  const resAll = await linux.searchConnectedFiles({query: 'mcp'}, 'https://gemini.google.com/app', []);
+  assert.equal(resAll.ok, true);
+  assert.equal(resAll.mode, 'mcp');
+  assert.equal(resAll.scope, 'mcp');
+  const names = resAll.files.map(f => f.name);
+  assert.ok(names.includes('obscura'));
+  assert.ok(names.includes('chrome-devtools'));
+  assert.ok(names.includes('cua-driver'));
+  assert.ok(names.includes('memory'), 'built-in memory MCP should be included');
+  assert.ok(!names.includes('disabled-srv'), 'disabled server must be excluded');
+  assert.ok(!names.includes('remote-docs'), 'override-disabled server must be excluded');
+  const obscuraItem = resAll.files.find(f => f.name === 'obscura');
+  assert.equal(obscuraItem.type, 'mcp');
+  assert.equal(obscuraItem.relPath, 'mcp:obscura');
+  assert.match(obscuraItem.detail, /stdio · obscura mcp --stealth --slim/);
+  const cuaItem = resAll.files.find(f => f.name === 'cua-driver');
+  assert.match(cuaItem.detail, /prefix:cua_/);
+
+  // 2. Filtered 'mcp:obs' and 'mcp/dev' match cleanly
+  const resObs = await linux.searchConnectedFiles({query: 'mcp:obs'}, 'https://gemini.google.com/app', []);
+  assert.equal(resObs.ok, true);
+  assert.equal(resObs.mode, 'mcp');
+  assert.equal(resObs.files[0]?.name, 'obscura');
+
+  const resDev = await linux.searchConnectedFiles({query: 'mcp/dev'}, 'https://gemini.google.com/app', []);
+  assert.equal(resDev.ok, true);
+  assert.equal(resDev.files[0]?.name, 'chrome-devtools');
+
+  // 3. Non-mcp query with no attached folders still returns empty so native @ is untouched
+  const resNative = await linux.searchConnectedFiles({query: 'YouTube'}, 'https://gemini.google.com/app', []);
+  assert.equal(resNative.ok, true);
+  assert.equal(resNative.mode, 'files');
+  assert.equal(resNative.files.length, 0);
+  assert.equal(resNative.mcpCount, 4);
+});

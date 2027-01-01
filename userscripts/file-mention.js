@@ -1,9 +1,9 @@
-// @name @File Path Mentions
-// @name:zh-CN @文件/文件夹 路径引用
-// @name:zh-TW @檔案/資料夾 路徑引用
-// @description Type @ in the chat input to fuzzy-search files and folders in connected directories and insert path references (like AI coding agents).
-// @description:zh-CN 在输入框输入 @ 模糊搜索当前会话已选目录中的文件和文件夹并插入路径引用（类似 AI Agent 的 @file）。
-// @description:zh-TW 在輸入框輸入 @ 模糊搜尋目前對話已選目錄中的檔案與資料夾並插入路徑引用（類似 AI Agent 的 @file）。
+// @name @File & @mcp Mentions
+// @name:zh-CN @文件与 @mcp 引用指派
+// @name:zh-TW @檔案與 @mcp 引用指派
+// @description Type @ in the chat input to fuzzy-search files/folders in connected directories or type @mcp to pick and assign a local MCP server.
+// @description:zh-CN 在输入框输入 @ 模糊搜索当前会话已选目录中的文件/文件夹，或输入 @mcp 列出并直接指派本地已配置的 MCP 服务。
+// @description:zh-TW 在輸入框輸入 @ 模糊搜尋目前對話已選目錄中的檔案／資料夾，或輸入 @mcp 列出並直接指派本機已設定的 MCP 服務。
 // @target main
 
 const STYLE_ID = 'gdu-file-mention-style';
@@ -33,10 +33,25 @@ const I18N = {
     zh_TW: '引用檔案或資料夾',
     en: 'Reference files or folders',
   },
+  title_mcp: {
+    zh_CN: '指派本地 MCP 服务',
+    zh_TW: '指派本機 MCP 服務',
+    en: 'Assign local MCP server',
+  },
   kind_dir: {
     zh_CN: '文件夹',
     zh_TW: '資料夾',
     en: 'Folder',
+  },
+  kind_mcp: {
+    zh_CN: 'MCP',
+    zh_TW: 'MCP',
+    en: 'MCP',
+  },
+  kind_mcp_builtin: {
+    zh_CN: '内置 MCP',
+    zh_TW: '內建 MCP',
+    en: 'Built-in MCP',
   },
   scope_chat: {
     zh_CN: '当前对话 · $1 个目录',
@@ -47,6 +62,31 @@ const I18N = {
     zh_CN: '已挂载 · $1 个目录',
     zh_TW: '已掛載 · $1 個目錄',
     en: 'Mounted · $1 folder(s)',
+  },
+  scope_mcp: {
+    zh_CN: '$1 个本地 MCP',
+    zh_TW: '$1 個本機 MCP',
+    en: '$1 local MCP(s)',
+  },
+  switch_mcp: {
+    zh_CN: '@mcp ($1)',
+    zh_TW: '@mcp ($1)',
+    en: '@mcp ($1)',
+  },
+  switch_mcp_title: {
+    zh_CN: '切换到本地 MCP 服务列表 (@mcp:)',
+    zh_TW: '切換到本機 MCP 服務列表 (@mcp:)',
+    en: 'Switch to local MCP server list (@mcp:)',
+  },
+  switch_files: {
+    zh_CN: '文件',
+    zh_TW: '檔案',
+    en: 'Files',
+  },
+  switch_files_title: {
+    zh_CN: '返回文件/文件夹搜索 (@)',
+    zh_TW: '返回檔案／資料夾搜尋 (@)',
+    en: 'Back to file/folder search (@)',
   },
   refresh_title: {
     zh_CN: '刷新文件列表缓存',
@@ -62,6 +102,11 @@ const I18N = {
     zh_CN: '未找到匹配的文件或文件夹',
     zh_TW: '找不到符合的檔案或資料夾',
     en: 'No matching files or folders found',
+  },
+  empty_no_mcp: {
+    zh_CN: '未找到匹配的本地 MCP 服务',
+    zh_TW: '找不到符合的本機 MCP 服務',
+    en: 'No matching local MCP servers found',
   },
   bridge_unavailable: {
     zh_CN: '当前应用构建未启用文件检索桥接（请重新构建并重启 Gemini Desktop）。',
@@ -92,6 +137,11 @@ const I18N = {
     zh_CN: '↑↓ 选择 · Enter 插入 · Tab 进目录 · Esc 原生@',
     zh_TW: '↑↓ 選擇 · Enter 插入 · Tab 進目錄 · Esc 原生@',
     en: '↑↓ Select · Enter Insert · Tab Drill dir · Esc Native @',
+  },
+  hint_keys_mcp: {
+    zh_CN: '↑↓ 选择 · Enter 指派该 MCP · Esc 原生@',
+    zh_TW: '↑↓ 選擇 · Enter 指派該 MCP · Esc 原生@',
+    en: '↑↓ Select · Enter Assign MCP · Esc Native @',
   },
   switch_native: {
     zh_CN: '原生 @',
@@ -232,6 +282,13 @@ const CSS = `
 #${POPUP_ID}.gdu-dark .gdu-fm-icon-dir {
   color: #8ab4f8;
 }
+#${POPUP_ID} .gdu-fm-icon-mcp {
+  color: #7c3aed;
+  opacity: 0.94;
+}
+#${POPUP_ID}.gdu-dark .gdu-fm-icon-mcp {
+  color: #c4b5fd;
+}
 #${POPUP_ID} .gdu-fm-kind {
   font-size: 10.5px;
   flex-shrink: 0;
@@ -243,6 +300,14 @@ const CSS = `
 #${POPUP_ID}.gdu-dark .gdu-fm-kind {
   background: rgba(138, 180, 248, 0.16);
   color: #a8c7fa;
+}
+#${POPUP_ID} .gdu-fm-kind-mcp {
+  background: rgba(124, 58, 237, 0.12);
+  color: #6d28d9;
+}
+#${POPUP_ID}.gdu-dark .gdu-fm-kind-mcp {
+  background: rgba(196, 181, 253, 0.18);
+  color: #ddd6fe;
 }
 #${POPUP_ID} .gdu-fm-item:hover,
 #${POPUP_ID} .gdu-fm-item.gdu-active {
@@ -350,6 +415,8 @@ const state = {
   items: [],
   folders: [],
   scope: 'none',
+  mode: 'files',
+  mcpCount: 0,
   lineSuffix: '',
   activeIndex: 0,
   loading: false,
@@ -435,6 +502,9 @@ function getTriggerAtCaret(editor) {
 }
 
 function formatInsertion(item, {drillDir = false} = {}) {
+  if (item.type === 'mcp') {
+    return `@mcp:${item.name} `;
+  }
   let chosen;
   if (state.pathMode === 'absolute') {
     chosen = item.absPath;
@@ -454,16 +524,10 @@ function formatInsertion(item, {drillDir = false} = {}) {
   return `@${chosen}${suffix} `;
 }
 
-function insertSelectedItem(item, {drillDir = false} = {}) {
+function replaceTriggerText(insertion, {reEvaluate = false} = {}) {
   const editor = state.editor;
   const trig = state.trigger;
-  if (!editor || !trig || !item) {
-    closePopup();
-    return;
-  }
-  const isDir = item.isDir === true || item.type === 'dir';
-  const shouldDrill = Boolean(drillDir && isDir);
-  const insertion = formatInsertion(item, {drillDir: shouldDrill});
+  if (!editor || !trig) return false;
   try {
     editor.focus();
     const sel = window.getSelection();
@@ -488,14 +552,29 @@ function insertSelectedItem(item, {drillDir = false} = {}) {
         sel.addRange(after);
         editor.dispatchEvent(new InputEvent('input', {bubbles: true, data: insertion, inputType: 'insertText'}));
       }
+      if (reEvaluate) {
+        setTimeout(() => evaluateCaret(true), 0);
+      }
+      return true;
     }
   } catch (err) {
-    geminiUserscript.warn('Failed to insert file mention:', err);
+    geminiUserscript.warn('Failed to replace mention text:', err);
   }
-  if (shouldDrill) {
-    setTimeout(() => evaluateCaret(true), 0);
+  return false;
+}
+
+function insertSelectedItem(item, {drillDir = false} = {}) {
+  const editor = state.editor;
+  const trig = state.trigger;
+  if (!editor || !trig || !item) {
+    closePopup();
     return;
   }
+  const isDir = item.isDir === true || item.type === 'dir';
+  const shouldDrill = Boolean(drillDir && isDir);
+  const insertion = formatInsertion(item, {drillDir: shouldDrill});
+  replaceTriggerText(insertion, {reEvaluate: shouldDrill});
+  if (shouldDrill) return;
   closePopup(100);
 }
 
@@ -577,9 +656,12 @@ function appendHighlightedText(el, text, query) {
   }
 }
 
-function createEntryIcon(isDir) {
+function createEntryIcon(kind) {
   const wrap = document.createElement('span');
-  wrap.className = 'gdu-fm-icon ' + (isDir ? 'gdu-fm-icon-dir' : 'gdu-fm-icon-file');
+  const iconClass = kind === 'mcp'
+    ? 'gdu-fm-icon-mcp'
+    : (kind === 'dir' ? 'gdu-fm-icon-dir' : 'gdu-fm-icon-file');
+  wrap.className = 'gdu-fm-icon ' + iconClass;
   wrap.setAttribute('aria-hidden', 'true');
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -591,7 +673,9 @@ function createEntryIcon(isDir) {
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  if (isDir) {
+  if (kind === 'mcp') {
+    pathEl.setAttribute('d', 'M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z');
+  } else if (kind === 'dir') {
     pathEl.setAttribute('d', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z');
   } else {
     pathEl.setAttribute('d', 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z');
@@ -604,6 +688,15 @@ function createEntryIcon(isDir) {
   return wrap;
 }
 
+function getEffectiveHighlightQuery(rawQuery, isMcpItem) {
+  const q = String(rawQuery || '');
+  if (!isMcpItem) return q;
+  const m = /^mcp[:/](.*)$/i.exec(q.trim());
+  if (m) return m[1] || '';
+  if (/^mcp$/i.test(q.trim())) return '';
+  return q;
+}
+
 function renderPopup() {
   if (!state.open) {
     popupEl.style.display = 'none';
@@ -613,22 +706,56 @@ function renderPopup() {
   popupEl.style.display = 'flex';
   popupEl.textContent = '';
 
+  const isMcpMode = state.mode === 'mcp' || state.scope === 'mcp';
+
   const header = document.createElement('div');
   header.className = 'gdu-fm-header';
 
   const titleEl = document.createElement('span');
   titleEl.className = 'gdu-fm-title';
-  titleEl.textContent = t('title');
+  titleEl.textContent = isMcpMode ? t('title_mcp') : t('title');
   header.appendChild(titleEl);
 
   const metaEl = document.createElement('span');
   metaEl.className = 'gdu-fm-meta';
-  if (state.folders.length > 0) {
+  if (isMcpMode) {
     const scopeSpan = document.createElement('span');
-    scopeSpan.textContent = state.scope === 'chat'
-      ? t('scope_chat', state.folders.length)
-      : t('scope_mounted', state.folders.length);
+    scopeSpan.textContent = t('scope_mcp', state.mcpCount || state.items.filter(x => x.type === 'mcp').length);
     metaEl.appendChild(scopeSpan);
+    if (state.folders.length > 0) {
+      const filesBtn = document.createElement('button');
+      filesBtn.type = 'button';
+      filesBtn.className = 'gdu-fm-btn';
+      filesBtn.textContent = t('switch_files');
+      filesBtn.title = t('switch_files_title');
+      filesBtn.addEventListener('mousedown', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        replaceTriggerText('@', {reEvaluate: true});
+      });
+      metaEl.appendChild(filesBtn);
+    }
+  } else {
+    if (state.folders.length > 0) {
+      const scopeSpan = document.createElement('span');
+      scopeSpan.textContent = state.scope === 'chat'
+        ? t('scope_chat', state.folders.length)
+        : t('scope_mounted', state.folders.length);
+      metaEl.appendChild(scopeSpan);
+    }
+    if (state.mcpCount > 0) {
+      const mcpBtn = document.createElement('button');
+      mcpBtn.type = 'button';
+      mcpBtn.className = 'gdu-fm-btn';
+      mcpBtn.textContent = t('switch_mcp', state.mcpCount);
+      mcpBtn.title = t('switch_mcp_title');
+      mcpBtn.addEventListener('mousedown', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        replaceTriggerText('@mcp:', {reEvaluate: true});
+      });
+      metaEl.appendChild(mcpBtn);
+    }
   }
   const refreshBtn = document.createElement('button');
   refreshBtn.type = 'button';
@@ -657,7 +784,7 @@ function renderPopup() {
     empty.className = 'gdu-fm-empty';
     empty.textContent = t('loading');
     listEl.appendChild(empty);
-  } else if (state.folders.length === 0) {
+  } else if (!isMcpMode && state.folders.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'gdu-fm-empty';
     empty.textContent = t('empty_no_folders');
@@ -665,7 +792,7 @@ function renderPopup() {
   } else if (state.items.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'gdu-fm-empty';
-    empty.textContent = t('empty_no_matches');
+    empty.textContent = isMcpMode ? t('empty_no_mcp') : t('empty_no_matches');
     listEl.appendChild(empty);
   } else {
     state.items.forEach((item, idx) => {
@@ -675,34 +802,43 @@ function renderPopup() {
       row.setAttribute('aria-selected', idx === state.activeIndex ? 'true' : 'false');
       row.dataset.index = String(idx);
 
-      const isDir = item.isDir === true || item.type === 'dir';
-      row.appendChild(createEntryIcon(isDir));
+      const isMcp = item.type === 'mcp';
+      const isDir = !isMcp && (item.isDir === true || item.type === 'dir');
+      row.appendChild(createEntryIcon(isMcp ? 'mcp' : (isDir ? 'dir' : 'file')));
 
       const main = document.createElement('div');
       main.className = 'gdu-fm-main';
 
-      const activeQuery = state.trigger?.query || '';
+      const activeQuery = getEffectiveHighlightQuery(state.trigger?.query || '', isMcp);
       const nameEl = document.createElement('div');
       nameEl.className = 'gdu-fm-name';
-      appendHighlightedText(nameEl, isDir ? `${item.name}/` : item.name, activeQuery);
+      const displayName = isMcp ? item.name : (isDir ? `${item.name}/` : item.name);
+      appendHighlightedText(nameEl, displayName, activeQuery);
       main.appendChild(nameEl);
 
       const pathEl = document.createElement('div');
       pathEl.className = 'gdu-fm-path';
-      const displayPath = state.pathMode === 'absolute' ? item.absPath : item.relPath;
+      const displayPath = isMcp
+        ? (item.detail || item.relPath)
+        : (state.pathMode === 'absolute' ? item.absPath : item.relPath);
       appendHighlightedText(pathEl, displayPath, activeQuery);
       main.appendChild(pathEl);
 
       row.appendChild(main);
 
-      if (isDir) {
+      if (isMcp) {
+        const kindTag = document.createElement('span');
+        kindTag.className = 'gdu-fm-kind gdu-fm-kind-mcp';
+        kindTag.textContent = item.builtin ? t('kind_mcp_builtin') : t('kind_mcp');
+        row.appendChild(kindTag);
+      } else if (isDir) {
         const kindTag = document.createElement('span');
         kindTag.className = 'gdu-fm-kind';
         kindTag.textContent = t('kind_dir');
         row.appendChild(kindTag);
       }
 
-      if (state.folders.length > 1 && item.rootName) {
+      if (!isMcp && state.folders.length > 1 && item.rootName) {
         const rootTag = document.createElement('span');
         rootTag.className = 'gdu-fm-root';
         rootTag.textContent = item.rootName;
@@ -729,7 +865,7 @@ function renderPopup() {
   footer.className = 'gdu-fm-footer';
 
   const hintEl = document.createElement('span');
-  hintEl.textContent = t('hint_keys');
+  hintEl.textContent = isMcpMode ? t('hint_keys_mcp') : t('hint_keys');
   footer.appendChild(hintEl);
 
   const actionsEl = document.createElement('div');
@@ -747,18 +883,20 @@ function renderPopup() {
   });
   actionsEl.appendChild(nativeBtn);
 
-  const modeBtn = document.createElement('button');
-  modeBtn.type = 'button';
-  modeBtn.className = 'gdu-fm-btn';
-  modeBtn.textContent = t(`mode_${state.pathMode}`);
-  modeBtn.addEventListener('mousedown', ev => {
-    ev.preventDefault();
-    ev.stopPropagation();
-    state.pathMode = cyclePathMode(state.pathMode);
-    savePathMode(state.pathMode);
-    renderPopup();
-  });
-  actionsEl.appendChild(modeBtn);
+  if (!isMcpMode) {
+    const modeBtn = document.createElement('button');
+    modeBtn.type = 'button';
+    modeBtn.className = 'gdu-fm-btn';
+    modeBtn.textContent = t(`mode_${state.pathMode}`);
+    modeBtn.addEventListener('mousedown', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      state.pathMode = cyclePathMode(state.pathMode);
+      savePathMode(state.pathMode);
+      renderPopup();
+    });
+    actionsEl.appendChild(modeBtn);
+  }
 
   footer.appendChild(actionsEl);
   popupEl.appendChild(footer);
@@ -796,6 +934,8 @@ function closePopup(unsuppressDelayMs = 0, {preserveBypass = false} = {}) {
     state.bypassedTrigger = null;
   }
   state.items = [];
+  state.mode = 'files';
+  state.mcpCount = 0;
   state.lineSuffix = '';
   state.activeIndex = 0;
   state.loading = false;
@@ -831,10 +971,13 @@ async function triggerSearch(forceRefresh = false) {
     }
     state.folders = Array.isArray(res.folders) ? res.folders : [];
     state.scope = res.scope || 'none';
+    state.mode = res.mode || (state.scope === 'mcp' ? 'mcp' : 'files');
+    state.mcpCount = Number.isFinite(Number(res.mcpCount)) ? Number(res.mcpCount) : 0;
     state.lineSuffix = typeof res.lineSuffix === 'string'
       ? res.lineSuffix
       : splitQueryLineSuffix(state.trigger?.query || '').lineSuffix;
-    if (state.folders.length === 0) {
+    const isMcpMode = state.mode === 'mcp' || state.scope === 'mcp';
+    if (!isMcpMode && state.folders.length === 0) {
       closePopup(0);
       return;
     }
