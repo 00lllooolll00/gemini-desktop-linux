@@ -270,6 +270,20 @@ let autoShowTimer = null;
 let pendingNav = null; // {target, expiresAt}
 let trackedWins = new WeakSet();
 let trackedWcs = new WeakSet();
+const autoShowCleanups = [];
+
+function cleanupAutoShowObservers() {
+  clearAutoShowTimer();
+  while (autoShowCleanups.length > 0) {
+    const fn = autoShowCleanups.pop();
+    try { fn(); } catch {}
+  }
+}
+
+function latchAutoShowDone() {
+  autoTriggeredThisSession = true;
+  cleanupAutoShowObservers();
+}
 
 function currentLocale() {
   try { return hooks?.resolveLocale?.() || 'en'; } catch { return 'en'; }
@@ -389,6 +403,17 @@ function registerOverlayIpc() {
   });
 }
 
+function focusWebContentsIfWindowFocused(win, wc) {
+  if (!win || win.isDestroyed?.()) return false;
+  if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
+  if (typeof win.isMinimized === 'function' && win.isMinimized()) return false;
+  if (typeof win.isFocused === 'function' && !win.isFocused()) return false;
+  if (!wc || wc.isDestroyed?.()) return false;
+  if (typeof wc.isFocused === 'function' && wc.isFocused()) return false;
+  wc.focus?.();
+  return true;
+}
+
 function open(explicitWin, options = {}) {
   const win = getTargetWindow(explicitWin);
   if (!win || !win.contentView) return false;
@@ -402,11 +427,11 @@ function open(explicitWin, options = {}) {
       win.contentView.addChildView(activeView);
     } catch {}
     syncBounds();
-    try { activeView.webContents.focus?.(); } catch {}
+    try { focusWebContentsIfWindowFocused(win, activeView.webContents); } catch {}
     return true;
   }
 
-  close();
+  close({skipFocus: true});
   const {WebContentsView} = require('electron');
   const view = new WebContentsView({
     webPreferences: {
@@ -445,14 +470,14 @@ function open(explicitWin, options = {}) {
       }
     });
     view.webContents.loadURL('app://bundle/src/whats_new/whats_new.html');
-    view.webContents.focus?.();
+    focusWebContentsIfWindowFocused(win, view.webContents);
   } catch {
     close();
     return false;
   }
 
   // Record seen version immediately once displayed so unexpected exits never loop popups.
-  autoTriggeredThisSession = true;
+  latchAutoShowDone();
   markSeen();
   return true;
 }
@@ -481,7 +506,7 @@ function close(options = {}) {
   if (!options.skipFocus) {
     try {
       const mainWc = hooks?.findMainWebContents?.();
-      if (mainWc && !mainWc.isDestroyed?.()) mainWc.focus?.();
+      focusWebContentsIfWindowFocused(win, mainWc);
     } catch {}
   }
 }
@@ -493,7 +518,7 @@ function maybeAutoShow(explicitWin) {
   const curKey = resolveCurrentReleaseKey();
   const mode = shouldAutoShow({currentVersion: curKey, state: readState()});
   if (!mode) {
-    autoTriggeredThisSession = true;
+    latchAutoShowDone();
     return;
   }
   if (!isWindowReadyForAutoShow(win)) return;
@@ -506,16 +531,17 @@ function maybeAutoShow(explicitWin) {
     if (!liveWin || !isWindowReadyForAutoShow(liveWin)) return;
     const freshMode = shouldAutoShow({currentVersion: resolveCurrentReleaseKey(), state: readState()});
     if (!freshMode) {
-      autoTriggeredThisSession = true;
+      latchAutoShowDone();
       return;
     }
-    autoTriggeredThisSession = true;
+    latchAutoShowDone();
     open(liveWin, {mode: freshMode, source: 'auto'});
   }, AUTO_SHOW_SETTLE_MS);
   autoShowTimer.unref?.();
 }
 
 function observeChildViews(win) {
+  if (autoTriggeredThisSession) return;
   const children = Array.isArray(win?.contentView?.children) ? win.contentView.children : [];
   for (const view of children) {
     if (!view || view === activeView) continue;
@@ -525,25 +551,58 @@ function observeChildViews(win) {
     const onNav = () => maybeAutoShow(win);
     wc.on?.('did-finish-load', onNav);
     wc.on?.('did-navigate-in-page', onNav);
+    autoShowCleanups.push(() => {
+      if (!wc.isDestroyed?.()) {
+        try { wc.removeListener?.('did-finish-load', onNav); } catch {}
+        try { wc.removeListener?.('did-navigate-in-page', onNav); } catch {}
+      }
+    });
   }
 }
 
 function trackMainWindow(win) {
-  if (!win || win.isDestroyed?.() || trackedWins.has(win)) return;
+  if (autoTriggeredThisSession || !win || win.isDestroyed?.() || trackedWins.has(win)) return;
   trackedWins.add(win);
   const check = () => {
+    if (autoTriggeredThisSession) return;
     observeChildViews(win);
     maybeAutoShow(win);
   };
   win.on?.('show', check);
+  autoShowCleanups.push(() => {
+    if (!win.isDestroyed?.()) {
+      try { win.removeListener?.('show', check); } catch {}
+    }
+  });
   if (win.contentView && typeof win.contentView.addChildView === 'function' && !win.contentView.__linuxWhatsNewWrapped) {
-    const origAdd = win.contentView.addChildView.bind(win.contentView);
-    win.contentView.__linuxWhatsNewWrapped = true;
-    win.contentView.addChildView = (...args) => {
-      const res = origAdd(...args);
-      setTimeout(check, 50).unref?.();
+    const contentView = win.contentView;
+    const origAdd = contentView.addChildView;
+    const boundOrigAdd = origAdd.bind(contentView);
+    let pendingAddTimer = null;
+    const wrappedAdd = (...args) => {
+      const res = boundOrigAdd(...args);
+      if (!autoTriggeredThisSession) {
+        if (pendingAddTimer !== null) clearTimeout(pendingAddTimer);
+        pendingAddTimer = setTimeout(() => {
+          pendingAddTimer = null;
+          check();
+        }, 50);
+        pendingAddTimer.unref?.();
+      }
       return res;
     };
+    contentView.__linuxWhatsNewWrapped = true;
+    contentView.addChildView = wrappedAdd;
+    autoShowCleanups.push(() => {
+      if (pendingAddTimer !== null) {
+        clearTimeout(pendingAddTimer);
+        pendingAddTimer = null;
+      }
+      if (contentView.addChildView === wrappedAdd) {
+        contentView.addChildView = origAdd;
+      }
+      delete contentView.__linuxWhatsNewWrapped;
+    });
   }
   check();
 }
@@ -555,8 +614,11 @@ function init(nextHooks) {
 }
 
 function stop() {
+  cleanupAutoShowObservers();
   close({skipFocus: true});
   autoTriggeredThisSession = false;
+  trackedWins = new WeakSet();
+  trackedWcs = new WeakSet();
   hooks = null;
 }
 
@@ -624,4 +686,5 @@ module.exports = {
   buildLocalizedPayload,
   loadReleaseNotes,
   defaultStateFile,
+  focusWebContentsIfWindowFocused,
 };

@@ -360,7 +360,7 @@ test('UI zoom factor normalizes, persists, and respects GEMINI_ZOOM_FACTOR', t =
   assert.equal(linuxEnv.getUiZoomState().envForced, true);
 });
 
-test('MCP image preview bridge validates paths, rejects symlinks/traversal, and lists/reads chat images', t => {
+test('MCP image preview bridge validates paths, rejects symlinks/traversal, and lists/reads chat images', async t => {
   const fs = require('node:fs');
   const os = require('node:os');
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-mcp-img-test-'));
@@ -389,9 +389,9 @@ test('MCP image preview bridge validates paths, rejects symlinks/traversal, and 
   }));
 
   // Reject path traversal, bad extension, and symlink
-  assert.equal(linux.readMcpImage('../secret.png').ok, false);
-  assert.equal(linux.readMcpImage('index.json').ok, false);
-  assert.equal(linux.readMcpImage(symlinkName).ok, false);
+  assert.equal((await linux.readMcpImage('../secret.png')).ok, false);
+  assert.equal((await linux.readMcpImage('index.json')).ok, false);
+  assert.equal((await linux.readMcpImage(symlinkName)).ok, false);
 
   // List filters by chatId (handling c_ prefix) and excludes symlinks / missing files
   const listed = linux.listMcpImages({}, 'https://gemini.google.com/app/abc123');
@@ -400,8 +400,8 @@ test('MCP image preview bridge validates paths, rejects symlinks/traversal, and 
   assert.equal(listed.images[0].fileName, validName);
   assert.equal(listed.images[0].server, 'matlab');
 
-  // Read returns Uint8Array bytes
-  const readRes = linux.readMcpImage(validName);
+  // Read returns Uint8Array bytes asynchronously
+  const readRes = await linux.readMcpImage(validName);
   assert.equal(readRes.ok, true);
   assert.equal(readRes.mimeType, 'image/png');
   assert.ok(readRes.bytes instanceof Uint8Array);

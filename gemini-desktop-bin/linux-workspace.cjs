@@ -145,6 +145,13 @@ function createWorkspaceManager(deps = {}) {
   const fileIndexCache = new Map(); // root -> { ts, files, truncated, engine }
   const fileIndexInFlight = new Map(); // root -> Promise
   const fzfPayloadCache = new WeakMap();
+  const fileIndexCacheTtlMs = Number.isFinite(deps.fileIndexCacheTtlMs) && deps.fileIndexCacheTtlMs > 0
+    ? deps.fileIndexCacheTtlMs
+    : FILE_SEARCH_CACHE_TTL_MS;
+  const fileIndexPruneGraceMs = Number.isFinite(deps.fileIndexPruneGraceMs) && deps.fileIndexPruneGraceMs >= 0
+    ? deps.fileIndexPruneGraceMs
+    : 1_000;
+  let fileIndexPruneTimer = null;
 
   let rgPathCache = null;
   let fdPathCache = null;
@@ -505,9 +512,38 @@ function createWorkspaceManager(deps = {}) {
     return indexRootFolderFallback(rootDir);
   }
 
+  function clearFileIndexPruneTimer() {
+    if (fileIndexPruneTimer !== null) {
+      clearTimeout(fileIndexPruneTimer);
+      fileIndexPruneTimer = null;
+    }
+  }
+
+  function scheduleFileIndexCachePrune(now = Date.now()) {
+    clearFileIndexPruneTimer();
+    if (fileIndexCache.size === 0) return;
+    let earliestExpireAt = Infinity;
+    for (const record of fileIndexCache.values()) {
+      const ts = Number.isFinite(record?.ts) ? record.ts : now;
+      const expireAt = ts + fileIndexCacheTtlMs;
+      if (expireAt < earliestExpireAt) earliestExpireAt = expireAt;
+    }
+    if (!Number.isFinite(earliestExpireAt)) return;
+    const delay = Math.max(0, earliestExpireAt - now) + fileIndexPruneGraceMs;
+    fileIndexPruneTimer = setTimeout(() => {
+      fileIndexPruneTimer = null;
+      const curNow = Date.now();
+      pruneFileIndexCache(curNow);
+      if (fileIndexCache.size > 0) {
+        scheduleFileIndexCachePrune(curNow);
+      }
+    }, delay);
+    fileIndexPruneTimer.unref?.();
+  }
+
   function pruneFileIndexCache(now = Date.now()) {
     for (const [root, record] of fileIndexCache) {
-      if (!record || now - record.ts >= FILE_SEARCH_CACHE_TTL_MS) {
+      if (!record || now - record.ts >= fileIndexCacheTtlMs) {
         if (record) fzfPayloadCache.delete(record);
         fileIndexCache.delete(root);
       }
@@ -519,15 +555,19 @@ function createWorkspaceManager(deps = {}) {
       if (oldestRecord) fzfPayloadCache.delete(oldestRecord);
       fileIndexCache.delete(oldestKey);
     }
+    if (fileIndexCache.size === 0) {
+      clearFileIndexPruneTimer();
+    }
   }
 
   async function indexRootFolder(rootDir, forceRefresh = false) {
     const now = Date.now();
     pruneFileIndexCache(now);
     const cached = fileIndexCache.get(rootDir);
-    if (!forceRefresh && cached && now - cached.ts < FILE_SEARCH_CACHE_TTL_MS) {
+    if (!forceRefresh && cached && now - cached.ts < fileIndexCacheTtlMs) {
       fileIndexCache.delete(rootDir);
       fileIndexCache.set(rootDir, cached);
+      scheduleFileIndexCachePrune(now);
       return cached;
     }
     if (!forceRefresh && fileIndexInFlight.has(rootDir)) {
@@ -541,7 +581,9 @@ function createWorkspaceManager(deps = {}) {
         }
         fileIndexCache.delete(rootDir);
         fileIndexCache.set(rootDir, record);
-        pruneFileIndexCache(Date.now());
+        const finishedNow = Date.now();
+        pruneFileIndexCache(finishedNow);
+        scheduleFileIndexCachePrune(finishedNow);
         return record;
       })
       .finally(() => {
@@ -1075,13 +1117,13 @@ function createWorkspaceManager(deps = {}) {
     };
   }
 
-  function readMcpImage(fileName, customBaseDir) {
+  async function readMcpImage(fileName, customBaseDir) {
     const resolved = resolveSafeMcpImagePath(fileName, customBaseDir);
     if (!resolved.ok) {
       return {ok: false, error: resolved.error};
     }
     try {
-      const buf = fs.readFileSync(resolved.filePath);
+      const buf = await fs.promises.readFile(resolved.filePath);
       if (buf.length === 0 || buf.length > MCP_IMAGE_MAX_BYTES) {
         return {ok: false, error: 'invalid_size'};
       }
@@ -1141,7 +1183,29 @@ function createWorkspaceManager(deps = {}) {
   const draftNavLastChatId = new Map();
   const pendingDraftFolders = new Map();
   const pendingVirtualGroups = new Map();
+  const trackedDraftWebContents = new WeakSet();
   let draftFolderController = null;
+
+  function trackDraftWebContents(wc) {
+    if (!wc || typeof wc !== 'object' || wc.id === undefined || wc.id === null) return;
+    if (typeof wc.once !== 'function' || trackedDraftWebContents.has(wc)) return;
+    trackedDraftWebContents.add(wc);
+    const wcId = wc.id;
+    wc.once('destroyed', () => {
+      resetDraftDefaultFolder(wcId, true);
+    });
+  }
+
+  function trackDraftWebContentsById(webContentsId) {
+    if (webContentsId === undefined || webContentsId === null) return;
+    if (typeof webContents?.fromId !== 'function') return;
+    try {
+      const wc = webContents.fromId(webContentsId);
+      if (wc && !wc.isDestroyed?.()) {
+        trackDraftWebContents(wc);
+      }
+    } catch {}
+  }
 
   function registerDraftFolderController(fn) {
     if (typeof fn === 'function') {
@@ -1237,6 +1301,7 @@ function createWorkspaceManager(deps = {}) {
     });
     pendingVirtualGroups.delete(webContentsId);
     draftDefaultFolderCustomized.delete(webContentsId);
+    trackDraftWebContentsById(webContentsId);
     return {ok: true, folderPath: resolved};
   }
 
@@ -1263,6 +1328,7 @@ function createWorkspaceManager(deps = {}) {
     });
     pendingDraftFolders.delete(webContentsId);
     draftDefaultFolderCustomized.delete(webContentsId);
+    trackDraftWebContentsById(webContentsId);
     return {ok: true, groupId: vf.id, groupName: vf.name};
   }
 
@@ -1270,6 +1336,7 @@ function createWorkspaceManager(deps = {}) {
     if (!wc || wc.isDestroyed?.()) {
       return {ok: false, error: 'webcontents_unavailable'};
     }
+    trackDraftWebContents(wc);
     const res = setPendingDraftVirtualGroup(wc.id, groupId, opts);
     if (!res.ok || res.cleared) return res;
 
@@ -1376,6 +1443,7 @@ function createWorkspaceManager(deps = {}) {
     if (!wc || wc.isDestroyed?.()) {
       return {ok: false, error: 'webcontents_unavailable'};
     }
+    trackDraftWebContents(wc);
     const res = setPendingDraftFolder(wc.id, folderPath);
     if (!res.ok) return res;
 
@@ -1418,6 +1486,7 @@ function createWorkspaceManager(deps = {}) {
       draftDefaultFolderCustomized.add(webContentsId);
       pendingDraftFolders.delete(webContentsId);
       pendingVirtualGroups.delete(webContentsId);
+      trackDraftWebContentsById(webContentsId);
     }
   }
 
@@ -1437,6 +1506,7 @@ function createWorkspaceManager(deps = {}) {
     const norm = normalizeTrackedChatId(chatId);
     if (norm) {
       draftNavLastChatId.set(webContentsId, norm);
+      trackDraftWebContentsById(webContentsId);
       bindPendingVirtualGroupToChat(webContentsId, norm, opts);
     }
   }
@@ -1448,6 +1518,7 @@ function createWorkspaceManager(deps = {}) {
     const nextChat = normalizeTrackedChatId(extractChatIdFromUrl(rawUrl));
     const prevChat = draftNavLastChatId.get(webContentsId) || '';
     draftNavLastChatId.set(webContentsId, nextChat);
+    trackDraftWebContentsById(webContentsId);
 
     if (nextChat) {
       if (nextChat !== prevChat) {
@@ -1870,9 +1941,14 @@ function createWorkspaceManager(deps = {}) {
     _fileIndexCache: fileIndexCache,
     _fzfPayloadCache: fzfPayloadCache,
     _pruneFileIndexCache: pruneFileIndexCache,
+    _scheduleFileIndexCachePrune: scheduleFileIndexCachePrune,
     _indexRootFolder: indexRootFolder,
     _getCachedFzfSingleBuffer: getCachedFzfSingleBuffer,
     _FILE_SEARCH_MAX_CACHED_ROOTS: FILE_SEARCH_MAX_CACHED_ROOTS,
+    _draftDefaultFolderCustomized: draftDefaultFolderCustomized,
+    _draftNavLastChatId: draftNavLastChatId,
+    _pendingDraftFolders: pendingDraftFolders,
+    _pendingVirtualGroups: pendingVirtualGroups,
   };
 }
 

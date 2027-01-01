@@ -10,9 +10,19 @@ const BTW_MAX_WIDTH = 720;
 const BTW_MIN_MAIN_WIDTH = 380;
 const BTW_MAX_RATIO = 0.56;
 const BTW_WIDTH_PRESETS = [360, 460, 580];
-const BTW_IDLE_DESTROY_MS = 10 * 60 * 1000;
+const BTW_IDLE_DESTROY_MS = 5 * 60 * 1000;
+const BTW_MIN_IDLE_DESTROY_MS = 30 * 1000;
+const BTW_PURGE_MEMORY_DELAY_MS = 5 * 1000;
 const MAX_BTW_CONTEXT_CHARS = 14_000;
 const MAX_BTW_QUESTION_CHARS = 8_000;
+
+function resolveBtwIdleDestroyMs(env = process.env) {
+  const raw = String(env?.GEMINI_BTW_IDLE_DESTROY_MS ?? '').trim();
+  if (!/^\d+$/.test(raw)) return BTW_IDLE_DESTROY_MS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return BTW_IDLE_DESTROY_MS;
+  return Math.max(BTW_MIN_IDLE_DESTROY_MS, parsed);
+}
 
 const BTW_MESSAGES = {
   en: {
@@ -670,7 +680,10 @@ function createBtwManager(deps = {}) {
   const getMainWindow = deps.getMainWindow;
   const findMainWebContents = deps.findMainWebContents;
   const resolveLocale = typeof deps.resolveLocale === 'function' ? deps.resolveLocale : () => 'en';
-  const idleDestroyMs = Number.isFinite(deps.idleDestroyMs) ? deps.idleDestroyMs : BTW_IDLE_DESTROY_MS;
+  const idleDestroyMs = Number.isFinite(deps.idleDestroyMs)
+    ? deps.idleDestroyMs
+    : resolveBtwIdleDestroyMs(deps.env || process.env);
+  const purgeDelayMs = Number.isFinite(deps.purgeDelayMs) ? deps.purgeDelayMs : BTW_PURGE_MEMORY_DELAY_MS;
   const preloadPath = deps.preloadPath || path.join(__dirname, 'preload.js');
 
   const btwWebContentsSet = new WeakSet();
@@ -681,11 +694,15 @@ function createBtwManager(deps = {}) {
   let hostRelayout = null;
   let hostTopBarHeight = () => 36;
   let hostResizeHandler = null;
+  let hostHideHandler = null;
+  let hostShowHandler = null;
   let hostClosedHandler = null;
+  let hostHidden = false;
 
   let btwView = null;
   let attachedWin = null;
   let idleTimer = null;
+  let purgeTimer = null;
   let pendingQueue = Promise.resolve();
 
   let persistedConfig = null;
@@ -849,6 +866,13 @@ function createBtwManager(deps = {}) {
     }
   }
 
+  function clearPurgeTimer() {
+    if (purgeTimer !== null) {
+      clearTimeout(purgeTimer);
+      purgeTimer = null;
+    }
+  }
+
   function clearIdleTimer() {
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
@@ -856,12 +880,33 @@ function createBtwManager(deps = {}) {
     }
   }
 
+  function clearSleepTimers() {
+    clearPurgeTimer();
+    clearIdleTimer();
+  }
+
+  function schedulePurgeMemory() {
+    clearPurgeTimer();
+    if (!btwView || btwView.webContents?.isDestroyed?.() || purgeDelayMs < 0) return;
+    const targetView = btwView;
+    purgeTimer = setTimeout(() => {
+      purgeTimer = null;
+      if (btwView !== targetView || !targetView || targetView.webContents?.isDestroyed?.()) return;
+      if (!state.open || hostHidden) {
+        try { targetView.webContents.send?.('gemini:purge-memory'); } catch {}
+      }
+    }, purgeDelayMs);
+    purgeTimer.unref?.();
+  }
+
   function scheduleIdleDestroy() {
     clearIdleTimer();
-    if (!btwView || idleDestroyMs <= 0) return;
+    if (!btwView || btwView.webContents?.isDestroyed?.() || idleDestroyMs <= 0) return;
+    const targetView = btwView;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (!state.open) {
+      if (btwView !== targetView) return;
+      if (!state.open || hostHidden) {
         destroyView();
       }
     }, idleDestroyMs);
@@ -910,26 +955,71 @@ function createBtwManager(deps = {}) {
     syncBounds();
   }
 
+  function detachHostListeners(win) {
+    if (win && !win.isDestroyed?.()) {
+      if (hostResizeHandler) try { win.removeListener?.('resize', hostResizeHandler); } catch {}
+      if (hostHideHandler) try { win.removeListener?.('hide', hostHideHandler); } catch {}
+      if (hostShowHandler) try { win.removeListener?.('show', hostShowHandler); } catch {}
+      if (hostClosedHandler) try { win.removeListener?.('closed', hostClosedHandler); } catch {}
+    }
+    hostResizeHandler = null;
+    hostHideHandler = null;
+    hostShowHandler = null;
+    hostClosedHandler = null;
+  }
+
+  function unregisterHost() {
+    clearSleepTimers();
+    detachHostListeners(hostWin);
+    hostWin = null;
+    hostRelayout = null;
+    hostHidden = false;
+  }
+
   function registerHost(win, relayoutFn, getTopBarHeightFn) {
     if (!win || win.isDestroyed?.()) return;
     const sameWin = hostWin === win;
-    if (hostWin && !sameWin && !hostWin.isDestroyed?.()) {
-      if (hostResizeHandler) try { hostWin.removeListener?.('resize', hostResizeHandler); } catch {}
-      if (hostClosedHandler) try { hostWin.removeListener?.('closed', hostClosedHandler); } catch {}
+    if (hostWin && !sameWin) {
+      detachHostListeners(hostWin);
     }
     hostWin = win;
     if (typeof relayoutFn === 'function') hostRelayout = relayoutFn;
     if (typeof getTopBarHeightFn === 'function') hostTopBarHeight = getTopBarHeightFn;
     if (!sameWin) {
+      hostHidden = typeof win.isVisible === 'function' ? !win.isVisible() : false;
       hostResizeHandler = () => syncBounds();
+      hostHideHandler = () => {
+        if (hostWin !== win) return;
+        hostHidden = true;
+        if (btwView && !btwView.webContents?.isDestroyed?.()) {
+          if (state.open || purgeTimer === null) {
+            schedulePurgeMemory();
+          }
+          if (state.open || idleTimer === null) {
+            scheduleIdleDestroy();
+          }
+        }
+      };
+      hostShowHandler = () => {
+        if (hostWin !== win) return;
+        hostHidden = false;
+        if (state.open) {
+          clearSleepTimers();
+          syncBounds();
+        }
+      };
       hostClosedHandler = () => {
         if (hostWin === win) {
-          destroyView();
+          detachHostListeners(win);
           hostWin = null;
           hostRelayout = null;
+          hostHidden = false;
+          destroyView();
         }
       };
       win.on?.('resize', hostResizeHandler);
+      win.on?.('hide', hostHideHandler);
+      win.on?.('show', hostShowHandler);
       win.on?.('closed', hostClosedHandler);
     }
     if (state.open) syncBounds();
@@ -1035,6 +1125,7 @@ function createBtwManager(deps = {}) {
     });
     wc.once?.('destroyed', () => {
       if (btwView === view) {
+        clearSleepTimers();
         btwView = null;
         attachedWin = null;
         state.open = false;
@@ -1084,7 +1175,7 @@ function createBtwManager(deps = {}) {
   }
 
   function destroyView() {
-    clearIdleTimer();
+    clearSleepTimers();
     const view = btwView;
     detachViewFromHost();
     btwView = null;
@@ -1117,7 +1208,7 @@ function createBtwManager(deps = {}) {
 
   function open(opts = {}) {
     loadConfig();
-    clearIdleTimer();
+    clearSleepTimers();
     const mainWc = (() => {
       try { return findMainWebContents?.() || null; } catch { return null; }
     })();
@@ -1169,6 +1260,7 @@ function createBtwManager(deps = {}) {
     detachViewFromHost();
     relayoutAll();
     broadcastState();
+    schedulePurgeMemory();
     scheduleIdleDestroy();
     if (opts.focusMain !== false) {
       try { findMainWebContents?.()?.focus?.(); } catch {}
@@ -1182,7 +1274,7 @@ function createBtwManager(deps = {}) {
 
   async function reset(opts = {}) {
     loadConfig();
-    clearIdleTimer();
+    clearSleepTimers();
     const mainWc = (() => {
       try { return findMainWebContents?.() || null; } catch { return null; }
     })();
@@ -1321,6 +1413,7 @@ function createBtwManager(deps = {}) {
     markInternalBtwWebContents,
     isInternalBtwWebContents,
     registerHost,
+    unregisterHost,
     getDrawerWidth,
     syncBounds,
     getState,
@@ -1343,7 +1436,10 @@ module.exports = {
   BTW_MAX_RATIO,
   BTW_WIDTH_PRESETS,
   BTW_IDLE_DESTROY_MS,
+  BTW_MIN_IDLE_DESTROY_MS,
+  BTW_PURGE_MEMORY_DELAY_MS,
   MAX_BTW_CONTEXT_CHARS,
+  resolveBtwIdleDestroyMs,
   clampBtwWidth,
   computeBtwMaxWidth,
   computeBtwDrawerWidth,

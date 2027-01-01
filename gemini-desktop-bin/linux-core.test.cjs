@@ -1734,7 +1734,7 @@ test('linux-btw.cjs manages split-pane drawer, temp-chat prompt formatting, idle
   assert.equal(btwMgr.getState().viewAlive, false);
 });
 
-test('linux-patches.json authorizes internal btwView for linux:btw-* IPC while preserving uo(ev) origin/frame checks and forwarding cycleWidth', () => {
+test('linux-patches.json authorizes internal btwView for linux:btw-* IPC while preserving fo(ev) origin/frame checks and forwarding cycleWidth', () => {
   const patches = JSON.parse(fs.readFileSync(path.join(__dirname, 'linux-patches.json'), 'utf8'));
   const ipcRule = patches.find(p => p.id === 'linux-open-settings-ipc');
   assert.ok(ipcRule && typeof ipcRule.fix === 'string', 'linux-open-settings-ipc rule must exist');
@@ -1754,10 +1754,14 @@ test('linux-patches.json authorizes internal btwView for linux:btw-* IPC while p
     const snippet = ipcRule.fix.slice(idx, idx + 240);
     assert.match(
       snippet,
-      /!B\(ev, J\)\s*&&\s*!require\("\.\/linux\.cjs"\)\.isInternalBtwWebContents\(ev\.sender\)\)\s*\|\|\s*!uo\(ev\)/,
-      `${ch} must authorize main view OR internal btwView while still enforcing uo(ev)`
+      /!B\(ev, J\)\s*&&\s*!require\("\.\/linux\.cjs"\)\.isInternalBtwWebContents\(ev\.sender\)\)\s*\|\|\s*!fo\(ev\)/,
+      `${ch} must authorize main view OR internal btwView while still enforcing fo(ev)`
     );
   }
+
+  const focusMainRule = patches.find(p => p.id === 'linux-focus-main-view-only-when-focused');
+  assert.ok(focusMainRule, 'missing linux-focus-main-view-only-when-focused');
+  assert.match(focusMainRule.fix, /focusWebContentsIfWindowFocused\(\$WIN, \$VIEW\)/);
 
   const preloadRule = patches.find(p => p.id === 'linux-preload-early-userscripts');
   assert.ok(preloadRule && typeof preloadRule.fix === 'string', 'linux-preload-early-userscripts rule must exist');
@@ -1914,4 +1918,1150 @@ test('linux-btw.cjs width cycling produces distinct effective widths across narr
   assert.match(script, /window\.__gduBtwState/);
   assert.match(script, /cycleWidth:\s*true/);
   assert.match(script, /@media\s*\(max-width:\s*430px\)/);
+});
+
+function createFakeCommandLine(initialSwitches = {}) {
+  const switches = new Map(Object.entries(initialSwitches).map(([k, v]) => [k, String(v)]));
+  const appended = [];
+  return {
+    switches,
+    appended,
+    hasSwitch(name) {
+      return switches.has(name);
+    },
+    getSwitchValue(name) {
+      return switches.get(name) || '';
+    },
+    appendSwitch(name, value = '') {
+      const strVal = value === undefined ? '' : String(value);
+      switches.set(name, strVal);
+      appended.push([name, strVal]);
+    },
+  };
+}
+
+test('applyMemoryCommandLineSwitches injects defaults on startup without overriding custom switches', t => {
+  const cmdLine = createFakeCommandLine({'enable-features': 'WaylandWindowDecorations'});
+  loadLinuxWithMocks(t, {
+    extraEnv: {
+      GEMINI_DISABLE_V8_MEM_FLAGS: undefined,
+      GEMINI_MAX_OLD_SPACE_SIZE: undefined,
+    },
+    electronOverrides: {
+      app: {commandLine: cmdLine},
+    },
+  });
+
+  assert.equal(cmdLine.getSwitchValue('num-raster-threads'), '2');
+  assert.equal(cmdLine.getSwitchValue('disk-cache-size'), '104857600');
+  assert.equal(cmdLine.getSwitchValue('media-cache-size'), '33554432');
+  assert.equal(cmdLine.getSwitchValue('js-flags'), '--max-old-space-size=512');
+  assert.deepEqual(
+    cmdLine.getSwitchValue('disable-features').split(','),
+    ['BackForwardCache', 'MediaRouter', 'Translate', 'CalculateNativeWinOcclusion']
+  );
+
+  // User-supplied switches must never be overwritten
+  const customCmdLine = createFakeCommandLine({
+    'num-raster-threads': '4',
+    'disk-cache-size': '52428800',
+    'media-cache-size': '8388608',
+    'js-flags': '--expose-gc',
+    'enable-features': 'BackForwardCache:level/all,Translate',
+    'disable-features': 'MediaRouter,CustomDisabledFeature',
+  });
+  const {linux} = loadLinuxWithMocks(t);
+  const applied = linux.applyMemoryCommandLineSwitches(customCmdLine, {});
+
+  assert.equal(applied['num-raster-threads'], undefined);
+  assert.equal(applied['disk-cache-size'], undefined);
+  assert.equal(applied['media-cache-size'], undefined);
+  assert.equal(applied['js-flags'], undefined);
+  assert.equal(customCmdLine.getSwitchValue('num-raster-threads'), '4');
+  assert.equal(customCmdLine.getSwitchValue('disk-cache-size'), '52428800');
+  assert.equal(customCmdLine.getSwitchValue('media-cache-size'), '8388608');
+  assert.equal(customCmdLine.getSwitchValue('js-flags'), '--expose-gc');
+  assert.deepEqual(
+    customCmdLine.getSwitchValue('disable-features').split(','),
+    ['MediaRouter', 'CustomDisabledFeature', 'CalculateNativeWinOcclusion']
+  );
+
+  // Duplicate entries in existing disable-features must not suppress appending missing defaults
+  const dupCmdLine = createFakeCommandLine({
+    'enable-features': 'BackForwardCache,Translate',
+    'disable-features': 'MediaRouter,MediaRouter,MediaRouter',
+  });
+  const dupApplied = linux.applyMemoryCommandLineSwitches(dupCmdLine, {});
+  assert.equal(dupApplied['disable-features'], 'MediaRouter,CalculateNativeWinOcclusion');
+  assert.deepEqual(
+    dupCmdLine.getSwitchValue('disable-features').split(','),
+    ['MediaRouter', 'CalculateNativeWinOcclusion']
+  );
+});
+
+test('applyMemoryCommandLineSwitches honors GEMINI_MAX_OLD_SPACE_SIZE bounds and GEMINI_DISABLE_V8_MEM_FLAGS', t => {
+  const {linux} = loadLinuxWithMocks(t);
+
+  const disabledCmd = createFakeCommandLine();
+  linux.applyMemoryCommandLineSwitches(disabledCmd, {GEMINI_DISABLE_V8_MEM_FLAGS: '1'});
+  assert.equal(disabledCmd.hasSwitch('js-flags'), false);
+
+  const clampedCmd = createFakeCommandLine();
+  linux.applyMemoryCommandLineSwitches(clampedCmd, {GEMINI_MAX_OLD_SPACE_SIZE: '128'});
+  assert.equal(clampedCmd.getSwitchValue('js-flags'), '--max-old-space-size=256');
+
+  const customCmd = createFakeCommandLine();
+  linux.applyMemoryCommandLineSwitches(customCmd, {GEMINI_MAX_OLD_SPACE_SIZE: '768'});
+  assert.equal(customCmd.getSwitchValue('js-flags'), '--max-old-space-size=768');
+
+  for (const badVal of ['0', '-512', 'abc', '384.5', '']) {
+    const fallbackCmd = createFakeCommandLine();
+    linux.applyMemoryCommandLineSwitches(fallbackCmd, {GEMINI_MAX_OLD_SPACE_SIZE: badVal});
+    assert.equal(fallbackCmd.getSwitchValue('js-flags'), '--max-old-space-size=512', `bad value ${JSON.stringify(badVal)} should fall back to 512`);
+  }
+});
+
+test('configureDefaultSessionMemory disables spellchecker by default on app ready unless GEMINI_ENABLE_SPELLCHECK=1', async t => {
+  const callsDefault = [];
+  loadLinuxWithMocks(t, {
+    extraEnv: {GEMINI_ENABLE_SPELLCHECK: undefined},
+    electronOverrides: {
+      session: {
+        defaultSession: {
+          setSpellCheckerEnabled(val) { callsDefault.push(val); },
+          resolveProxy: async () => 'DIRECT',
+        },
+      },
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(callsDefault, [false]);
+
+  const callsEnabled = [];
+  const {linux} = loadLinuxWithMocks(t, {
+    extraEnv: {GEMINI_ENABLE_SPELLCHECK: '1'},
+    electronOverrides: {
+      session: {
+        defaultSession: {
+          setSpellCheckerEnabled(val) { callsEnabled.push(val); },
+          resolveProxy: async () => 'DIRECT',
+        },
+      },
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(callsEnabled, []);
+
+  // Direct helper test
+  const directCalls = [];
+  const fakeSession = {setSpellCheckerEnabled(v) { directCalls.push(v); }};
+  assert.equal(linux.configureDefaultSessionMemory(fakeSession, {GEMINI_ENABLE_SPELLCHECK: '1'}), false);
+  assert.deepEqual(directCalls, []);
+  assert.equal(linux.configureDefaultSessionMemory(fakeSession, {}), true);
+  assert.deepEqual(directCalls, [false]);
+});
+
+test('start() unsubscribes linux-userscripts state listener on stop() to prevent listener leaks', t => {
+  const userscriptsPath = path.join(__dirname, 'linux-userscripts.cjs');
+  const whatsNewPath = path.join(__dirname, 'linux-whats-new.cjs');
+  const origLoad = Module._load;
+  const listeners = new Set();
+  let unsubCalls = 0;
+
+  const mockUserscripts = {
+    onStateChanged(cb) {
+      listeners.add(cb);
+      return () => {
+        unsubCalls += 1;
+        listeners.delete(cb);
+      };
+    },
+    isDevToolsMenuEnabled: () => false,
+    hasAnyEnabledScripts: () => false,
+  };
+  const mockWhatsNew = {
+    init() {},
+    stop() {},
+  };
+
+  const {linux} = loadLinuxWithMocks(t, {
+    extraEnv: {XDG_CONFIG_HOME: makeTempDir(t, 'start-stop-unsub-')},
+  });
+
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === './linux-userscripts.cjs' || request === userscriptsPath) return mockUserscripts;
+    if (request === './linux-whats-new.cjs' || request === whatsNewPath) return mockWhatsNew;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  t.after(() => { Module._load = origLoad; });
+
+  linux.start(() => {}, (_k, def) => def, k => k);
+  assert.equal(listeners.size, 1);
+
+  linux.stop();
+  assert.equal(listeners.size, 0);
+  assert.equal(unsubCalls, 1);
+
+  // Restarting and stopping again must not accumulate stale listeners
+  linux.start(() => {}, (_k, def) => def, k => k);
+  assert.equal(listeners.size, 1);
+  linux.stop();
+  assert.equal(listeners.size, 0);
+  assert.equal(unsubCalls, 2);
+});
+
+function applyAstGrepRulesToSnippet(t, ruleIds, sourceCode) {
+  const {execFileSync} = require('node:child_process');
+  const allRules = JSON.parse(fs.readFileSync(path.join(__dirname, 'linux-patches.json'), 'utf8'));
+  const selected = ruleIds.map(id => {
+    const rule = allRules.find(r => r.id === id);
+    assert.ok(rule, `expected rule ${id} in linux-patches.json`);
+    return rule;
+  });
+  const tmpDir = makeTempDir(t, 'ast-patch-test-');
+  const targetDir = path.join(tmpDir, 'src');
+  fs.mkdirSync(targetDir, {recursive: true});
+  const targetFile = path.join(targetDir, 'main.js');
+  fs.writeFileSync(targetFile, sourceCode, 'utf8');
+
+  const inlineRules = selected.map(r => JSON.stringify(r)).join('\n---\n');
+  const matchesJson = execFileSync('ast-grep', [
+    'scan', '--inline-rules', inlineRules, '--json=compact', 'src/main.js',
+  ], {cwd: tmpDir, encoding: 'utf8'});
+  const matches = JSON.parse(matchesJson);
+  const counts = new Map();
+  for (const m of matches) counts.set(m.ruleId, (counts.get(m.ruleId) || 0) + 1);
+  for (const rule of selected) {
+    assert.equal(
+      counts.get(rule.id) || 0,
+      Number(rule.metadata.expectedMatches),
+      `rule ${rule.id} expected ${rule.metadata.expectedMatches} match(es)`
+    );
+  }
+  execFileSync('ast-grep', [
+    'scan', '--inline-rules', inlineRules, '--update-all', 'src/main.js',
+  ], {cwd: tmpDir, encoding: 'utf8'});
+  return fs.readFileSync(targetFile, 'utf8');
+}
+
+function createFakeTimerHarness() {
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    timers,
+    setTimeout(fn, delay) {
+      const id = nextId++;
+      const handle = {id, fn, delay, unrefCalled: false, unref() { this.unrefCalled = true; return this; }};
+      timers.set(id, handle);
+      return handle;
+    },
+    clearTimeout(handle) {
+      if (handle && typeof handle === 'object') timers.delete(handle.id);
+    },
+    fireAll() {
+      const batch = [...timers.values()];
+      for (const h of batch) {
+        if (!timers.has(h.id)) continue;
+        timers.delete(h.id);
+        h.fn();
+      }
+    },
+  };
+}
+
+test('linux-patches.json STC rules make stc_pill lazy-created, cancel idle destroy on reopen, and destroy after 60s idle', t => {
+  const vm = require('node:vm');
+  const upstreamSnippet = `
+function vO(){if(_t&&!_t.isDestroyed())return _t;let t=$H.join(__dirname,"stc","stc_pill_preload.js");h.info("STC_WINDOW",\`Resolved preloadPath: \${Ve(t)}\`),fO=!0;try{_t=new ar.BrowserWindow({show:!1,webPreferences:{preload:t,partition:qH}})}finally{fO=!1}_g=!1,Ka=null;let e=_t;Tt(e.webContents),e.webContents.on("dom-ready",()=>{Qe(e.webContents)}),e.webContents.once("did-finish-load",()=>{_t!==e||e.isDestroyed()||(_g=!0,Ka&&(e.webContents.send("stc:update",Ka),Ka=null))}),e.webContents.on("render-process-gone",(i,r)=>{_t===e&&(h.error("STC_WINDOW",\`Pill render-process-gone: reason=\${r?.reason??"unknown"}\`),Vc(),hO?.())}),e.on("closed",()=>{_t===e&&(_t=null,_g=!1,Ka=null,Vi(DS),hO?.())});let n=Ae("stc","stc_pill.html");return h.info("STC_WINDOW",\`Loading HTML URL: \${K(n)}\`),_t.loadURL(n),_t}
+function yO(t,e){pO=t;let n=vO();return n.webContents.setBackgroundThrottling?.(!1),gO(n,t,!!e?.showToast),typeof n.showInactive=="function"?n.showInactive():n.show(),Sr(DS),n}
+function _O(){_t&&!_t.isDestroyed()&&(Ya({status:"hide"}),_t.hide(),_t.webContents.setBackgroundThrottling?.(!0)),Vi(DS)}
+function Vc(){let t=_t;if(_t=null,_g=!1,Ka=null,t&&!t.isDestroyed()){try{t.webContents.send("stc:update",{status:"hide"})}catch{}t.hide(),t.close()}Vi(DS)}
+function cG(t,e){Ds.reset(),wg=0,bO=t,WS=e?.s3EndpointOverride??null,mO(()=>{AO("aborted")});try{vO()}catch{}Ds.onIpc("stc:log",kZ),Ds.onIpc("stc:audio-data",LZ)}
+`;
+
+  const patched = applyAstGrepRulesToSnippet(t, [
+    'linux-stc-lazy-create',
+    'linux-stc-cancel-idle-on-reuse',
+    'linux-stc-bind-destroy-hook',
+    'linux-stc-idle-hide-destroy',
+    'linux-stc-destroy-clear-timer',
+  ], upstreamSnippet);
+
+  const timers = createFakeTimerHarness();
+  const createdWindows = [];
+  let abortedCalls = 0;
+
+  class FakeStcWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      this._visible = false;
+      this.closedCount = 0;
+      const wc = new EventEmitter();
+      wc.isDestroyed = () => this._destroyed;
+      wc.setBackgroundThrottling = () => {};
+      wc.send = () => {};
+      this.webContents = wc;
+      createdWindows.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    isVisible() { return this._visible; }
+    loadURL() {}
+    show() { this._visible = true; this.emit('show'); }
+    showInactive() { this._visible = true; this.emit('show'); }
+    hide() { this._visible = false; }
+    close() {
+      this.closedCount += 1;
+      this._destroyed = true;
+      this._visible = false;
+      this.emit('closed');
+    }
+  }
+
+  const sandbox = {
+    __dirname: '/app/src',
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    $H: path,
+    h: {info() {}, error() {}},
+    Ve: x => x,
+    K: x => x,
+    ar: {BrowserWindow: FakeStcWindow},
+    qH: 'stc-pill',
+    DS: 'stc_pill',
+    _t: null,
+    fO: false,
+    hO: null,
+    _g: false,
+    Ka: null,
+    pO: null,
+    wg: 0,
+    bO: null,
+    WS: null,
+    Tt() {},
+    Qe() {},
+    Ae: (...p) => p.join('/'),
+    gO() {},
+    Sr() {},
+    Vi() {},
+    Ya() {},
+    mO(fn) { sandbox.hO = fn; },
+    AO() { abortedCalls += 1; },
+    Ds: {reset() {}, onIpc() {}},
+    kZ() {},
+    LZ() {},
+  };
+  vm.createContext(sandbox);
+  new vm.Script(patched).runInContext(sandbox);
+
+  // 1. cG() must NOT pre-create stc_pill window
+  sandbox.cG(() => 'tok', {});
+  assert.equal(createdWindows.length, 0, 'cG must be lazy and not create stc_pill at startup');
+
+  // 2. First trigger via yO() creates window lazily
+  const w1 = sandbox.yO({x: 0, y: 0}, {});
+  assert.equal(createdWindows.length, 1);
+  assert.equal(w1.isVisible(), true);
+
+  // 3. Hiding schedules 60s unref'd destroy timer; reopening cancels it without destroying
+  sandbox._O();
+  assert.equal(w1.isVisible(), false);
+  assert.equal(timers.timers.size, 1);
+  assert.equal([...timers.timers.values()][0].delay, 60000);
+  assert.equal([...timers.timers.values()][0].unrefCalled, true);
+
+  const w1Reused = sandbox.yO({x: 0, y: 0}, {});
+  assert.equal(w1Reused, w1);
+  assert.equal(timers.timers.size, 0, 'reopening within 60s must cancel idle timer');
+  assert.equal(w1.closedCount, 0);
+
+  // 4. Hiding and letting 60s elapse destroys window cleanly without aborting active session
+  sandbox._O();
+  assert.equal(timers.timers.size, 1);
+  timers.fireAll();
+  assert.equal(w1.closedCount, 1);
+  assert.equal(sandbox._t, null);
+  assert.equal(abortedCalls, 0);
+
+  // 5. Next trigger recreates a fresh window
+  const w2 = sandbox.yO({x: 0, y: 0}, {});
+  assert.notEqual(w2, w1);
+  assert.equal(createdWindows.length, 2);
+
+  // 6. Manual Vc() cancels any pending idle timer
+  sandbox._O();
+  assert.equal(timers.timers.size, 1);
+  sandbox.Vc();
+  assert.equal(timers.timers.size, 0);
+  assert.equal(w2.closedCount, 1);
+});
+
+test('linux-patches.json find_bar and back_bar rules destroy hidden views after 30s idle and rebuild on reopen', t => {
+  const vm = require('node:vm');
+  const timers = createFakeTimerHarness();
+
+  // --- find_bar ---
+  const findBarUpstream = `
+var be=null,Sx=!1,Cx=!1,pu=null,XC=null,fl=null;
+function _V(){be=null,pu=null,XC=null,fl=null,Sx=!1,Cx=!1}
+function wx(){let t=be;if(!t||!pu)return;if(!Sx){Sx=!0;let n=new SV.WebContentsView({webPreferences:{preload:CV.join(__dirname,"find_bar","find_bar_preload.js"),nodeIntegration:!1,contextIsolation:!0,sandbox:!0}});ts.trackView(n),n.setBackgroundColor("#00000000"),n.setVisible(!1),t.view=n,pu.contentView.addChildView(n),Tt(n.webContents),n.webContents.once("did-finish-load",()=>{n.webContents.isDestroyed()||(Cx=!0)}),n.webContents.loadURL(Ae("find_bar","find_bar.html"))}let e=t.view;if(!(!e||e.webContents.isDestroyed())){if(!t.visible){e.setVisible(!0),t.visible=!0;let{width:n}=pu.getContentBounds();e.setBounds(IE(n,Pi))}Cx&&(e.webContents.focus(),e.webContents.send(yV))}}
+function JC(){!be||!be.visible||!pu||(be.view&&!be.view.webContents.isDestroyed()&&be.view.setVisible(!1),be.visible=!1,be.lastQuery="",XC?.stopFindInPage("clearSelection"),bn(pu,{attachedContentWc:XC,excludeView:be?.view,shouldSkipDeferredFocus:()=>dm()}))}
+function dm(){return!!(be&&be.visible)}
+`;
+  const findBarPatched = applyAstGrepRulesToSnippet(t, [
+    'linux-findbar-idle-reset',
+    'linux-findbar-idle-open',
+    'linux-findbar-idle-close',
+  ], findBarUpstream);
+
+  const createdFindViews = [];
+  const trackedFindViews = new Set();
+  const childFindViews = new Set();
+  class FakeView {
+    constructor() {
+      this._destroyed = false;
+      this.visible = false;
+      this.closedCount = 0;
+      const wc = new EventEmitter();
+      wc.isDestroyed = () => this._destroyed;
+      wc.loadURL = () => { wc.emit('did-finish-load'); };
+      wc.focus = () => {};
+      wc.send = () => {};
+      wc.executeJavaScript = () => {};
+      wc.close = () => { this.closedCount += 1; this._destroyed = true; };
+      this.webContents = wc;
+      createdFindViews.push(this);
+    }
+    setBackgroundColor() {}
+    setVisible(v) { this.visible = v; }
+    setBounds() {}
+  }
+
+  const fbCtx = {
+    __dirname: '/app/src',
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    SV: {WebContentsView: FakeView},
+    CV: path,
+    ts: {
+      trackView: v => trackedFindViews.add(v),
+      untrackView: v => trackedFindViews.delete(v),
+    },
+    Tt() {},
+    Ae: (...p) => p.join('/'),
+    IE: w => ({x: 0, y: 0, width: w, height: 40}),
+    Pi: 0,
+    yV: 'findbar:focus',
+    bn() {},
+  };
+  vm.createContext(fbCtx);
+  new vm.Script(findBarPatched).runInContext(fbCtx);
+  fbCtx.pu = {
+    isDestroyed: () => false,
+    getContentBounds: () => ({width: 1000, height: 700}),
+    contentView: {
+      addChildView: v => childFindViews.add(v),
+      removeChildView: v => childFindViews.delete(v),
+    },
+  };
+  fbCtx.XC = {stopFindInPage() {}};
+  fbCtx.be = {view: null, visible: false, lastQuery: ''};
+
+  fbCtx.wx();
+  assert.equal(createdFindViews.length, 1);
+  assert.equal(fbCtx.Sx, true);
+  assert.equal(fbCtx.Cx, true);
+
+  // Close schedules 30s idle destroy; reopen within 30s cancels and reuses same view
+  fbCtx.JC();
+  assert.equal(timers.timers.size, 1);
+  assert.equal([...timers.timers.values()][0].delay, 30000);
+  fbCtx.wx();
+  assert.equal(timers.timers.size, 0);
+  assert.equal(createdFindViews.length, 1);
+
+  // Close and let 30s expire -> destroys view and resets Sx/Cx so next wx() recreates cleanly
+  fbCtx.JC();
+  timers.fireAll();
+  assert.equal(createdFindViews[0].closedCount, 1);
+  assert.equal(trackedFindViews.size, 0);
+  assert.equal(childFindViews.size, 0);
+  assert.equal(fbCtx.Sx, false);
+  assert.equal(fbCtx.Cx, false);
+  assert.equal(fbCtx.be.view, null);
+
+  fbCtx.wx();
+  assert.equal(createdFindViews.length, 2);
+  assert.equal(fbCtx.Sx, true);
+  fbCtx.JC();
+  assert.equal(timers.timers.size, 1);
+  fbCtx._V();
+  assert.equal(timers.timers.size, 0, '_V reset must cancel pending idle timer');
+
+  // --- back_bar ---
+  const backBarUpstream = `
+var fV=44,dl=null;
+function mV(t,e,n){ul.reset(),hV();let i=()=>{if(!dl)return;let{width:a}=t.getContentBounds();dl.setBounds({x:0,y:Pi,width:a,height:fV})};ul.onWindowBoundsChange(t,i);let r=()=>{if(dl)return dl;let a=new pV.WebContentsView({webPreferences:{preload:gV.join(__dirname,"back_bar","back_bar_preload.js"),nodeIntegration:!1,contextIsolation:!0,sandbox:!0}});return dl=a,ul.trackView(a),a.setBackgroundColor("#00000000"),t.contentView.addChildView(a),a.setVisible(!1),Tt(a.webContents),i(),a.webContents.loadURL(Ae("back_bar","back_bar.html")),a.webContents.on("dom-ready",()=>{Qe(a.webContents);let l=JSON.stringify(v("back_to_gemini"));a.webContents.executeJavaScript(\`document.getElementById('label').textContent = \${l};\`) }),a},o=a=>{let l=!Pe(a)&&!_ne(a);if(!l&&!dl)return;let c=r();c.webContents.isDestroyed()||(c.setVisible(l),i(),n(l?fV:0))};return o;}
+`;
+  const backBarPatched = applyAstGrepRulesToSnippet(t, ['linux-backbar-idle-destroy'], backBarUpstream);
+  const bbViews = [];
+  const bbTracked = new Set();
+  const bbChildren = new Set();
+  const bbWinListeners = new Map();
+  class FakeBackView extends FakeView {
+    constructor() { super(); bbViews.push(this); }
+  }
+  const bbCtx = {
+    __dirname: '/app/src',
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    pV: {WebContentsView: FakeBackView},
+    gV: path,
+    Pi: 0,
+    ul: {
+      reset() {},
+      onWindowBoundsChange() {},
+      trackView: v => bbTracked.add(v),
+      untrackView: v => bbTracked.delete(v),
+      onWindow(_w, ev, fn) { bbWinListeners.set(ev, fn); },
+    },
+    hV() { bbCtx.dl = null; },
+    Tt() {},
+    Qe() {},
+    v: k => k,
+    Ae: (...p) => p.join('/'),
+    Pe: u => u.startsWith('https://gemini.google.com/'),
+    _ne: u => u.startsWith('app://'),
+  };
+  vm.createContext(bbCtx);
+  new vm.Script(backBarPatched).runInContext(bbCtx);
+  const hostWin = {
+    isDestroyed: () => false,
+    getContentBounds: () => ({width: 1000, height: 700}),
+    contentView: {
+      addChildView: v => bbChildren.add(v),
+      removeChildView: v => bbChildren.delete(v),
+    },
+  };
+  const onNav = bbCtx.mV(hostWin, {}, () => {});
+
+  // Gemini page does not create back_bar
+  onNav('https://gemini.google.com/app');
+  assert.equal(bbViews.length, 0);
+
+  // External page creates & shows back_bar
+  onNav('https://example.com/docs');
+  assert.equal(bbViews.length, 1);
+  assert.equal(bbViews[0].visible, true);
+
+  // Return to Gemini hides and schedules 30s destroy; revisiting external page cancels it
+  onNav('https://gemini.google.com/app');
+  assert.equal(bbViews[0].visible, false);
+  assert.equal(timers.timers.size, 1);
+  assert.equal([...timers.timers.values()][0].delay, 30000);
+  onNav('https://example.com/docs2');
+  assert.equal(timers.timers.size, 0);
+  assert.equal(bbViews.length, 1);
+
+  // Return to Gemini and let 30s elapse -> destroys view cleanly and allows rebuild
+  onNav('https://gemini.google.com/app');
+  timers.fireAll();
+  assert.equal(bbViews[0].closedCount, 1);
+  assert.equal(bbTracked.size, 0);
+  assert.equal(bbChildren.size, 0);
+  assert.equal(bbCtx.dl, null);
+
+  onNav('https://example.com/docs3');
+  assert.equal(bbViews.length, 2);
+  onNav('https://gemini.google.com/app');
+  assert.equal(timers.timers.size, 1);
+  bbWinListeners.get('closed')?.();
+  assert.equal(timers.timers.size, 0, 'window closed must clear back_bar idle timer');
+});
+
+test('linux-patches.json disables upstream Crashpad and 60s getAppMetrics sampling on non-win32 platforms', t => {
+  const vm = require('node:vm');
+  const upstreamSnippet = `
+var ew=null,io={},tw="",OV="",NV=!1,Nne=60000;
+function Kf(){try{let t=io.getAppMetrics??(()=>Rx.app.getAppMetrics());t()}catch(t){NV||(NV=!0,Re.warn("memory_diagnostics","Failed to sample memory diagnostics metrics",t))}}
+function PV(t={}){Ix(),io=t,Kf();let n=(t.setInterval??((i,r)=>setInterval(i,r)))(Kf,Nne);n.unref?.(),ew=n}
+function Ix(){ew&&((io.clearInterval??clearInterval)(ew),ew=null)}
+function gie(){try{W.crashReporter.start({productName:"GeminiWindows"});h.info("main","Electron Crashpad reporting initialized successfully")}catch(t){h.warn("main","Failed to initialize Electron Crashpad reporting",t)}}
+`;
+
+  const patched = applyAstGrepRulesToSnippet(t, [
+    'linux-disable-crashpad',
+    'linux-disable-memory-diagnostics-poll',
+    'linux-disable-memory-diagnostics-sample',
+  ], upstreamSnippet);
+
+  let crashStartCalls = 0;
+  let metricsCalls = 0;
+  let intervalCalls = 0;
+  const makeCtx = platform => {
+    const ctx = {
+      process: {platform},
+      setInterval: () => { intervalCalls += 1; return {unref() {}}; },
+      clearInterval: () => {},
+      Rx: {app: {getAppMetrics: () => { metricsCalls += 1; return []; }}},
+      W: {crashReporter: {start: () => { crashStartCalls += 1; }}},
+      h: {info() {}, warn() {}},
+      Re: {warn() {}},
+    };
+    vm.createContext(ctx);
+    new vm.Script(patched).runInContext(ctx);
+    return ctx;
+  };
+
+  const linuxCtx = makeCtx('linux');
+  linuxCtx.gie();
+  linuxCtx.PV();
+  linuxCtx.Kf();
+  assert.equal(crashStartCalls, 0, 'Crashpad must not start on Linux');
+  assert.equal(intervalCalls, 0, '60s memory diagnostics poll must not start on Linux');
+  assert.equal(metricsCalls, 0, 'getAppMetrics sampling must be skipped on Linux');
+
+  const winCtx = makeCtx('win32');
+  winCtx.gie();
+  winCtx.PV();
+  assert.equal(crashStartCalls, 1, 'win32 behavior remains intact');
+  assert.equal(intervalCalls, 1, 'win32 polling remains intact');
+  assert.equal(metricsCalls, 1, 'win32 sampling remains intact');
+});
+
+test('linux-btw.cjs resolveBtwIdleDestroyMs defaults to 5min, honors env override with 30s floor, and rejects invalid values', () => {
+  const {
+    BTW_IDLE_DESTROY_MS,
+    BTW_MIN_IDLE_DESTROY_MS,
+    BTW_PURGE_MEMORY_DELAY_MS,
+    resolveBtwIdleDestroyMs,
+  } = require('./linux-btw.cjs');
+
+  assert.equal(BTW_IDLE_DESTROY_MS, 5 * 60 * 1000);
+  assert.equal(BTW_MIN_IDLE_DESTROY_MS, 30 * 1000);
+  assert.equal(BTW_PURGE_MEMORY_DELAY_MS, 5 * 1000);
+  assert.equal(resolveBtwIdleDestroyMs({}), 5 * 60 * 1000);
+  assert.equal(resolveBtwIdleDestroyMs({GEMINI_BTW_IDLE_DESTROY_MS: '120000'}), 120000);
+  assert.equal(resolveBtwIdleDestroyMs({GEMINI_BTW_IDLE_DESTROY_MS: '5000'}), 30000);
+  for (const bad of ['', '0', '-1000', 'abc', '60000.5']) {
+    assert.equal(resolveBtwIdleDestroyMs({GEMINI_BTW_IDLE_DESTROY_MS: bad}), 5 * 60 * 1000);
+  }
+});
+
+test('linux-btw.cjs coordinates host hide/show purge & idle teardown, close() purge, and listener cleanup', async t => {
+  const {createBtwManager} = require('./linux-btw.cjs');
+  const base = makeTempDir(t, 'btw-hide-show-');
+  const appEmitter = new EventEmitter();
+
+  const mainMessages = [];
+  const mainWc = new EventEmitter();
+  mainWc.isDestroyed = () => false;
+  mainWc.getURL = () => 'https://gemini.google.com/app';
+  mainWc.getType = () => 'window';
+  mainWc.focus = () => {};
+  mainWc.send = (ch, payload) => { mainMessages.push({ch, payload}); };
+
+  let visible = true;
+  let relayoutCount = 0;
+  const childViews = [];
+  const hostWin = new EventEmitter();
+  hostWin.isDestroyed = () => false;
+  hostWin.isMinimized = () => false;
+  hostWin.isVisible = () => visible;
+  hostWin.getTitle = () => 'Gemini';
+  hostWin.getContentBounds = () => ({x: 0, y: 0, width: 1200, height: 800});
+  hostWin.contentView = {
+    children: childViews,
+    addChildView(v) { if (!childViews.includes(v)) childViews.push(v); },
+    removeChildView(v) { const i = childViews.indexOf(v); if (i >= 0) childViews.splice(i, 1); },
+  };
+  childViews.push({webContents: mainWc});
+
+  const createdViews = [];
+  class FakeBtwView {
+    constructor() {
+      this._destroyed = false;
+      this.sent = [];
+      this.closedCount = 0;
+      const wc = new EventEmitter();
+      wc.isDestroyed = () => this._destroyed;
+      wc.getURL = () => 'https://gemini.google.com/app';
+      wc.getType = () => 'window';
+      wc.isLoadingMainFrame = () => false;
+      wc.loadURL = () => {};
+      wc.setWindowOpenHandler = () => {};
+      wc.focus = () => {};
+      wc.send = (ch, payload) => { this.sent.push({ch, payload}); };
+      wc.executeJavaScript = async () => true;
+      wc.close = () => {
+        this.closedCount += 1;
+        this._destroyed = true;
+        wc.emit('destroyed');
+      };
+      this.webContents = wc;
+      createdViews.push(this);
+    }
+    setBackgroundColor() {}
+    setBounds() {}
+  }
+
+  const btwMgr = createBtwManager({
+    electron: {
+      app: appEmitter,
+      WebContentsView: FakeBtwView,
+      webContents: {getAllWebContents: () => [mainWc, ...createdViews.map(v => v.webContents)]},
+      shell: {openExternal: async () => {}},
+    },
+    configDir: () => base,
+    getMainWindow: () => hostWin,
+    findMainWebContents: () => mainWc,
+    resolveLocale: () => 'zh_CN',
+    purgeDelayMs: 25,
+    idleDestroyMs: 80,
+  });
+  t.after(() => {
+    btwMgr.unregisterHost();
+    btwMgr.destroyView();
+  });
+
+  btwMgr.registerHost(hostWin, () => { relayoutCount += 1; }, () => 0);
+
+  // 1. Open BTW, hide host briefly, show before timers fire -> cancels purge & idle destroy
+  btwMgr.open({focus: false});
+  assert.equal(createdViews.length, 1);
+  const v1 = createdViews[0];
+  assert.equal(btwMgr.getState().open, true);
+
+  visible = false;
+  hostWin.emit('hide');
+  await new Promise(r => setTimeout(r, 10));
+  visible = true;
+  hostWin.emit('show');
+  await new Promise(r => setTimeout(r, 110));
+  assert.equal(v1.sent.filter(m => m.ch === 'gemini:purge-memory').length, 0, 'show must cancel pending hide purge');
+  assert.equal(v1.closedCount, 0, 'show must cancel pending hide idle destroy');
+  assert.equal(btwMgr.getState().open, true);
+  assert.equal(btwMgr.getState().viewAlive, true);
+
+  // 2. Host hide while state.open === true -> purges memory then destroys view and resets UI state
+  mainMessages.length = 0;
+  const relayoutBeforeHide = relayoutCount;
+  visible = false;
+  hostWin.emit('hide');
+  await new Promise(r => setTimeout(r, 45));
+  assert.equal(v1.sent.filter(m => m.ch === 'gemini:purge-memory').length, 1, 'hide must send gemini:purge-memory after delay');
+  assert.equal(v1.closedCount, 0);
+
+  await new Promise(r => setTimeout(r, 70));
+  assert.equal(v1.closedCount, 1, 'hide idle timer must destroy open BTW view');
+  assert.equal(btwMgr.getState().open, false);
+  assert.equal(btwMgr.getState().viewAlive, false);
+  assert.ok(relayoutCount > relayoutBeforeHide, 'teardown must relayout main view back to full width');
+  const lastStateMsg = mainMessages.filter(m => m.ch === 'linux:btw-state-changed').at(-1);
+  assert.equal(lastStateMsg?.payload?.open, false);
+  assert.equal(lastStateMsg?.payload?.viewAlive, false);
+
+  // 3. close() schedules purge + idle destroy; reopening before delay cancels both
+  visible = true;
+  hostWin.emit('show');
+  btwMgr.open({focus: false});
+  assert.equal(createdViews.length, 2);
+  const v2 = createdViews[1];
+
+  btwMgr.close({focusMain: false});
+  await new Promise(r => setTimeout(r, 10));
+  btwMgr.open({focus: false});
+  await new Promise(r => setTimeout(r, 110));
+  assert.equal(v2.sent.filter(m => m.ch === 'gemini:purge-memory').length, 0, 'reopen must cancel close() purge');
+  assert.equal(v2.closedCount, 0, 'reopen must cancel close() idle destroy');
+
+  // 4. close() followed by full delay sends purge-memory and destroys view
+  btwMgr.close({focusMain: false});
+  await new Promise(r => setTimeout(r, 45));
+  assert.equal(v2.sent.filter(m => m.ch === 'gemini:purge-memory').length, 1, 'close() must trigger delayed purge-memory');
+  await new Promise(r => setTimeout(r, 70));
+  assert.equal(v2.closedCount, 1, 'close() idle timer must destroy view');
+  assert.equal(btwMgr.getState().viewAlive, false);
+
+  // 5. Host closed removes all listeners cleanly without leaking timers
+  btwMgr.open({focus: false});
+  assert.equal(hostWin.listenerCount('resize'), 1);
+  assert.equal(hostWin.listenerCount('hide'), 1);
+  assert.equal(hostWin.listenerCount('show'), 1);
+  assert.equal(hostWin.listenerCount('closed'), 1);
+  hostWin.emit('closed');
+  assert.equal(hostWin.listenerCount('resize'), 0);
+  assert.equal(hostWin.listenerCount('hide'), 0);
+  assert.equal(hostWin.listenerCount('show'), 0);
+  assert.equal(hostWin.listenerCount('closed'), 0);
+  assert.equal(btwMgr.getState().viewAlive, false);
+});
+
+test('linux-workspace.cjs proactively prunes fileIndexCache after TTL, cleans draft state on webContents destroyed, and reads MCP images async', async t => {
+  const {createWorkspaceManager} = require('./linux-workspace.cjs');
+  const tmpBase = makeTempDir(t, 'workspace-mem-gc-');
+  const projDir = path.join(tmpBase, 'proj');
+  const imgDir = path.join(tmpBase, 'mcp-images');
+  fs.mkdirSync(projDir, {recursive: true});
+  fs.mkdirSync(imgDir, {recursive: true});
+  fs.writeFileSync(path.join(projDir, 'alpha.js'), 'console.log(1);\n');
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  fs.writeFileSync(path.join(imgDir, 'sample.png'), pngBytes);
+
+  const wcMap = new Map();
+  const makeWc = id => {
+    const wc = new EventEmitter();
+    wc.id = id;
+    wc.isDestroyed = () => false;
+    wc.getURL = () => 'https://gemini.google.com/app/chat1234';
+    wcMap.set(id, wc);
+    return wc;
+  };
+  const wc1 = makeWc(101);
+  const wc2 = makeWc(102);
+
+  const mgr = createWorkspaceManager({
+    dataDir: () => tmpBase,
+    chatFoldersConfigFile: () => path.join(tmpBase, 'chat-folders.json'),
+    webContents: {fromId: id => wcMap.get(id) || null, getAllWebContents: () => [...wcMap.values()]},
+    findExecutableOnPath: () => '',
+    fileIndexCacheTtlMs: 40,
+    fileIndexPruneGraceMs: 15,
+  });
+
+  // 1. fileIndexCache schedules proactive TTL prune without needing another search call
+  const record = await mgr._indexRootFolder(projDir, true);
+  assert.equal(mgr._fileIndexCache.size, 1);
+  const buf = mgr._getCachedFzfSingleBuffer(record);
+  assert.ok(Buffer.isBuffer(buf));
+  assert.equal(mgr._fzfPayloadCache.has(record), true);
+
+  await new Promise(r => setTimeout(r, 90));
+  assert.equal(mgr._fileIndexCache.size, 0, 'expired fileIndexCache entry must be pruned automatically by timer');
+  assert.equal(mgr._fzfPayloadCache.has(record), false, 'fzfPayloadCache entry must be cleared on proactive prune');
+
+  // 2. webContentsId-keyed maps/sets auto-clean on webContents destroyed without duplicate listeners
+  mgr.prepareDraftFolderForWebContents(wc1, projDir);
+  mgr.prepareDraftFolderForWebContents(wc1, projDir);
+  mgr.noteConversationLoaded(wc1.id, 'abcd1234');
+  mgr.markDraftDefaultFolderCustomized(wc1.id);
+  assert.equal(wc1.listenerCount('destroyed'), 1, 'destroyed listener must be registered at most once');
+  assert.equal(mgr._draftDefaultFolderCustomized.has(wc1.id), true);
+  assert.equal(mgr._draftNavLastChatId.has(wc1.id), true);
+
+  mgr.handleDraftInPageNavigation(wc2.id, 'https://gemini.google.com/app/chat5678');
+  assert.equal(wc2.listenerCount('destroyed'), 1);
+  assert.equal(mgr._draftNavLastChatId.has(wc2.id), true);
+
+  wc1.emit('destroyed');
+  wc2.emit('destroyed');
+  assert.equal(mgr._draftDefaultFolderCustomized.has(wc1.id), false);
+  assert.equal(mgr._draftNavLastChatId.has(wc1.id), false);
+  assert.equal(mgr._pendingDraftFolders.has(wc1.id), false);
+  assert.equal(mgr._pendingVirtualGroups.has(wc1.id), false);
+  assert.equal(mgr._draftNavLastChatId.has(wc2.id), false);
+
+  // 3. readMcpImage is async and preserves exact validation + Uint8Array response
+  const pendingRead = mgr.readMcpImage('sample.png', imgDir);
+  assert.equal(typeof pendingRead.then, 'function', 'readMcpImage must return a Promise');
+  const okRes = await pendingRead;
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.size, pngBytes.length);
+  assert.deepEqual(Buffer.from(okRes.bytes), pngBytes);
+  assert.equal((await mgr.readMcpImage('../evil.png', imgDir)).ok, false);
+});
+
+test('linux-capture-mgr.cjs proactively clears unconsumed fullDataUrl and expired listSourcesCache via timer', async t => {
+  const {createCaptureManager} = require('./linux-capture-mgr.cjs');
+  const fakePng = 'data:image/png;base64,' + 'A'.repeat(2048);
+  const fakeThumb = 'data:image/png;base64,BBBB';
+  const makeFakeImage = (w, h, url) => ({
+    isEmpty: () => false,
+    getSize: () => ({width: w, height: h}),
+    resize: () => makeFakeImage(320, 200, fakeThumb),
+    toDataURL: () => url,
+  });
+
+  const mgr = createCaptureManager({
+    desktopCapturer: {
+      getSources: async () => [
+        {id: 'screen:1:0', name: 'Display 1', thumbnail: makeFakeImage(1920, 1080, fakePng), appIcon: null},
+      ],
+    },
+    nativeImage: {createFromBuffer: () => makeFakeImage(1920, 1080, fakePng)},
+    screen: {getAllDisplays: () => [{size: {width: 1920, height: 1080}, scaleFactor: 1}]},
+    findExecutableOnPath: () => '',
+    createPortalCapture: () => ({
+      listWindowSources: async () => [],
+      captureWindowSource: async () => '',
+      stopAll() {},
+    }),
+    previewGcDelayMs: 30,
+    listCacheTtlMs: 20,
+    freshPreviewTtlMs: 20,
+  });
+  t.after(() => mgr.stopPortalDaemon());
+
+  const items = await mgr._legacyListWindowSources();
+  assert.equal(items.length, 1);
+  const entry = mgr._captureSourceRegistry.get(items[0].id);
+  assert.equal(entry.fullDataUrl, fakePng);
+
+  // If user cancels picker without capturing, GC timer clears fullDataUrl automatically
+  await new Promise(r => setTimeout(r, 70));
+  assert.equal(entry.fullDataUrl, '', 'unconsumed fullDataUrl must be cleared by GC timer');
+});
+
+test('linux-window.cjs shrinks hidden /usage window, filters image/font/media only for that wc, and restores onBeforeRequest', async t => {
+  const {createWindowManager} = require('./linux-window.cjs');
+  const tmpCache = makeTempDir(t, 'usage-slim-cache-');
+  const appEmitter = new EventEmitter();
+  const capturedWindowOpts = [];
+  let activeBeforeRequestHandler = null;
+  const beforeRequestCalls = [];
+  const fakeSession = {
+    webRequest: {
+      onBeforeRequest(filterOrNull, listener) {
+        if (filterOrNull === null) {
+          activeBeforeRequestHandler = null;
+          beforeRequestCalls.push('cleared');
+        } else {
+          activeBeforeRequestHandler = listener;
+          beforeRequestCalls.push('installed');
+        }
+      },
+    },
+  };
+
+  const checkFilter = (webContentsId, resourceType) => {
+    let result = null;
+    assert.ok(activeBeforeRequestHandler, 'expected active onBeforeRequest handler during usage load');
+    activeBeforeRequestHandler({webContentsId, resourceType}, res => { result = res; });
+    return result;
+  };
+
+  let filterChecksDuringLoad = null;
+  class FakeUsageBrowserWindow extends EventEmitter {
+    constructor(opts) {
+      super();
+      capturedWindowOpts.push(opts);
+      this._destroyed = false;
+      const wc = new EventEmitter();
+      wc.id = 777;
+      wc.session = fakeSession;
+      wc.getType = () => 'window';
+      wc.getURL = () => 'https://gemini.google.com/usage';
+      wc.isDestroyed = () => this._destroyed;
+      wc.setAudioMuted = () => {};
+      wc.setWindowOpenHandler = () => {};
+      wc.executeJavaScript = async () => ({
+        plan: 'PRO',
+        updatedText: 'Just now',
+        currentRaw: 'Current\n15% used\nResets 10:00',
+        weeklyRaw: 'Weekly\n5% used\nResets Mon',
+        extraRaws: [],
+        updatedAt: Date.now(),
+      });
+      wc.loadURL = async () => {
+        filterChecksDuringLoad = {
+          usageImg: checkFilter(777, 'image'),
+          usageFont: checkFilter(777, 'font'),
+          usageMedia: checkFilter(777, 'media'),
+          usageScript: checkFilter(777, 'script'),
+          usageXhr: checkFilter(777, 'xhr'),
+          mainImg: checkFilter(1, 'image'),
+          mainFont: checkFilter(1, 'font'),
+        };
+        queueMicrotask(() => wc.emit('did-finish-load'));
+      };
+      this.webContents = wc;
+      appEmitter.emit('web-contents-created', {}, wc);
+    }
+    isDestroyed() { return this._destroyed; }
+    destroy() {
+      this._destroyed = true;
+      this.emit('closed');
+    }
+  }
+
+  const windowMgr = createWindowManager({
+    electron: {
+      app: appEmitter,
+      BaseWindow: {getAllWindows: () => []},
+      BrowserWindow: FakeUsageBrowserWindow,
+      Menu: {buildFromTemplate: () => ({popup() {}})},
+      webContents: {getAllWebContents: () => []},
+    },
+    cacheDir: () => tmpCache,
+    configDir: () => tmpCache,
+  });
+
+  const res = await windowMgr.getUsageSnapshot({force: true}, 'https://gemini.google.com/app');
+  assert.equal(res.ok, true);
+  assert.equal(capturedWindowOpts.length, 1);
+  assert.equal(capturedWindowOpts[0].width, 480);
+  assert.equal(capturedWindowOpts[0].height, 360);
+  assert.equal(capturedWindowOpts[0].paintWhenInitiallyHidden, false);
+
+  assert.deepEqual(filterChecksDuringLoad.usageImg, {cancel: true});
+  assert.deepEqual(filterChecksDuringLoad.usageFont, {cancel: true});
+  assert.deepEqual(filterChecksDuringLoad.usageMedia, {cancel: true});
+  assert.deepEqual(filterChecksDuringLoad.usageScript, {cancel: false});
+  assert.deepEqual(filterChecksDuringLoad.usageXhr, {cancel: false});
+  assert.deepEqual(filterChecksDuringLoad.mainImg, {cancel: false});
+  assert.deepEqual(filterChecksDuringLoad.mainFont, {cancel: false});
+
+  assert.equal(activeBeforeRequestHandler, null, 'onBeforeRequest must be cleared after usage window closes');
+  assert.deepEqual(beforeRequestCalls, ['installed', 'cleared']);
+});
+
+test('focusWebContentsIfWindowFocused guards unfocused, hidden, minimized, and already-focused views', t => {
+  const {linux} = loadLinuxWithMocks(t);
+
+  const makeWin = (overrides = {}) => ({
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isMinimized: () => false,
+    isFocused: () => true,
+    ...overrides,
+  });
+
+  const makeWc = (overrides = {}) => ({
+    focusCalls: 0,
+    isDestroyed: () => false,
+    isFocused: () => false,
+    focus() { this.focusCalls += 1; },
+    ...overrides,
+  });
+
+  {
+    const wc = makeWc();
+    assert.equal(linux.focusWebContentsIfWindowFocused(makeWin({isFocused: () => false}), {webContents: wc}), false);
+    assert.equal(wc.focusCalls, 0);
+  }
+
+  for (const win of [
+    null,
+    makeWin({isDestroyed: () => true}),
+    makeWin({isVisible: () => false}),
+    makeWin({isMinimized: () => true}),
+  ]) {
+    const wc = makeWc();
+    assert.equal(linux.focusWebContentsIfWindowFocused(win, {webContents: wc}), false);
+    assert.equal(wc.focusCalls, 0);
+  }
+
+  {
+    const destroyedWc = makeWc({isDestroyed: () => true});
+    assert.equal(linux.focusWebContentsIfWindowFocused(makeWin(), {webContents: destroyedWc}), false);
+    assert.equal(destroyedWc.focusCalls, 0);
+
+    const alreadyFocusedWc = makeWc({isFocused: () => true});
+    assert.equal(linux.focusWebContentsIfWindowFocused(makeWin(), {webContents: alreadyFocusedWc}), false);
+    assert.equal(alreadyFocusedWc.focusCalls, 0);
+  }
+
+  {
+    const viewWc = makeWc();
+    assert.equal(linux.focusWebContentsIfWindowFocused(makeWin(), {webContents: viewWc}), true);
+    assert.equal(viewWc.focusCalls, 1);
+
+    const directWc = makeWc();
+    assert.equal(linux.focusWebContentsIfWindowFocused(makeWin(), directWc), true);
+    assert.equal(directWc.focusCalls, 1);
+  }
+});
+
+test('syncProxyEnvSync resolves proxy synchronously from CLI switch, GNOME gsettings, or KDE kioslaverc', async t => {
+  await t.test('parses --proxy-server and --proxy-bypass-list CLI switches', st => {
+    const {linux} = loadLinuxWithMocks(st);
+    assert.equal(linux.parseProxyServerSwitch('http://127.0.0.1:7897'), 'http://127.0.0.1:7897');
+    assert.equal(linux.parseProxyServerSwitch('127.0.0.1:7897'), 'http://127.0.0.1:7897');
+    assert.equal(linux.parseProxyServerSwitch('http=127.0.0.1:7898;https=127.0.0.1:7897'), 'http://127.0.0.1:7897');
+    assert.equal(linux.parseProxyServerSwitch('socks5://127.0.0.1:1080'), 'socks5://127.0.0.1:1080');
+
+    const env = {};
+    const url = linux.syncProxyEnvSync({
+      env,
+      proxySwitch: 'http://127.0.0.1:7897',
+      proxyBypassSwitch: 'localhost;127.0.0.1,.local',
+    });
+    assert.equal(url, 'http://127.0.0.1:7897');
+    assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7897');
+    assert.equal(env.NO_PROXY, 'localhost,127.0.0.1,.local');
+  });
+
+  await t.test('parses GNOME manual proxy and ignore-hosts from gsettings', st => {
+    const {linux} = loadLinuxWithMocks(st);
+    const sample = [
+      "org.gnome.system.proxy mode 'manual'",
+      "org.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.1', '::1']",
+      "org.gnome.system.proxy.http host '127.0.0.1'",
+      'org.gnome.system.proxy.http port 7897',
+      "org.gnome.system.proxy.https host '127.0.0.1'",
+      'org.gnome.system.proxy.https port 7897',
+    ].join('\n');
+    const env = {};
+    const url = linux.syncProxyEnvSync({
+      env,
+      proxySwitch: '',
+      readGsettings: () => sample,
+      readKioslaverc: () => null,
+    });
+    assert.equal(url, 'http://127.0.0.1:7897');
+    assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7897');
+    assert.equal(env.HTTP_PROXY, 'http://127.0.0.1:7897');
+    assert.equal(env.NO_PROXY, 'localhost,127.0.0.1,::1');
+  });
+
+  await t.test('ignores GNOME gsettings when mode is none and falls back to KDE kioslaverc', st => {
+    const {linux} = loadLinuxWithMocks(st);
+    const kdeSample = [
+      '[Proxy Settings]',
+      'ProxyType=1',
+      'httpsProxy=http://127.0.0.1 7897',
+      'NoProxyFor=localhost,127.0.0.1',
+    ].join('\n');
+    const env = {};
+    const url = linux.syncProxyEnvSync({
+      env,
+      proxySwitch: '',
+      readGsettings: () => "org.gnome.system.proxy mode 'none'\n",
+      readKioslaverc: () => kdeSample,
+    });
+    assert.equal(url, 'http://127.0.0.1:7897');
+    assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7897');
+    assert.equal(env.NO_PROXY, 'localhost,127.0.0.1');
+
+    const kdeSocksReversed = [
+      '[Proxy Settings]',
+      'ProxyType=1',
+      'socksProxy=127.0.0.1 1080',
+      'NoProxyFor=example.com',
+      'ReversedException=true',
+    ].join('\n');
+    const envSocks = {};
+    const socksUrl = linux.syncProxyEnvSync({
+      env: envSocks,
+      proxySwitch: '',
+      readGsettings: () => null,
+      readKioslaverc: () => kdeSocksReversed,
+    });
+    assert.equal(socksUrl, 'socks5://127.0.0.1:1080');
+    assert.equal(envSocks.NO_PROXY, 'localhost,127.0.0.1,::1');
+  });
+
+  await t.test('does not override explicit proxy env vars', st => {
+    const {linux} = loadLinuxWithMocks(st);
+    let called = false;
+    const env = {HTTPS_PROXY: 'http://127.0.0.1:9999'};
+    const url = linux.syncProxyEnvSync({
+      env,
+      proxySwitch: 'http://127.0.0.1:7897',
+      readGsettings: () => { called = true; return ''; },
+    });
+    assert.equal(url, null);
+    assert.equal(called, false);
+    assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:9999');
+  });
 });

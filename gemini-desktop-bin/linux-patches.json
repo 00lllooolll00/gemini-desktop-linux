@@ -57,7 +57,7 @@
         "stopBy": "end"
       }
     },
-    "fix": "function $FN($CB) { us = $CB; fo = !0; require(\"./linux.cjs\").start($CB, ie, v); }"
+    "fix": "function $FN($CB) { us = $CB; ho = !0; require(\"./linux.cjs\").start($CB, ie, v); }"
   },
   {
     "id": "linux-send-helper",
@@ -95,7 +95,7 @@
         "stopBy": "end"
       }
     },
-    "fix": "function $FN() { require(\"./linux.cjs\").stop(); fo = !1; }"
+    "fix": "function $FN() { require(\"./linux.cjs\").stop(); ho = !1; }"
   },
   {
     "id": "linux-check-updates",
@@ -279,10 +279,13 @@
     },
     "rule": {
       "kind": "function_declaration",
-      "pattern": "function $FN() { $$$BODY }",
-      "has": {
-        "pattern": "Array.from(BF)",
-        "stopBy": "end"
+      "pattern": "function $FN() { return Array.from($SET) }",
+      "precedes": {
+        "kind": "function_declaration",
+        "has": {
+          "pattern": "if (!$E || $E === \"None\") return !1",
+          "stopBy": "end"
+        }
       }
     },
     "fix": "function $FN() { return []; }"
@@ -592,7 +595,7 @@
         "stopBy": "end"
       }
     },
-    "fix": "if ($ARGS.includes(\"--hide\")) { $HIDE(); return; } if ($ARGS.includes(\"--toggle\")) { require(\"./linux.cjs\").toggleMainWindow(Wi(), Lt, $HIDE); return; } if ($ARGS.includes(\"--toggle-minichat\")) { vw({cmd: \"MINICHAT_TRIGGER\"}); return; }"
+    "fix": "if ($ARGS.includes(\"--hide\")) { $HIDE(); return; } if ($ARGS.includes(\"--toggle\")) { require(\"./linux.cjs\").toggleMainWindow(Wi(), Mt, $HIDE); return; } if ($ARGS.includes(\"--toggle-minichat\")) { Sw({cmd: \"MINICHAT_TRIGGER\"}); return; }"
   },
   {
     "id": "linux-minichat-toggle-on-launch",
@@ -675,7 +678,7 @@
         "stopBy": "end"
       }
     },
-    "fix": "function $FN($E, $T, $N, $O) { Mg.reset(); let s = () => $v($E, {attachedContentWc: $N}); try { let m = lC.Menu.buildFromTemplate(cQ($T, s, $E, $O)); $E.setMenu?.(m); $E.setAutoHideMenuBar?.(!0); $E.setMenuBarVisibility?.(!1); } catch {} Mg.bindWindow($E); }"
+    "fix": "function $FN($E, $T, $N, $O) { Dg.reset(); let s = () => Xv($E, {attachedContentWc: $N}); try { let m = dC.Menu.buildFromTemplate(EQ($T, s, $E, $O)); $E.setMenu?.(m); $E.setAutoHideMenuBar?.(!0); $E.setMenuBarVisibility?.(!1); } catch {} Dg.bindWindow($E); }"
   },
   {
     "id": "linux-open-settings-ipc",
@@ -689,7 +692,7 @@
     "rule": {
       "pattern": "$F.ipcMain.on(\"gemini:open-conversation-subscribe\", ($E, $T) => { $$$BODY })"
     },
-    "fix": "$F.ipcMain.on(\"gemini:open-conversation-subscribe\", ($E, $T) => { $$$BODY }); $F.ipcMain.on(\"linux:get-desktop-settings-label\", (ev, lang) => { try { ev.returnValue = require(\"./linux.cjs\").desktopSettingsLabel(typeof lang === \"string\" ? lang : \"\"); } catch { ev.returnValue = \"Desktop settings\"; } }); $F.ipcMain.on(\"linux:open-settings\", ev => { try { if (!B(ev, J) || !uo(ev)) return; A && !A.isDestroyed() && cr(A, yi() ?? void 0); } catch {} }); $F.ipcMain.handle(\"linux:get-usage\", async (ev, opts) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getUsageSnapshot(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.on(\"linux:report-usage\", (ev, snap) => { try { if (!B(ev, J) || !uo(ev)) return; require(\"./linux.cjs\").reportUsageSnapshot(snap, ev.sender?.getURL?.() || \"\"); } catch {} }); $F.ipcMain.handle(\"linux:search-connected-files\", async (ev, opts) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\", files: [], folders: []}; let _lx = require(\"./linux.cjs\"); let _url = ev.sender?.getURL?.() || \"\"; let _rawCid = opts && typeof opts.chatId === \"string\" && opts.chatId.trim() ? opts.chatId.trim() : _lx.extractChatIdFromUrl(_url); let _a3Cid = _lx.normalizeConnectorChatId(_rawCid); let _attached = null; try { let _lf = await $4(ev.sender, _a3Cid); if (_lf && Array.isArray(_lf.attached) && (typeof _lf.sandboxAvailable === \"boolean\" || (Array.isArray(_lf.mounted) && _lf.mounted.length > 0) || _lf.attached.length > 0)) _attached = _lf.attached; } catch {} return _lx.searchConnectedFiles(opts, _url, _attached); }); $F.ipcMain.handle(\"linux:list-mcp-images\", async (ev, opts) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\", images: []}; return require(\"./linux.cjs\").listMcpImages(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.handle(\"linux:read-mcp-image\", async (ev, fileName) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").readMcpImage(fileName); }); $F.ipcMain.handle(\"linux:save-mcp-image\", async (ev, fileName) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveMcpImage(fileName); }); $F.ipcMain.handle(\"linux:get-default-model\", async ev => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getDefaultModelState(); }); $F.ipcMain.on(\"linux:report-known-models\", (ev, models) => { try { if (!B(ev, J) || !uo(ev)) return; require(\"./linux.cjs\").reportKnownModels(models); } catch {} }); $F.ipcMain.handle(\"linux:folders-get-state\", async ev => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getChatFoldersState(); }); $F.ipcMain.handle(\"linux:folders-save-state\", async (ev, patch) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveChatFoldersState(patch, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.on(\"linux:folders-sync-chat-index\", (ev, items) => { try { if (!B(ev, J) || !uo(ev)) return; require(\"./linux.cjs\").syncChatFolderIndex(items); } catch {} }); $F.ipcMain.handle(\"linux:folders-prepare-draft\", async (ev, opts) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").prepareDraftFolderForWebContents(ev.sender, opts && typeof opts.folderPath === \"string\" ? opts.folderPath : \"\"); }); $F.ipcMain.handle(\"linux:folders-prepare-virtual-draft\", async (ev, opts) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").prepareDraftVirtualGroupForWebContents(ev.sender, opts && typeof opts.groupId === \"string\" ? opts.groupId : \"\"); }); $F.ipcMain.handle(\"linux:folders-get-pending-virtual-draft\", async ev => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getPendingDraftVirtualGroup(ev.sender?.id); }); $F.ipcMain.handle(\"linux:folders-open-dir\", async (ev, opts) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").openFolderInFileManager(opts && typeof opts.folderPath === \"string\" ? opts.folderPath : \"\"); }); $F.ipcMain.handle(\"linux:memory-get-state\", async ev => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getProjectMemoryState(); }); $F.ipcMain.handle(\"linux:memory-save-scope\", async (ev, payload) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveProjectMemoryScope(payload, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.handle(\"linux:memory-set-settings\", async (ev, patch) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").setProjectMemorySettings(patch, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.handle(\"linux:memory-import-legacy\", async (ev, payload) => { if (!B(ev, J) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").importLegacyBasicMemoryScope(payload, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.handle(\"linux:btw-get-state\", async ev => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getBtwState(); }); $F.ipcMain.handle(\"linux:btw-open\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").openBtwDrawer({...(opts && typeof opts === \"object\" ? opts : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); }); $F.ipcMain.handle(\"linux:btw-close\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").closeBtwDrawer(opts && typeof opts === \"object\" ? opts : {}); }); $F.ipcMain.handle(\"linux:btw-toggle\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").toggleBtwDrawer({...(opts && typeof opts === \"object\" ? opts : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); }); $F.ipcMain.handle(\"linux:btw-reset\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").resetBtwDrawer({...(opts && typeof opts === \"object\" ? opts : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); }); $F.ipcMain.handle(\"linux:btw-set-options\", async (ev, patch) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").setBtwOptions(patch && typeof patch === \"object\" ? patch : {}); }); $F.ipcMain.handle(\"linux:btw-ask\", async (ev, payload) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !uo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").askBtwDrawer({...(payload && typeof payload === \"object\" ? payload : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); })"
+    "fix": "$F.ipcMain.on(\"gemini:open-conversation-subscribe\", ($E, $T) => { $$$BODY }); $F.ipcMain.on(\"linux:get-desktop-settings-label\", (ev, lang) => { try { ev.returnValue = require(\"./linux.cjs\").desktopSettingsLabel(typeof lang === \"string\" ? lang : \"\"); } catch { ev.returnValue = \"Desktop settings\"; } }); $F.ipcMain.on(\"linux:open-settings\", ev => { try { if (!B(ev, J) || !fo(ev)) return; A && !A.isDestroyed() && cr(A, yi() ?? void 0); } catch {} }); $F.ipcMain.handle(\"linux:get-usage\", async (ev, opts) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getUsageSnapshot(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.on(\"linux:report-usage\", (ev, snap) => { try { if (!B(ev, J) || !fo(ev)) return; require(\"./linux.cjs\").reportUsageSnapshot(snap, ev.sender?.getURL?.() || \"\"); } catch {} }); $F.ipcMain.handle(\"linux:search-connected-files\", async (ev, opts) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\", files: [], folders: []}; let _lx = require(\"./linux.cjs\"); let _url = ev.sender?.getURL?.() || \"\"; let _rawCid = opts && typeof opts.chatId === \"string\" && opts.chatId.trim() ? opts.chatId.trim() : _lx.extractChatIdFromUrl(_url); let _a3Cid = _lx.normalizeConnectorChatId(_rawCid); let _attached = null; try { let _lf = await l6(ev.sender, _a3Cid); if (_lf && Array.isArray(_lf.attached) && (typeof _lf.sandboxAvailable === \"boolean\" || (Array.isArray(_lf.mounted) && _lf.mounted.length > 0) || _lf.attached.length > 0)) _attached = _lf.attached; } catch {} return _lx.searchConnectedFiles(opts, _url, _attached); }); $F.ipcMain.handle(\"linux:list-mcp-images\", async (ev, opts) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\", images: []}; return require(\"./linux.cjs\").listMcpImages(opts, ev.sender?.getURL?.() || \"\"); }); $F.ipcMain.handle(\"linux:read-mcp-image\", async (ev, fileName) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").readMcpImage(fileName); }); $F.ipcMain.handle(\"linux:save-mcp-image\", async (ev, fileName) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveMcpImage(fileName); }); $F.ipcMain.handle(\"linux:get-default-model\", async ev => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getDefaultModelState(); }); $F.ipcMain.on(\"linux:report-known-models\", (ev, models) => { try { if (!B(ev, J) || !fo(ev)) return; require(\"./linux.cjs\").reportKnownModels(models); } catch {} }); $F.ipcMain.handle(\"linux:folders-get-state\", async ev => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getChatFoldersState(); }); $F.ipcMain.handle(\"linux:folders-save-state\", async (ev, patch) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveChatFoldersState(patch, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.on(\"linux:folders-sync-chat-index\", (ev, items) => { try { if (!B(ev, J) || !fo(ev)) return; require(\"./linux.cjs\").syncChatFolderIndex(items); } catch {} }); $F.ipcMain.handle(\"linux:folders-prepare-draft\", async (ev, opts) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").prepareDraftFolderForWebContents(ev.sender, opts && typeof opts.folderPath === \"string\" ? opts.folderPath : \"\"); }); $F.ipcMain.handle(\"linux:folders-prepare-virtual-draft\", async (ev, opts) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").prepareDraftVirtualGroupForWebContents(ev.sender, opts && typeof opts.groupId === \"string\" ? opts.groupId : \"\"); }); $F.ipcMain.handle(\"linux:folders-get-pending-virtual-draft\", async ev => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getPendingDraftVirtualGroup(ev.sender?.id); }); $F.ipcMain.handle(\"linux:folders-open-dir\", async (ev, opts) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").openFolderInFileManager(opts && typeof opts.folderPath === \"string\" ? opts.folderPath : \"\"); }); $F.ipcMain.handle(\"linux:memory-get-state\", async ev => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getProjectMemoryState(); }); $F.ipcMain.handle(\"linux:memory-save-scope\", async (ev, payload) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").saveProjectMemoryScope(payload, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.handle(\"linux:memory-set-settings\", async (ev, patch) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").setProjectMemorySettings(patch, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.handle(\"linux:memory-import-legacy\", async (ev, payload) => { if (!B(ev, J) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").importLegacyBasicMemoryScope(payload, {senderId: ev.sender?.id ?? null}); }); $F.ipcMain.handle(\"linux:btw-get-state\", async ev => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").getBtwState(); }); $F.ipcMain.handle(\"linux:btw-open\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").openBtwDrawer({...(opts && typeof opts === \"object\" ? opts : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); }); $F.ipcMain.handle(\"linux:btw-close\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").closeBtwDrawer(opts && typeof opts === \"object\" ? opts : {}); }); $F.ipcMain.handle(\"linux:btw-toggle\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").toggleBtwDrawer({...(opts && typeof opts === \"object\" ? opts : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); }); $F.ipcMain.handle(\"linux:btw-reset\", async (ev, opts) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").resetBtwDrawer({...(opts && typeof opts === \"object\" ? opts : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); }); $F.ipcMain.handle(\"linux:btw-set-options\", async (ev, patch) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").setBtwOptions(patch && typeof patch === \"object\" ? patch : {}); }); $F.ipcMain.handle(\"linux:btw-ask\", async (ev, payload) => { if ((!B(ev, J) && !require(\"./linux.cjs\").isInternalBtwWebContents(ev.sender)) || !fo(ev)) return {ok: !1, error: \"unauthorized\"}; return require(\"./linux.cjs\").askBtwDrawer({...(payload && typeof payload === \"object\" ? payload : {}), senderUrl: ev.sender?.getURL?.() || \"\"}); })"
   },
   {
     "id": "linux-preload-early-userscripts",
@@ -1340,9 +1343,9 @@
       "expectedMatches": "1"
     },
     "rule": {
-      "pattern": "rE(qu)"
+      "pattern": "cE(ju)"
     },
-    "fix": "rE(qu), require(\"./linux.cjs\").initCuaControl({stopCua: () => wE({cmd: \"CUA_STOP\"})}), require(\"./linux-auth.cjs\").isNativeSignInEnabled() ? require(\"./linux-auth.cjs\").initConnectorBridge({setToken: Jl, clearAccount: pE, onTokenRequest: CE, isAuthenticated: () => $i !== \"\", onAuthChanged: () => Ig()}) : require(\"./linux.cjs\").initConnectorAuth({setToken: Jl, clearAccount: pE, onTokenRequest: CE, isAuthenticated: () => $i !== \"\", onAuthChanged: () => Ig(), sendSandboxPolicy: p => wE({cmd: \"SET_SANDBOX_POLICY\", command_sandbox: p.commandSandbox, restrict_file_tools: p.restrictFileTools, browser_tools: p.browserTools, browser_script_tools: p.browserScriptTools, use_antigravity_mcp: p.useAntigravityMcp, file_backups: p.fileBackups})})"
+    "fix": "cE(ju), require(\"./linux.cjs\").initCuaControl({stopCua: () => RE({cmd: \"CUA_STOP\"})}), require(\"./linux-auth.cjs\").isNativeSignInEnabled() ? require(\"./linux-auth.cjs\").initConnectorBridge({setToken: Zl, clearAccount: _E, onTokenRequest: AE, isAuthenticated: () => $i !== \"\", onAuthChanged: () => Og()}) : require(\"./linux.cjs\").initConnectorAuth({setToken: Zl, clearAccount: _E, onTokenRequest: AE, isAuthenticated: () => $i !== \"\", onAuthChanged: () => Og(), sendSandboxPolicy: p => RE({cmd: \"SET_SANDBOX_POLICY\", command_sandbox: p.commandSandbox, restrict_file_tools: p.restrictFileTools, browser_tools: p.browserTools, browser_script_tools: p.browserScriptTools, use_antigravity_mcp: p.useAntigravityMcp, file_backups: p.fileBackups})})"
   },
   {
     "id": "linux-tasks-auth-fields",
@@ -1434,7 +1437,7 @@
     "rule": {
       "pattern": "$K.handleIpc(\"settings:open-windows-update\", $HANDLER)"
     },
-    "fix": "$K.handleIpc(\"settings:open-windows-update\", $HANDLER), $K.handleIpc(\"settings:get-close-to-tray\", ev => { if (!B(ev, $)) return null; let msgs = require(\"./linux.cjs\").settingsMessages(); return {enabled: ie(\"closeToTray\", !0) !== !1, label: msgs.linux_close_to_tray_label, desc: msgs.linux_close_to_tray_desc}; }), $K.handleIpc(\"settings:set-close-to-tray\", (ev, val) => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let next = val !== !1; re(\"closeToTray\", next); return {ok: !0, enabled: ie(\"closeToTray\", !0) !== !1}; }), $K.handleIpc(\"settings:authorize-tasks\", async ev => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let auth = require(\"./linux-auth.cjs\").isNativeSignInEnabled() ? require(\"./linux-auth.cjs\") : require(\"./linux.cjs\"); let res = await auth.authorizeTasks(); await Ig(); return {...res, ...auth.connectorAuthFields()}; }), $K.handleIpc(\"settings:disconnect-tasks\", async ev => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let native = require(\"./linux-auth.cjs\").isNativeSignInEnabled(); if (native) await Di({summonToCursor: !1}); else require(\"./linux.cjs\").clearConnectorAuth(); await Ig(); return {ok: !0, ...(native ? require(\"./linux-auth.cjs\") : require(\"./linux.cjs\")).connectorAuthFields()}; }), $K.handleIpc(\"settings:set-sandbox-policy\", async (ev, patch) => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let res = await require(\"./linux.cjs\").setSandboxPolicy(patch); let native = require(\"./linux-auth.cjs\").isNativeSignInEnabled(); if (native && res && res.ok !== !1) { try { let ipcRes = await wE({cmd: \"SET_SANDBOX_POLICY\", command_sandbox: res.commandSandbox, restrict_file_tools: res.restrictFileTools, browser_tools: res.browserTools, browser_script_tools: res.browserScriptTools, use_antigravity_mcp: res.useAntigravityMcp, file_backups: res.fileBackups}); if (!ipcRes || ipcRes.ok === !1) h.warn(\"connector_ipc\", \"SET_SANDBOX_POLICY did not apply cleanly:\", ipcRes?.error || \"no reply\"); } catch (err) { h.warn(\"connector_ipc\", \"SET_SANDBOX_POLICY failed:\", err?.message || err); } } await Ig(); return {...res, ...(native ? require(\"./linux-auth.cjs\") : require(\"./linux.cjs\")).connectorAuthFields()}; }), require(\"./linux-userscripts.cjs\").registerSettingsIpc($K, ev => B(ev, $)), require(\"./linux-whats-new.cjs\").registerSettingsIpc($K, ev => B(ev, $), () => Xc()), $K.handleIpc(\"settings:get-ui-zoom\", ev => B(ev, $) ? require(\"./linux.cjs\").getUiZoomState() : {ok: !1, error: \"Unauthorized.\"}), $K.handleIpc(\"settings:set-ui-zoom\", (ev, zoomFactor) => B(ev, $) ? require(\"./linux.cjs\").setUiZoomFactor(zoomFactor) : {ok: !1, error: \"Unauthorized.\"}), $K.handleIpc(\"settings:get-default-model\", ev => B(ev, $) ? require(\"./linux.cjs\").getDefaultModelState() : {ok: !1, error: \"Unauthorized.\"}), $K.handleIpc(\"settings:set-default-model\", (ev, model) => B(ev, $) ? require(\"./linux.cjs\").setDefaultModel(model) : {ok: !1, error: \"Unauthorized.\"})"
+    "fix": "$K.handleIpc(\"settings:open-windows-update\", $HANDLER), $K.handleIpc(\"settings:get-close-to-tray\", ev => { if (!B(ev, $)) return null; let msgs = require(\"./linux.cjs\").settingsMessages(); return {enabled: ie(\"closeToTray\", !0) !== !1, label: msgs.linux_close_to_tray_label, desc: msgs.linux_close_to_tray_desc}; }), $K.handleIpc(\"settings:set-close-to-tray\", (ev, val) => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let next = val !== !1; re(\"closeToTray\", next); return {ok: !0, enabled: ie(\"closeToTray\", !0) !== !1}; }), $K.handleIpc(\"settings:authorize-tasks\", async ev => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let auth = require(\"./linux-auth.cjs\").isNativeSignInEnabled() ? require(\"./linux-auth.cjs\") : require(\"./linux.cjs\"); let res = await auth.authorizeTasks(); await Og(); return {...res, ...auth.connectorAuthFields()}; }), $K.handleIpc(\"settings:disconnect-tasks\", async ev => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let native = require(\"./linux-auth.cjs\").isNativeSignInEnabled(); if (native) await Di({summonToCursor: !1}); else require(\"./linux.cjs\").clearConnectorAuth(); await Og(); return {ok: !0, ...(native ? require(\"./linux-auth.cjs\") : require(\"./linux.cjs\")).connectorAuthFields()}; }), $K.handleIpc(\"settings:set-sandbox-policy\", async (ev, patch) => { if (!B(ev, $)) return {ok: !1, error: \"Unauthorized.\"}; let res = await require(\"./linux.cjs\").setSandboxPolicy(patch); let native = require(\"./linux-auth.cjs\").isNativeSignInEnabled(); if (native && res && res.ok !== !1) { try { let ipcRes = await RE({cmd: \"SET_SANDBOX_POLICY\", command_sandbox: res.commandSandbox, restrict_file_tools: res.restrictFileTools, browser_tools: res.browserTools, browser_script_tools: res.browserScriptTools, use_antigravity_mcp: res.useAntigravityMcp, file_backups: res.fileBackups}); if (!ipcRes || ipcRes.ok === !1) h.warn(\"connector_ipc\", \"SET_SANDBOX_POLICY did not apply cleanly:\", ipcRes?.error || \"no reply\"); } catch (err) { h.warn(\"connector_ipc\", \"SET_SANDBOX_POLICY failed:\", err?.message || err); } } await Og(); return {...res, ...(native ? require(\"./linux-auth.cjs\") : require(\"./linux.cjs\")).connectorAuthFields()}; }), require(\"./linux-userscripts.cjs\").registerSettingsIpc($K, ev => B(ev, $)), require(\"./linux-whats-new.cjs\").registerSettingsIpc($K, ev => B(ev, $), () => Jc()), $K.handleIpc(\"settings:get-ui-zoom\", ev => B(ev, $) ? require(\"./linux.cjs\").getUiZoomState() : {ok: !1, error: \"Unauthorized.\"}), $K.handleIpc(\"settings:set-ui-zoom\", (ev, zoomFactor) => B(ev, $) ? require(\"./linux.cjs\").setUiZoomFactor(zoomFactor) : {ok: !1, error: \"Unauthorized.\"}), $K.handleIpc(\"settings:get-default-model\", ev => B(ev, $) ? require(\"./linux.cjs\").getDefaultModelState() : {ok: !1, error: \"Unauthorized.\"}), $K.handleIpc(\"settings:set-default-model\", (ev, model) => B(ev, $) ? require(\"./linux.cjs\").setDefaultModel(model) : {ok: !1, error: \"Unauthorized.\"})"
   },
   {
     "id": "linux-settings-preload-authorize-tasks",
@@ -1982,7 +1985,7 @@
       "kind": "arrow_function",
       "pattern": "async () => { $DC = $ACCT, $LS = !1; let $R = $YR(\"startup_or_refresh\"); $OS = $R; let $S = Date.now(), $INFO = $FE?.getActiveAccountInfo?.() ?? $FE?.getRuntimeAuthInfo?.()?.accountInfo, $EXP = Number($INFO?.signinCookiesExpirationTimeMs), $HAD_COOKIES = $INFO?.hasSigninCookies !== !1 && Number.isFinite($EXP) && $EXP > $S, $A = !1; for (let $L = 1; $L <= $SB; $L++) { $$$LOOP } if ($I()) return; if ($NU({trigger: $R, overlayVisible: $SE, ok: $A, stoppedOnPrecondition: !$A && $FU === $AB, lastCause: $DA, durationMs: Date.now() - $S}), !$A) { $WC = null, $WD = null, $LA = !1, $LOG.warn(\"sign_in\", \"Cookie exchange failed after retry\"), $PT = $SE, $FAIL(\"cookie_exchange_failed\"); return } if ($LS = !0, $O0) { $WC = null, $WD = null, $LA = !1; return } $IO(), $UU = !1; let $SILENT_NATIVE = !$SE && $HAD_COOKIES && $R === \"startup_or_refresh\" && !$KG && !$AC; if ($Z && !$Z.isDestroyed()) if ($JR = !1, $SE && typeof $Z.on == \"function\") $DB($Z), $HE(), $FT(), $WC = null, $WD = null, $LA = !1, $II($Z); else { let $F = $SE; $F && $EA(), $CU(), $FT(); let $M = $WC, $Y = $WD, $D = $LA; $WC = null, $WD = null, $LA = !1; let $U = typeof $Z.getURL == \"function\" ? $Z.getURL() : \"\", $T = $IS_GEMINI($U) && !$IS_AUTH_URL($U); !$SILENT_NATIVE || !$T ? $II($Z) : $M && !$M.isDestroyed() && $M === $Z && !$M.isLoading?.() && !$M.isLoadingMainFrame?.() && (!$Y || $Y()) && $II($M), !$F && !$HAD_COOKIES && !$MC_VIS() ? $MC_RELOAD() : $D && $B0() } else { let $F = $SE; $F && $EA(), $CU(), $FT(); let $M = $LA; $WC = null, $WD = null, $LA = !1, $SILENT_NATIVE || ($JR = !0), !$F && !$HAD_COOKIES && !$MC_VIS() ? $MC_RELOAD() : $M && $B0() } }"
     },
-    "fix": "async () => { let _bg = require(\"./linux-auth.cjs\").consumeProactiveCookieRefresh(); $DC = $ACCT, $LS = !1; let $R = $YR(\"startup_or_refresh\"); $OS = $R; let $S = Date.now(), $INFO = $FE?.getActiveAccountInfo?.() ?? $FE?.getRuntimeAuthInfo?.()?.accountInfo, $EXP = Number($INFO?.signinCookiesExpirationTimeMs), $HAD_COOKIES = $INFO?.hasSigninCookies !== !1 && Number.isFinite($EXP) && $EXP > $S, $A = !1; _bg || $HAD_COOKIES || S2(); for (let $L = 1; $L <= $SB; $L++) { $$$LOOP } if ($I()) return; if ($NU({trigger: $R, overlayVisible: $SE, ok: $A, stoppedOnPrecondition: !$A && $FU === $AB, lastCause: $DA, durationMs: Date.now() - $S}), !$A) { $WC = null, $WD = null, $LA = !1, $LOG.warn(\"sign_in\", \"Cookie exchange failed after retry\"), $PT = $SE, $FAIL(\"cookie_exchange_failed\"), require(\"./linux-auth.cjs\").notifyCookieExchangeFailed(_bg); return } if ($LS = !0, $O0) { $WC = null, $WD = null, $LA = !1; return } $IO(), $UU = !1; let _silent = _bg && !$SE && $R === \"startup_or_refresh\", $SILENT_NATIVE = !$SE && $HAD_COOKIES && $R === \"startup_or_refresh\" && !$KG && !$AC; if ($Z && !$Z.isDestroyed()) { $JR = !1; if ($SE && typeof $Z.on == \"function\") { $DB($Z), $HE(), $FT(), $WC = null, $WD = null, $LA = !1, $II($Z); } else { let $F = $SE; $F && $EA(), $CU(), $FT(); let $M = $WC, $Y = $WD, $D = $LA; $WC = null, $WD = null, $LA = !1; let $U = typeof $Z.getURL == \"function\" ? $Z.getURL() : \"\", $T = $IS_GEMINI($U) && !$IS_AUTH_URL($U); if (!($SILENT_NATIVE || _silent) || !$T) $II($Z); else if ($M && !$M.isDestroyed() && $M === $Z && !$M.isLoading?.() && !$M.isLoadingMainFrame?.() && (!$Y || $Y())) $II($M); if ((!_silent && !$F && !$HAD_COOKIES && !$MC_VIS()) || (_silent && !$MC_VIS() && yD() === \"initial\")) $MC_RELOAD(); else if ($D) $B0(); } } else { let $F = $SE; $F && $EA(), $CU(), $FT(); let $M = $LA; $WC = null, $WD = null, $LA = !1, ($SILENT_NATIVE || _silent) || ($JR = !0); if ((!_silent && !$F && !$HAD_COOKIES && !$MC_VIS()) || (_silent && !$MC_VIS() && yD() === \"initial\")) $MC_RELOAD(); else if ($M) $B0(); } }"
+    "fix": "async () => { let _bg = require(\"./linux-auth.cjs\").consumeProactiveCookieRefresh(); $DC = $ACCT, $LS = !1; let $R = $YR(\"startup_or_refresh\"); $OS = $R; let $S = Date.now(), $INFO = $FE?.getActiveAccountInfo?.() ?? $FE?.getRuntimeAuthInfo?.()?.accountInfo, $EXP = Number($INFO?.signinCookiesExpirationTimeMs), $HAD_COOKIES = $INFO?.hasSigninCookies !== !1 && Number.isFinite($EXP) && $EXP > $S, $A = !1; _bg || $HAD_COOKIES || k2(); for (let $L = 1; $L <= $SB; $L++) { $$$LOOP } if ($I()) return; if ($NU({trigger: $R, overlayVisible: $SE, ok: $A, stoppedOnPrecondition: !$A && $FU === $AB, lastCause: $DA, durationMs: Date.now() - $S}), !$A) { $WC = null, $WD = null, $LA = !1, $LOG.warn(\"sign_in\", \"Cookie exchange failed after retry\"), $PT = $SE, $FAIL(\"cookie_exchange_failed\"), require(\"./linux-auth.cjs\").notifyCookieExchangeFailed(_bg); return } if ($LS = !0, $O0) { $WC = null, $WD = null, $LA = !1; return } $IO(), $UU = !1; let _silent = _bg && !$SE && $R === \"startup_or_refresh\", $SILENT_NATIVE = !$SE && $HAD_COOKIES && $R === \"startup_or_refresh\" && !$KG && !$AC; if ($Z && !$Z.isDestroyed()) { $JR = !1; if ($SE && typeof $Z.on == \"function\") { $DB($Z), $HE(), $FT(), $WC = null, $WD = null, $LA = !1, $II($Z); } else { let $F = $SE; $F && $EA(), $CU(), $FT(); let $M = $WC, $Y = $WD, $D = $LA; $WC = null, $WD = null, $LA = !1; let $U = typeof $Z.getURL == \"function\" ? $Z.getURL() : \"\", $T = $IS_GEMINI($U) && !$IS_AUTH_URL($U); if (!($SILENT_NATIVE || _silent) || !$T) $II($Z); else if ($M && !$M.isDestroyed() && $M === $Z && !$M.isLoading?.() && !$M.isLoadingMainFrame?.() && (!$Y || $Y())) $II($M); if ((!_silent && !$F && !$HAD_COOKIES && !$MC_VIS()) || (_silent && !$MC_VIS() && ND() === \"initial\")) $MC_RELOAD(); else if ($D) $B0(); } } else { let $F = $SE; $F && $EA(), $CU(), $FT(); let $M = $LA; $WC = null, $WD = null, $LA = !1, ($SILENT_NATIVE || _silent) || ($JR = !0); if ((!_silent && !$F && !$HAD_COOKIES && !$MC_VIS()) || (_silent && !$MC_VIS() && ND() === \"initial\")) $MC_RELOAD(); else if ($M) $B0(); } }"
   },
   {
     "id": "linux-turn-lifecycle-republish-on-start",
@@ -2069,7 +2072,7 @@
         "stopBy": "end"
       }
     },
-    "fix": "$T.webContents.on(\"render-process-gone\", ($E, $N) => { $ST.handleRenderProcessGone($T, $N) }), require(\"./linux.cjs\").attachMinichatContextMenu($T, params => Rne(params, $T.webContents, () => { $T.isDestroyed() || $T.webContents.isDestroyed() || $T.webContents.reloadIgnoringCache(); }), delta => { w.activeNativeDialogCount = Math.max(0, w.activeNativeDialogCount + delta); })"
+    "fix": "$T.webContents.on(\"render-process-gone\", ($E, $N) => { $ST.handleRenderProcessGone($T, $N) }), require(\"./linux.cjs\").attachMinichatContextMenu($T, params => Gne(params, $T.webContents, () => { $T.isDestroyed() || $T.webContents.isDestroyed() || $T.webContents.reloadIgnoringCache(); }), delta => { b.activeNativeDialogCount = Math.max(0, b.activeNativeDialogCount + delta); })"
   },
   {
     "id": "linux-cdp-configure",
@@ -2345,7 +2348,7 @@
     "fix": "((!require(\"./linux.cjs\").isWaylandSession() && ($I.x !== $T.x || $I.y !== $T.y)) || $I.width !== $T.width || $I.height !== $T.height) && $APPLY($WIN, $I, $E)"
   },
   {
-    "id": "linux-main-focus-only-when-focused",
+    "id": "linux-focus-main-view-only-when-focused",
     "language": "JavaScript",
     "files": [
       "src/main.js"
@@ -2355,9 +2358,23 @@
     },
     "rule": {
       "kind": "function_declaration",
-      "pattern": "function $FN() { !$WIN || $WIN.isDestroyed() || !$WIN.isVisible() || !$VIEW || $VIEW.webContents.isDestroyed() || $A() || $B() || $C() || $D() || $VIEW.webContents.focus() }"
+      "pattern": "function $FN() { $COND || $VIEW.webContents.focus() }",
+      "all": [
+        {
+          "has": {
+            "pattern": "!$WIN || $WIN.isDestroyed() || !$WIN.isVisible()",
+            "stopBy": "end"
+          }
+        },
+        {
+          "has": {
+            "pattern": "$VIEW.webContents.isDestroyed()",
+            "stopBy": "end"
+          }
+        }
+      ]
     },
-    "fix": "function $FN() { !$WIN || $WIN.isDestroyed() || !$WIN.isVisible() || (typeof $WIN.isMinimized == \"function\" && $WIN.isMinimized()) || (typeof $WIN.isFocused == \"function\" && !$WIN.isFocused()) || !$VIEW || $VIEW.webContents.isDestroyed() || $A() || $B() || $C() || $D() || $VIEW.webContents.focus(); }"
+    "fix": "function $FN() { $COND || require(\"./linux.cjs\").focusWebContentsIfWindowFocused($WIN, $VIEW); }"
   },
   {
     "id": "linux-overlay-focus-only-when-focused",
@@ -2573,5 +2590,237 @@
       }
     },
     "fix": "setTimeout(() => { require(\"./linux.cjs\").finishQuit(); }, 0)"
+  },
+  {
+    "id": "linux-clear-punctual-lease-on-turn-complete",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { if ($WH === null && $L.size === 0) return $DE ? [] : null; let $T = $DB(), $E = new Set($WH ?? []); for (let [$N, $I] of $L.entries()) $DM($I.environment, $T) && $E.add($N); return Array.from($E) }"
+    },
+    "fix": "function $FN() { let _prev = $FN._prevWh || [], _cur = $WH ?? []; for (let _k of _prev) { if (!_cur.includes(_k)) { let _lease = $L.get(_k); if (_lease) { clearTimeout(_lease.timer); $L.delete(_k); } } } $FN._prevWh = [..._cur]; if ($WH === null && $L.size === 0) return $DE ? [] : null; let $T = $DB(), $E = new Set($WH ?? []); for (let [$N, $I] of $L.entries()) $DM($I.environment, $T) && $E.add($N); return Array.from($E); }"
+  },
+  {
+    "id": "linux-stc-lazy-create",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "pattern": "try { $CREATE() } catch {}",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {
+          "pattern": "\"stc:audio-data\"",
+          "stopBy": "end"
+        },
+        "stopBy": "end"
+      }
+    },
+    "fix": "void 0;"
+  },
+  {
+    "id": "linux-stc-cancel-idle-on-reuse",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "pattern": "if ($WIN && !$WIN.isDestroyed()) return $WIN;",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {
+          "pattern": "\"stc_pill_preload.js\"",
+          "stopBy": "end"
+        },
+        "stopBy": "end"
+      }
+    },
+    "fix": "if ($WIN && !$WIN.isDestroyed()) { if ($WIN.__linuxStcIdleTimer) { clearTimeout($WIN.__linuxStcIdleTimer); $WIN.__linuxStcIdleTimer = null; } return $WIN; }"
+  },
+  {
+    "id": "linux-stc-bind-destroy-hook",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "pattern": "$E.webContents.on(\"render-process-gone\", ($I, $R) => { $WIN === $E && ($LOG, $DESTROY(), $HO?.()) })",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {
+          "pattern": "\"stc_pill_preload.js\"",
+          "stopBy": "end"
+        },
+        "stopBy": "end"
+      }
+    },
+    "fix": "($E.__linuxStcDestroy = () => $DESTROY(), $E.on(\"show\", () => { if ($E.__linuxStcIdleTimer) { clearTimeout($E.__linuxStcIdleTimer); $E.__linuxStcIdleTimer = null; } }), $E.on(\"closed\", () => { if ($E.__linuxStcIdleTimer) { clearTimeout($E.__linuxStcIdleTimer); $E.__linuxStcIdleTimer = null; } }), $E.webContents.on(\"render-process-gone\", ($I, $R) => { $WIN === $E && ($LOG, $DESTROY(), $HO?.()) }))"
+  },
+  {
+    "id": "linux-stc-idle-hide-destroy",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { $WIN && !$WIN.isDestroyed() && ($YA({status: \"hide\"}), $WIN.hide(), $WIN.webContents.setBackgroundThrottling?.(!0)), $VI($DS) }"
+    },
+    "fix": "function $FN() { let _w = $WIN; _w && !_w.isDestroyed() && ($YA({status: \"hide\"}), _w.hide(), _w.webContents.setBackgroundThrottling?.(!0)), $VI($DS); if (_w && !_w.isDestroyed()) { if (_w.__linuxStcIdleTimer) clearTimeout(_w.__linuxStcIdleTimer); _w.__linuxStcIdleTimer = setTimeout(() => { _w.__linuxStcIdleTimer = null; if ($WIN === _w && !_w.isDestroyed() && !_w.isVisible?.()) _w.__linuxStcDestroy?.(); }, 60000); _w.__linuxStcIdleTimer.unref?.(); } }"
+  },
+  {
+    "id": "linux-stc-destroy-clear-timer",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { let $T = $WIN; if ($WIN = null, $G = !1, $KA = null, $T && !$T.isDestroyed()) { try { $T.webContents.send(\"stc:update\", {status: \"hide\"}) } catch {} $T.hide(), $T.close() } $VI($DS) }"
+    },
+    "fix": "function $FN() { let $T = $WIN; if ($T && $T.__linuxStcIdleTimer) { clearTimeout($T.__linuxStcIdleTimer); $T.__linuxStcIdleTimer = null; } if ($WIN = null, $G = !1, $KA = null, $T && !$T.isDestroyed()) { try { $T.webContents.send(\"stc:update\", {status: \"hide\"}) } catch {} $T.hide(), $T.close() } $VI($DS); }"
+  },
+  {
+    "id": "linux-findbar-idle-reset",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { $BE = null, $PU = null, $XC = null, $FL = null, $SX = !1, $CX = !1 }"
+    },
+    "fix": "function $FN() { if ($BE?._idleDestroyTimer) { clearTimeout($BE._idleDestroyTimer); $BE._idleDestroyTimer = null; } $BE = null, $PU = null, $XC = null, $FL = null, $SX = !1, $CX = !1; }"
+  },
+  {
+    "id": "linux-findbar-idle-open",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { let $T = $BE; if (!$T || !$PU) return; if (!$SX) { $SX = !0; let $N = new $SV.WebContentsView({webPreferences: {preload: $CV.join(__dirname, \"find_bar\", \"find_bar_preload.js\"), nodeIntegration: !1, contextIsolation: !0, sandbox: !0}}); $TS.trackView($N), $$$INIT } let $E = $T.view; if (!(!$E || $E.webContents.isDestroyed())) { if (!$T.visible) { $E.setVisible(!0), $T.visible = !0; let {width: $W} = $PU.getContentBounds(); $E.setBounds($IE($W, $PI)) } $CX && ($E.webContents.focus(), $E.webContents.send($YV)) } }"
+    },
+    "fix": "function $FN() { let $T = $BE; if (!$T || !$PU) return; if ($T._idleDestroyTimer) { clearTimeout($T._idleDestroyTimer); $T._idleDestroyTimer = null; } $T._destroyIdle = () => { if ($T._idleDestroyTimer) { clearTimeout($T._idleDestroyTimer); $T._idleDestroyTimer = null; } if ($BE !== $T || $T.visible) return; let _v = $T.view; $T.view = null; $SX = !1; $CX = !1; if (_v) { if ($PU && !$PU.isDestroyed() && $PU.contentView) { try { $PU.contentView.removeChildView(_v); } catch {} } try { $TS.untrackView(_v); } catch {} try { _v.webContents.isDestroyed() || _v.webContents.close(); } catch {} } }; if (!$SX) { $SX = !0; let $N = new $SV.WebContentsView({webPreferences: {preload: $CV.join(__dirname, \"find_bar\", \"find_bar_preload.js\"), nodeIntegration: !1, contextIsolation: !0, sandbox: !0}}); $TS.trackView($N), $$$INIT } let $E = $T.view; if (!(!$E || $E.webContents.isDestroyed())) { if (!$T.visible) { $E.setVisible(!0), $T.visible = !0; let {width: $W} = $PU.getContentBounds(); $E.setBounds($IE($W, $PI)) } $CX && ($E.webContents.focus(), $E.webContents.send($YV)) } }"
+  },
+  {
+    "id": "linux-findbar-idle-close",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { !$BE || !$BE.visible || !$PU || ($BE.view && !$BE.view.webContents.isDestroyed() && $BE.view.setVisible(!1), $BE.visible = !1, $BE.lastQuery = \"\", $XC?.stopFindInPage(\"clearSelection\"), $BN($PU, {attachedContentWc: $XC, excludeView: $BE?.view, shouldSkipDeferredFocus: () => $DM()})) }"
+    },
+    "fix": "function $FN() { if (!$BE || !$BE.visible || !$PU) return; $BE.view && !$BE.view.webContents.isDestroyed() && $BE.view.setVisible(!1); $BE.visible = !1; $BE.lastQuery = \"\"; $XC?.stopFindInPage(\"clearSelection\"); $BN($PU, {attachedContentWc: $XC, excludeView: $BE?.view, shouldSkipDeferredFocus: () => $DM()}); let _cur = $BE; if (_cur._idleDestroyTimer) clearTimeout(_cur._idleDestroyTimer); _cur._idleDestroyTimer = setTimeout(() => { _cur._idleDestroyTimer = null; if ($BE === _cur && !_cur.visible) _cur._destroyIdle?.(); }, 30000); _cur._idleDestroyTimer.unref?.(); }"
+  },
+  {
+    "id": "linux-backbar-idle-destroy",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "lexical_declaration",
+      "pattern": "let $R = () => { if ($DL) return $DL; let $A = new $PV.WebContentsView({webPreferences: {preload: $GV.join(__dirname, \"back_bar\", \"back_bar_preload.js\"), nodeIntegration: !1, contextIsolation: !0, sandbox: !0}}); return $DL = $A, $UL.trackView($A), $A.setBackgroundColor(\"#00000000\"), $T.contentView.addChildView($A), $A.setVisible(!1), $TT($A.webContents), $I(), $A.webContents.loadURL($AE(\"back_bar\", \"back_bar.html\")), $A.webContents.on(\"dom-ready\", () => { $QE($A.webContents); let $LBL = JSON.stringify($V(\"back_to_gemini\")); $A.webContents.executeJavaScript(`document.getElementById('label').textContent = ${$LBL};`) }), $A }, $O = $ARG => { let $L = !$PE($ARG) && !$NE($ARG); if (!$L && !$DL) return; let $C = $R(); $C.webContents.isDestroyed() || ($C.setVisible($L), $I(), $N($L ? $FV : 0)) };",
+      "inside": {
+        "kind": "function_declaration",
+        "has": {
+          "pattern": "\"back_bar_preload.js\"",
+          "stopBy": "end"
+        },
+        "stopBy": "end"
+      }
+    },
+    "fix": "let _backBarIdleTimer = null, _backBarVisible = !1, _clearBackBarIdle = () => { if (_backBarIdleTimer) { clearTimeout(_backBarIdleTimer); _backBarIdleTimer = null; } }, _destroyBackBarIdle = _target => { _clearBackBarIdle(); if (_backBarVisible || !$DL || (_target && $DL !== _target)) return; let _v = $DL; $DL = null; if ($T && !$T.isDestroyed() && $T.contentView) { try { $T.contentView.removeChildView(_v); } catch {} } try { $UL.untrackView(_v); } catch {} try { _v.webContents.isDestroyed() || _v.webContents.close(); } catch {} }; $UL.onWindow($T, \"closed\", _clearBackBarIdle); let $R = () => { if ($DL && !$DL.webContents.isDestroyed()) return $DL; $DL = null; let $A = new $PV.WebContentsView({webPreferences: {preload: $GV.join(__dirname, \"back_bar\", \"back_bar_preload.js\"), nodeIntegration: !1, contextIsolation: !0, sandbox: !0}}); return $DL = $A, $UL.trackView($A), $A.setBackgroundColor(\"#00000000\"), $T.contentView.addChildView($A), $A.setVisible(!1), $TT($A.webContents), $I(), $A.webContents.loadURL($AE(\"back_bar\", \"back_bar.html\")), $A.webContents.on(\"dom-ready\", () => { $QE($A.webContents); let $LBL = JSON.stringify($V(\"back_to_gemini\")); $A.webContents.executeJavaScript(`document.getElementById('label').textContent = ${$LBL};`) }), $A }, $O = $ARG => { let $L = !$PE($ARG) && !$NE($ARG); _backBarVisible = $L; if ($L) _clearBackBarIdle(); if (!$L && !$DL) { _clearBackBarIdle(); return; } let $C = $R(); if (!$C.webContents.isDestroyed()) { $C.setVisible($L); $I(); $N($L ? $FV : 0); } if (!$L) { _clearBackBarIdle(); let _target = $DL; _backBarIdleTimer = setTimeout(() => { _backBarIdleTimer = null; _destroyBackBarIdle(_target); }, 30000); _backBarIdleTimer.unref?.(); } };"
+  },
+  {
+    "id": "linux-disable-crashpad",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { $$$BODY }",
+      "has": {
+        "pattern": "\"Failed to initialize Electron Crashpad reporting\"",
+        "stopBy": "end"
+      }
+    },
+    "fix": "function $FN() { if (process.platform !== \"win32\") return; $$$BODY }"
+  },
+  {
+    "id": "linux-disable-memory-diagnostics-poll",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN($T = {}) { $IX(), $IO = $T, $KF(); let $N = ($T.setInterval ?? (($I, $R) => setInterval($I, $R)))($KF, $NNE); $N.unref?.(), $EW = $N }"
+    },
+    "fix": "function $FN($T = {}) { if (process.platform !== \"win32\") { $IX(); return; } $IX(), $IO = $T, $KF(); let $N = ($T.setInterval ?? (($I, $R) => setInterval($I, $R)))($KF, $NNE); $N.unref?.(), $EW = $N; }"
+  },
+  {
+    "id": "linux-disable-memory-diagnostics-sample",
+    "language": "JavaScript",
+    "files": [
+      "src/main.js"
+    ],
+    "metadata": {
+      "expectedMatches": "1"
+    },
+    "rule": {
+      "kind": "function_declaration",
+      "pattern": "function $FN() { $$$BODY }",
+      "has": {
+        "pattern": "\"Failed to sample memory diagnostics metrics\"",
+        "stopBy": "end"
+      }
+    },
+    "fix": "function $FN() { if (process.platform !== \"win32\") return; $$$BODY }"
   }
 ]

@@ -472,6 +472,18 @@ function createWindowManager(deps = {}) {
     }
   }
 
+  function focusWebContentsIfWindowFocused(win, target) {
+    if (!win || win.isDestroyed?.()) return false;
+    if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
+    if (typeof win.isMinimized === 'function' && win.isMinimized()) return false;
+    if (typeof win.isFocused === 'function' && !win.isFocused()) return false;
+    const wc = target && typeof target.focus === 'function' ? target : target?.webContents;
+    if (!wc || wc.isDestroyed?.()) return false;
+    if (typeof wc.isFocused === 'function' && wc.isFocused()) return false;
+    wc.focus();
+    return true;
+  }
+
   function syncMinichatMouseEvents(win, state, stopPoll) {
     if (!state) return;
     if (state.ignoresMouseEvents) {
@@ -819,6 +831,47 @@ function createWindowManager(deps = {}) {
     };
   })()`;
 
+  const USAGE_BLOCKED_RESOURCE_TYPES = new Set(['image', 'font', 'media']);
+  const usageBlockedBySession = new Map(); // session -> Set<webContentsId>
+
+  function attachUsageRequestFilter(wc) {
+    const sess = wc?.session;
+    const wcId = wc?.id;
+    if (!sess?.webRequest || typeof sess.webRequest.onBeforeRequest !== 'function' || typeof wcId !== 'number') {
+      return () => {};
+    }
+    let idSet = usageBlockedBySession.get(sess);
+    if (!idSet) {
+      idSet = new Set();
+      usageBlockedBySession.set(sess, idSet);
+      try {
+        sess.webRequest.onBeforeRequest({urls: ['*://*/*']}, (details, callback) => {
+          const cancel = Boolean(
+            idSet.has(details?.webContentsId) &&
+            USAGE_BLOCKED_RESOURCE_TYPES.has(details?.resourceType)
+          );
+          callback({cancel});
+        });
+      } catch {
+        usageBlockedBySession.delete(sess);
+        return () => {};
+      }
+    }
+    idSet.add(wcId);
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      idSet.delete(wcId);
+      if (idSet.size === 0 && usageBlockedBySession.get(sess) === idSet) {
+        usageBlockedBySession.delete(sess);
+        try {
+          sess.webRequest.onBeforeRequest(null);
+        } catch {}
+      }
+    };
+  }
+
   async function fetchUsageFromHiddenWindow(accountPrefix) {
     if (getQuitting() || typeof BrowserWindow !== 'function') {
       throw new Error('BrowserWindow unavailable');
@@ -829,6 +882,7 @@ function createWindowManager(deps = {}) {
       let pollTimer = null;
       let timeoutTimer = null;
       let win = null;
+      let detachRequestFilter = null;
 
       const cleanup = () => {
         if (pollTimer) {
@@ -838,6 +892,10 @@ function createWindowManager(deps = {}) {
         if (timeoutTimer) {
           clearTimeout(timeoutTimer);
           timeoutTimer = null;
+        }
+        if (detachRequestFilter) {
+          try { detachRequestFilter(); } catch {}
+          detachRequestFilter = null;
         }
         if (win) {
           activeUsageWindows.delete(win);
@@ -868,10 +926,11 @@ function createWindowManager(deps = {}) {
         try {
           win = new BrowserWindow({
             show: false,
-            width: 1100,
-            height: 820,
+            width: 480,
+            height: 360,
             skipTaskbar: true,
             focusable: false,
+            paintWhenInitiallyHidden: false,
             webPreferences: {
               nodeIntegration: false,
               contextIsolation: true,
@@ -893,6 +952,7 @@ function createWindowManager(deps = {}) {
 
       const wc = win.webContents;
       markInternalUsageWebContents(wc);
+      detachRequestFilter = attachUsageRequestFilter(wc);
       try { wc.setAudioMuted(true); } catch {}
       try { wc.setWindowOpenHandler(() => ({action: 'deny'})); } catch {}
       wc.on('will-navigate', (ev, targetUrl) => {
@@ -1413,6 +1473,7 @@ function createWindowManager(deps = {}) {
     applyWaylandMainBounds,
     showMainWindow,
     toggleMainWindow,
+    focusWebContentsIfWindowFocused,
     syncMinichatMouseEvents,
     trackMinichatBounds,
 

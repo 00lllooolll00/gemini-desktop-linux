@@ -17,6 +17,7 @@ const WINDOW_CAPTURE_MAX_SOURCES = 50;
 const WAYLAND_CAPTURE_CACHE_MS = 15_000;
 const WAYLAND_FRESH_PREVIEW_MS = 3_000;
 const WAYLAND_LIST_CACHE_MS = 2_500;
+const WAYLAND_PREVIEW_GC_DELAY_MS = 10_000;
 const WAYLAND_PORTAL_CANCEL_COOLDOWN_MS = 4_000;
 const CAPTURE_REGISTRY_MAX_ENTRIES = 64;
 
@@ -142,6 +143,16 @@ function createCaptureManager(deps = {}) {
   let listSourcesInFlight = null;
   let listSourcesCache = {ts: 0, items: null};
   let portalCancelUntilMs = 0;
+  let capturePreviewGcTimer = null;
+  const previewGcDelayMs = Number.isFinite(deps.previewGcDelayMs) && deps.previewGcDelayMs >= 0
+    ? deps.previewGcDelayMs
+    : WAYLAND_PREVIEW_GC_DELAY_MS;
+  const listCacheTtlMs = Number.isFinite(deps.listCacheTtlMs) && deps.listCacheTtlMs >= 0
+    ? deps.listCacheTtlMs
+    : WAYLAND_LIST_CACHE_MS;
+  const freshPreviewTtlMs = Number.isFinite(deps.freshPreviewTtlMs) && deps.freshPreviewTtlMs >= 0
+    ? deps.freshPreviewTtlMs
+    : WAYLAND_FRESH_PREVIEW_MS;
 
   let spectaclePathCache = null;
   let grimPathCache = null;
@@ -484,6 +495,7 @@ function createCaptureManager(deps = {}) {
 
     if (result.length > 0) {
       pruneCaptureRegistry(new Set(result.map(item => item.id)));
+      scheduleCapturePreviewGc();
     }
     return result;
   }
@@ -598,7 +610,61 @@ function createCaptureManager(deps = {}) {
     }
   );
 
+  function clearCapturePreviewGcTimer() {
+    if (capturePreviewGcTimer !== null) {
+      clearTimeout(capturePreviewGcTimer);
+      capturePreviewGcTimer = null;
+    }
+  }
+
+  function sweepCapturePreviewBuffers(now = Date.now()) {
+    if (windowCaptureInProgress) {
+      scheduleCapturePreviewGc(Math.max(100, previewGcDelayMs));
+      return false;
+    }
+    let hasPending = false;
+    if (listSourcesCache.items) {
+      if (now - listSourcesCache.ts >= listCacheTtlMs) {
+        listSourcesCache = {ts: 0, items: null};
+      } else {
+        hasPending = true;
+      }
+    }
+    for (const entry of captureSourceRegistry.values()) {
+      if (!entry || !entry.fullDataUrl) continue;
+      if (now - (entry.capturedAtMs || 0) >= freshPreviewTtlMs) {
+        entry.fullDataUrl = '';
+      } else {
+        hasPending = true;
+      }
+    }
+    if (hasPending) {
+      scheduleCapturePreviewGc(Math.max(50, previewGcDelayMs));
+    }
+    return true;
+  }
+
+  function scheduleCapturePreviewGc(delayMs = previewGcDelayMs) {
+    clearCapturePreviewGcTimer();
+    let hasBuffered = Boolean(listSourcesCache.items);
+    if (!hasBuffered) {
+      for (const entry of captureSourceRegistry.values()) {
+        if (entry?.fullDataUrl) {
+          hasBuffered = true;
+          break;
+        }
+      }
+    }
+    if (!hasBuffered) return;
+    capturePreviewGcTimer = setTimeout(() => {
+      capturePreviewGcTimer = null;
+      sweepCapturePreviewBuffers(Date.now());
+    }, Math.max(0, delayMs));
+    capturePreviewGcTimer.unref?.();
+  }
+
   function stopPortalDaemon() {
+    clearCapturePreviewGcTimer();
     listSourcesCache = {ts: 0, items: null};
     for (const entry of captureSourceRegistry.values()) {
       entry.fullDataUrl = '';
@@ -646,6 +712,7 @@ function createCaptureManager(deps = {}) {
 
     if (result.length > 0) {
       pruneCaptureRegistry(new Set(result.map(item => item.id)));
+      scheduleCapturePreviewGc();
     }
     return result;
   }
@@ -653,7 +720,7 @@ function createCaptureManager(deps = {}) {
   async function listWindowSources(frame) {
     // Prefer zero-popup KDE Spectacle capture when available unless Portal capture is explicitly forced.
     if (!isTruthyEnv('GEMINI_USE_PORTAL_CAPTURE') && Boolean(getSpectaclePath())) {
-      if (listSourcesCache.items && (windowCaptureInProgress || Date.now() - listSourcesCache.ts < WAYLAND_LIST_CACHE_MS)) {
+      if (listSourcesCache.items && (windowCaptureInProgress || Date.now() - listSourcesCache.ts < listCacheTtlMs)) {
         return listSourcesCache.items;
       }
       if (listSourcesInFlight) return listSourcesInFlight;
@@ -661,6 +728,7 @@ function createCaptureManager(deps = {}) {
         .then(items => {
           if (Array.isArray(items) && items.length > 0) {
             listSourcesCache = {ts: Date.now(), items};
+            scheduleCapturePreviewGc();
           }
           return items;
         })
@@ -685,6 +753,7 @@ function createCaptureManager(deps = {}) {
           consumed: false,
         }, dict.linux_capture_entire_screen, fullPair.thumbnailDataUrl)];
         pruneCaptureRegistry(new Set(items.map(item => item.id)));
+        scheduleCapturePreviewGc();
         return items;
       } catch (err) {
         console.warn('[linux] window_capture: grim fullscreen preview failed:', err?.message || err);
@@ -717,6 +786,8 @@ function createCaptureManager(deps = {}) {
     _legacyCaptureWindowSource: legacyCaptureWindowSource,
     _pruneCaptureRegistry: pruneCaptureRegistry,
     _registerSyntheticSource: registerSyntheticSource,
+    _sweepCapturePreviewBuffers: sweepCapturePreviewBuffers,
+    _getListSourcesCache: () => listSourcesCache,
   };
 }
 
