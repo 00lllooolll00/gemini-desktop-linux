@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
+import errno
 import importlib.util
 import io
 import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -291,6 +294,136 @@ class DmaBufTest(unittest.TestCase):
                 capture.import_frame(importer, sample)
         self.assertFalse(bus.have_pending(), 'importer GstBus must be flushed after error path too')
         importer.set_state(Gst.State.NULL)
+
+    def test_non_dmabuf_first_frame_releases_unused_importer_immediately(self):
+        pipeline = Gst.parse_launch(
+            'videotestsrc is-live=true ! video/x-raw,width=64,height=64 ! '
+            'fakesink name=latest sync=false enable-last-sample=true')
+        importer = Gst.parse_launch(
+            'appsrc name=input format=time ! fakesink name=output sync=false async=false enable-last-sample=false')
+        importer.set_state(Gst.State.READY)
+        self.assertEqual(importer.get_state(0).state, Gst.State.READY)
+
+        reader, writer = os.pipe()
+        states_during_stream = []
+
+        def fake_png(_sample, limit, passed_importer):
+            if limit == 2560:
+                states_during_stream.append((importer.get_state(0).state, passed_importer))
+            return f'data:image/png;base64,{limit}'
+
+        emitted_first = {'done': False}
+        orig_fake_png = fake_png
+
+        def wrapped_png(sample, limit, passed_importer):
+            res = orig_fake_png(sample, limit, passed_importer)
+            if limit == 320:
+                emitted_first['done'] = True
+            return res
+
+        def drive_stdin():
+            if not emitted_first['done']:
+                return True
+            os.write(writer, b'frame\n')
+            capture.GLib.timeout_add(50, lambda: (os.close(writer), False)[1])
+            return False
+
+        stdout = io.StringIO()
+        with os.fdopen(reader) as stdin, patch('sys.stdin', stdin), \
+                patch('sys.stdout', stdout), \
+                patch.object(capture, 'png', side_effect=wrapped_png):
+            tid = capture.GLib.timeout_add(30, drive_stdin)
+            try:
+                capture.serve(pipeline, 1, timeout_ms=2000, importer=importer)
+            finally:
+                src = capture.GLib.MainContext.default().find_source_by_id(tid)
+                if src:
+                    src.destroy()
+
+        self.assertEqual(len(states_during_stream), 1)
+        self.assertEqual(states_during_stream[0][0], Gst.State.NULL,
+                         'unused GL importer must be set to NULL immediately after non-DMA-BUF first frame')
+        self.assertIsNone(states_during_stream[0][1],
+                          'subsequent frames must not receive a released importer')
+        self.assertEqual(importer.get_state(0).state, Gst.State.NULL)
+
+
+class InheritedFDsTest(unittest.TestCase):
+    def test_close_inherited_fds_closes_inheritable_only(self):
+        leaked_r, leaked_w = os.pipe()
+        owned_r, owned_w = os.pipe()
+        os.set_inheritable(leaked_r, True)
+        os.set_inheritable(leaked_w, True)
+        os.set_inheritable(owned_r, False)
+        os.set_inheritable(owned_w, False)
+        try:
+            closed = capture.close_inherited_fds()
+            self.assertGreaterEqual(closed, 2)
+            for fd in (leaked_r, leaked_w):
+                with self.assertRaises(OSError) as ctx:
+                    os.fstat(fd)
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
+            # Non-inheritable FDs owned by Python/GLib must remain untouched.
+            os.write(owned_w, b'ok')
+            self.assertEqual(os.read(owned_r, 2), b'ok')
+        finally:
+            for fd in (leaked_r, leaked_w, owned_r, owned_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def test_close_inherited_fds_fallback_without_proc(self):
+        leaked_r, leaked_w = os.pipe()
+        os.set_inheritable(leaked_r, True)
+        os.set_inheritable(leaked_w, True)
+        try:
+            with patch.object(os, 'listdir', side_effect=OSError('no proc')):
+                closed = capture.close_inherited_fds()
+            self.assertGreaterEqual(closed, 2)
+            for fd in (leaked_r, leaked_w):
+                with self.assertRaises(OSError) as ctx:
+                    os.fstat(fd)
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
+        finally:
+            for fd in (leaked_r, leaked_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def test_close_inherited_fds_in_subprocess(self):
+        leaked_r, leaked_w = os.pipe()
+        os.set_inheritable(leaked_r, True)
+        script_path = str(Path(__file__).with_name('linux-capture.py'))
+        probe = (
+            'import errno, importlib.util, os\n'
+            f'spec = importlib.util.spec_from_file_location("capture", {script_path!r})\n'
+            'mod = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(mod)\n'
+            f'fd = {leaked_r}\n'
+            'assert os.get_inheritable(fd) is True\n'
+            'closed = mod.close_inherited_fds()\n'
+            'assert closed >= 1\n'
+            'try:\n'
+            '    os.fstat(fd)\n'
+            '    raise AssertionError("leaked fd still open")\n'
+            'except OSError as e:\n'
+            '    assert e.errno == errno.EBADF\n'
+            'print("OK")\n'
+        )
+        try:
+            res = subprocess.run(
+                [sys.executable, '-c', probe],
+                pass_fds=(leaked_r,),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(res.stdout.strip(), 'OK')
+        finally:
+            os.close(leaked_r)
+            os.close(leaked_w)
 
 
 if __name__ == '__main__':

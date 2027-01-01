@@ -9,6 +9,7 @@ use std::os::unix::io::{AsRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[path = "native-a11y.rs"]
 mod a11y;
@@ -128,6 +129,86 @@ fn connector_socket_path(pipe_name: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+const CLIPBOARD_IDLE_TTL: Duration = Duration::from_secs(60);
+
+struct ClipboardSlot<T> {
+    instance: Option<T>,
+    last_used: Option<Instant>,
+    reaper_running: bool,
+}
+
+impl<T> Default for ClipboardSlot<T> {
+    fn default() -> Self {
+        Self {
+            instance: None,
+            last_used: None,
+            reaper_running: false,
+        }
+    }
+}
+
+impl<T> ClipboardSlot<T> {
+    fn take_if_idle(&mut self, now: Instant, ttl: Duration) -> Option<T> {
+        let expired = self
+            .last_used
+            .is_some_and(|t| now.saturating_duration_since(t) >= ttl);
+        if expired {
+            self.last_used = None;
+            self.instance.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn clipboard_slot() -> &'static Mutex<ClipboardSlot<Clipboard>> {
+    static CLIPBOARD: OnceLock<Mutex<ClipboardSlot<Clipboard>>> = OnceLock::new();
+    CLIPBOARD.get_or_init(|| Mutex::new(ClipboardSlot::default()))
+}
+
+fn spawn_clipboard_reaper(ttl: Duration) {
+    let spawned = std::thread::Builder::new()
+        .name("gemini-clip-gc".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || loop {
+            let (dropped_clip, wait_for) = {
+                let Ok(mut slot) = clipboard_slot().lock() else {
+                    return;
+                };
+                if slot.instance.is_none() {
+                    slot.reaper_running = false;
+                    return;
+                }
+                let now = Instant::now();
+                if let Some(clip) = slot.take_if_idle(now, ttl) {
+                    slot.reaper_running = false;
+                    (Some(clip), None)
+                } else {
+                    let remaining = slot
+                        .last_used
+                        .map(|t| ttl.saturating_sub(now.saturating_duration_since(t)))
+                        .unwrap_or(ttl);
+                    (None, Some(remaining.max(Duration::from_millis(50))))
+                }
+            };
+            if let Some(clip) = dropped_clip {
+                drop(clip);
+                if let Ok(mut tracker) = clipboard_tracker().lock() {
+                    tracker.clear_stale_written(Instant::now(), ttl);
+                }
+                return;
+            }
+            if let Some(delay) = wait_for {
+                std::thread::sleep(delay);
+            }
+        });
+    if spawned.is_err() {
+        if let Ok(mut slot) = clipboard_slot().lock() {
+            slot.reaper_running = false;
+        }
+    }
+}
+
 fn clipboard<T>(
     operation: impl FnOnce(&mut Clipboard) -> std::result::Result<T, arboard::Error>,
 ) -> Result<T> {
@@ -137,23 +218,33 @@ fn clipboard<T>(
 fn clipboard_raw<T>(
     operation: impl FnOnce(&mut Clipboard) -> std::result::Result<T, arboard::Error>,
 ) -> std::result::Result<T, arboard::Error> {
-    // Keep ownership after injectUnicodeText returns. X11 clients request the text later.
-    static CLIPBOARD: OnceLock<Mutex<Option<Clipboard>>> = OnceLock::new();
-    let mut owner = CLIPBOARD
-        .get_or_init(|| Mutex::new(None))
+    // Keep ownership briefly after injectUnicodeText returns so X11 clients can request text,
+    // then release the Clipboard instance (and its X11 server thread) after CLIPBOARD_IDLE_TTL.
+    let mut owner = clipboard_slot()
         .lock()
         .map_err(|_| arboard::Error::Unknown {
             description: "Clipboard lock failed".to_string(),
         })?;
-    if owner.is_none() {
-        *owner = Some(Clipboard::new()?);
+    if owner.instance.is_none() {
+        owner.instance = Some(Clipboard::new()?);
     }
-    operation(owner.as_mut().unwrap())
+    let res = operation(owner.instance.as_mut().unwrap());
+    owner.last_used = Some(Instant::now());
+    let should_spawn = !owner.reaper_running;
+    if should_spawn {
+        owner.reaper_running = true;
+    }
+    drop(owner);
+    if should_spawn {
+        spawn_clipboard_reaper(CLIPBOARD_IDLE_TTL);
+    }
+    res
 }
 
 struct ClipboardTracker {
     sequence: u32,
     last_written: Option<String>,
+    last_written_at: Option<Instant>,
 }
 
 impl Default for ClipboardTracker {
@@ -161,6 +252,7 @@ impl Default for ClipboardTracker {
         Self {
             sequence: 1,
             last_written: None,
+            last_written_at: None,
         }
     }
 }
@@ -169,6 +261,29 @@ impl ClipboardTracker {
     fn bump_sequence(&mut self) -> u32 {
         self.sequence = self.sequence.wrapping_add(1).max(1);
         self.sequence
+    }
+
+    fn set_last_written(&mut self, text: String, now: Instant) {
+        self.last_written = Some(text);
+        self.last_written_at = Some(now);
+    }
+
+    fn clear_last_written(&mut self) {
+        self.last_written = None;
+        self.last_written_at = None;
+    }
+
+    fn clear_stale_written(&mut self, now: Instant, ttl: Duration) -> bool {
+        if self.last_written.is_some()
+            && self
+                .last_written_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= ttl)
+        {
+            self.clear_last_written();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -640,7 +755,7 @@ pub fn read_clipboard_snapshot() -> ClipboardSnapshot {
             let seq = if tracker.last_written.as_deref() == Some(text.as_str()) {
                 tracker.sequence
             } else {
-                tracker.last_written = None;
+                tracker.clear_last_written();
                 tracker.bump_sequence()
             };
             ClipboardSnapshot {
@@ -661,7 +776,7 @@ pub fn read_clipboard_snapshot() -> ClipboardSnapshot {
                 };
             };
             let seq = if tracker.last_written.is_some() {
-                tracker.last_written = None;
+                tracker.clear_last_written();
                 tracker.bump_sequence()
             } else {
                 tracker.sequence
@@ -696,7 +811,7 @@ pub fn write_clipboard_text_excluded(text: String) -> ClipboardWriteResult {
         };
     };
     let seq = tracker.bump_sequence();
-    tracker.last_written = Some(clean);
+    tracker.set_last_written(clean, Instant::now());
     ClipboardWriteResult {
         status: "ok".to_string(),
         sequence: seq,
@@ -734,7 +849,7 @@ pub fn restore_clipboard_snapshot(
         return "failed".to_string();
     }
     if let Ok(mut tracker) = clipboard_tracker().lock() {
-        tracker.last_written = None;
+        tracker.clear_last_written();
         tracker.bump_sequence();
     }
     "restored".to_string()
@@ -786,5 +901,31 @@ mod tests {
         assert_eq!(valid.y, 20);
         assert_eq!(valid.width, 800);
         assert_eq!(valid.height, 600);
+    }
+
+    #[test]
+    fn clipboard_slot_and_tracker_release_when_idle_past_ttl() {
+        let ttl = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let mut slot = ClipboardSlot {
+            instance: Some("fake-clipboard"),
+            last_used: Some(t0),
+            reaper_running: true,
+        };
+        assert!(slot.take_if_idle(t0 + Duration::from_secs(30), ttl).is_none());
+        assert_eq!(slot.instance, Some("fake-clipboard"));
+
+        let released = slot.take_if_idle(t0 + ttl, ttl);
+        assert_eq!(released, Some("fake-clipboard"));
+        assert!(slot.instance.is_none());
+        assert!(slot.last_used.is_none());
+
+        let mut tracker = ClipboardTracker::default();
+        tracker.set_last_written("large pasted payload".to_string(), t0);
+        assert!(!tracker.clear_stale_written(t0 + Duration::from_secs(30), ttl));
+        assert_eq!(tracker.last_written.as_deref(), Some("large pasted payload"));
+        assert!(tracker.clear_stale_written(t0 + ttl, ttl));
+        assert!(tracker.last_written.is_none());
+        assert!(tracker.last_written_at.is_none());
     }
 }

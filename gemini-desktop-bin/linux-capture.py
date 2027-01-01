@@ -242,6 +242,12 @@ def stream_once(bus, session, node, kind, caps, importer):
         os.close(fd)
 
 
+def _release_importer(importer):
+    if importer is not None:
+        _set_bus_flushing(importer, True)
+        importer.set_state(Gst.State.NULL)
+
+
 def stream_selected(bus, session, node, kind):
     importer, formats = probe_dmabuf()
     raw = Gst.Caps.from_string('video/x-raw')
@@ -261,9 +267,7 @@ def stream_selected(bus, session, node, kind):
                 print(f'{error}. Retrying with system memory.', file=sys.stderr)
                 break
     finally:
-        if importer is not None:
-            _set_bus_flushing(importer, True)
-            importer.set_state(Gst.State.NULL)
+        _release_importer(importer)
     stream_once(bus, session, node, kind, raw, None)
 
 
@@ -351,15 +355,20 @@ def serve(pipeline, kind, timeout_ms=3000, importer=None):
         return True
 
     def first_frame():
-        nonlocal started, failure
+        nonlocal started, failure, importer
         sample = sink.get_property('last-sample')
         if sample is None:
             return True
+        is_dmabuf = sample.get_caps().get_features(0).contains('memory:DMABuf')
         try:
             emit(sample, 320)
             started = True
+            if importer is not None and not is_dmabuf:
+                # Stream negotiated system memory; release unused GL importer immediately.
+                _release_importer(importer)
+                importer = None
         except Exception as error:
-            if sample.get_caps().get_features(0).contains('memory:DMABuf'):
+            if is_dmabuf:
                 failure = ImportFailed(str(error))
             else:
                 failure = StartFailed(str(error))
@@ -401,7 +410,68 @@ def serve(pipeline, kind, timeout_ms=3000, importer=None):
         bus.remove_signal_watch()
 
 
+def _fd_is_inheritable(fd):
+    try:
+        return os.get_inheritable(fd)
+    except OSError:
+        return False
+
+
+def close_inherited_fds(min_fd=3, keep_fds=None):
+    """Close non-standard FDs inherited without FD_CLOEXEC from the parent process."""
+    if min_fd < 3:
+        min_fd = 3
+    keep = set(keep_fds or ())
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            keep.add(stream.fileno())
+        except Exception:
+            pass
+
+    closed = 0
+    try:
+        entries = os.listdir('/proc/self/fd')
+    except OSError:
+        entries = None
+
+    if entries is not None:
+        for name in entries:
+            try:
+                fd = int(name)
+            except ValueError:
+                continue
+            if fd < min_fd or fd in keep:
+                continue
+            if _fd_is_inheritable(fd):
+                try:
+                    os.close(fd)
+                    closed += 1
+                except OSError:
+                    pass
+        return closed
+
+    max_fd = 4096
+    try:
+        import resource
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft > 0:
+            max_fd = min(soft, 65536)
+    except Exception:
+        pass
+    for fd in range(min_fd, max_fd):
+        if fd in keep:
+            continue
+        if _fd_is_inheritable(fd):
+            try:
+                os.close(fd)
+                closed += 1
+            except OSError:
+                pass
+    return closed
+
+
 def main():
+    close_inherited_fds()
     global _cancelled
     _cancelled = False
     Gst.init(None)
