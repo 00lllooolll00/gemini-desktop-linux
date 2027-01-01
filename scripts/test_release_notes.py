@@ -80,6 +80,14 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertIn("linux-chat-serializer.js", md)
         self.assertIn("https://github.com/00lllooolll00/gemini-desktop-linux/compare/v1.30.5-1...v1.30.5-2", md)
 
+    def test_render_v1_31_1_1(self):
+        md = render_release_notes.render_release_notes(self.data, "v1.31.1-1")
+        self.assertIsNotNone(md)
+        self.assertIn("1.31.1", md)
+        self.assertIn("wrap-code-blocks.js", md)
+        self.assertIn("LIVE_CUA_CONFIRM", md)
+        self.assertIn("https://github.com/00lllooolll00/gemini-desktop-linux/compare/v1.30.5-3...v1.31.1-1", md)
+
     def test_render_v1_30_5_1(self):
         md = render_release_notes.render_release_notes(self.data, "v1.30.5-1")
         self.assertIsNotNone(md)
