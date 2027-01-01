@@ -30,6 +30,9 @@ const (
 	defaultWaitForTimeoutMs    = 5000
 	maxWaitForTimeoutMs        = 12000
 	browserProbeCacheTTL       = 15 * time.Second
+	defaultBrowserIdleTimeout  = 2 * time.Minute
+	maxBrowserSnapshots        = 64
+	maxBrowserSnapshotBytes    = 16 << 20 // 16 MiB total cached snapshot text
 )
 
 // BrowserConfig optionally persists browser CDP preferences under $XDG_CONFIG_HOME/gemini-desktop/browser.json.
@@ -59,10 +62,12 @@ type pendingBrowserDialog struct {
 }
 
 type cachedBrowserSnapshot struct {
-	ID    string
-	URL   string
-	Title string
-	Lines []string
+	ID       string
+	URL      string
+	Title    string
+	Lines    []string
+	bytes    int
+	lastUsed uint64
 }
 
 type cdpTargetInfo struct {
@@ -85,13 +90,20 @@ type BrowserManager struct {
 
 	snapSeq atomic.Uint64
 
-	mu           sync.Mutex
-	client       *cdpClient
-	sessions     map[string]string // targetID -> cdp sessionID
-	sessToTarget map[string]string // cdp sessionID -> targetID
-	currentPage  map[string]string // chatID -> targetID
-	dialogs      map[string]*pendingBrowserDialog
-	snapshots    map[string]*cachedBrowserSnapshot
+	mu               sync.Mutex
+	client           *cdpClient
+	sessions         map[string]string // targetID -> cdp sessionID
+	sessToTarget     map[string]string // cdp sessionID -> targetID
+	currentPage      map[string]string // chatID -> targetID
+	dialogs          map[string]*pendingBrowserDialog
+	snapshots        map[string]*cachedBrowserSnapshot
+	snapshotBytes    int
+	maxSnapshots     int
+	maxSnapshotBytes int
+	inFlight         int
+	idleTimeout      time.Duration
+	idleTimer        *time.Timer
+	onIdleCleanup    func()
 
 	probeAt time.Time
 	probeOK bool
@@ -112,17 +124,173 @@ func NewBrowserManager(cdpURL string, enableScripts bool, configPath string, log
 		cfgP = ""
 	}
 	return &BrowserManager{
-		explicitCDPURL: strings.TrimSpace(cdpURL),
-		configPath:     cfgP,
-		enableScripts:  enableScripts,
-		forceEnabled:   true,
-		forceScripts:   enableScripts,
-		log:            logger,
-		sessions:       make(map[string]string),
-		sessToTarget:   make(map[string]string),
-		currentPage:    make(map[string]string),
-		dialogs:        make(map[string]*pendingBrowserDialog),
-		snapshots:      make(map[string]*cachedBrowserSnapshot),
+		explicitCDPURL:   strings.TrimSpace(cdpURL),
+		configPath:       cfgP,
+		enableScripts:    enableScripts,
+		forceEnabled:     true,
+		forceScripts:     enableScripts,
+		log:              logger,
+		sessions:         make(map[string]string),
+		sessToTarget:     make(map[string]string),
+		currentPage:      make(map[string]string),
+		dialogs:          make(map[string]*pendingBrowserDialog),
+		snapshots:        make(map[string]*cachedBrowserSnapshot),
+		maxSnapshots:     maxBrowserSnapshots,
+		maxSnapshotBytes: maxBrowserSnapshotBytes,
+		idleTimeout:      defaultBrowserIdleTimeout,
+	}
+}
+
+// SetIdleTimeout configures how long an idle CDP WebSocket client stays open.
+// Non-positive durations disable automatic idle close.
+func (m *BrowserManager) SetIdleTimeout(d time.Duration) {
+	if m == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	m.mu.Lock()
+	m.idleTimeout = d
+	if d == 0 && m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	} else if d > 0 && m.inFlight == 0 && m.client != nil {
+		m.scheduleIdleCloseLocked()
+	}
+	m.mu.Unlock()
+}
+
+// SetOnIdleCleanup registers an optional callback invoked after closing an idle CDP client.
+func (m *BrowserManager) SetOnIdleCleanup(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onIdleCleanup = fn
+	m.mu.Unlock()
+}
+
+func (m *BrowserManager) beginActivity() func() {
+	m.mu.Lock()
+	m.inFlight++
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		m.inFlight--
+		if m.inFlight <= 0 {
+			m.inFlight = 0
+			if m.client != nil && !m.client.isClosed() {
+				m.scheduleIdleCloseLocked()
+			}
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *BrowserManager) scheduleIdleCloseLocked() {
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	if m.idleTimeout <= 0 || m.client == nil {
+		return
+	}
+	timeout := m.idleTimeout
+	var timer *time.Timer
+	timer = time.AfterFunc(timeout, func() {
+		m.mu.Lock()
+		if m.idleTimer != timer {
+			m.mu.Unlock()
+			return
+		}
+		m.idleTimer = nil
+		if m.inFlight > 0 || m.client == nil {
+			m.mu.Unlock()
+			return
+		}
+		c := m.client
+		m.client = nil
+		clear(m.sessions)
+		clear(m.sessToTarget)
+		clear(m.dialogs)
+		m.clearSnapshotsLocked()
+		onCleanup := m.onIdleCleanup
+		m.mu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+		if onCleanup != nil {
+			onCleanup()
+		}
+	})
+	m.idleTimer = timer
+}
+
+func snapshotByteSize(snap *cachedBrowserSnapshot) int {
+	if snap == nil {
+		return 0
+	}
+	n := len(snap.ID) + len(snap.URL) + len(snap.Title)
+	for _, line := range snap.Lines {
+		n += len(line) + 16
+	}
+	return n
+}
+
+func (m *BrowserManager) clearSnapshotsLocked() {
+	clear(m.snapshots)
+	m.snapshotBytes = 0
+}
+
+func (m *BrowserManager) deleteSnapshotLocked(targetID string) {
+	if prev, ok := m.snapshots[targetID]; ok {
+		m.snapshotBytes -= prev.bytes
+		if m.snapshotBytes < 0 {
+			m.snapshotBytes = 0
+		}
+		delete(m.snapshots, targetID)
+	}
+}
+
+func (m *BrowserManager) storeSnapshotLocked(targetID string, snap *cachedBrowserSnapshot) {
+	m.deleteSnapshotLocked(targetID)
+	snap.bytes = snapshotByteSize(snap)
+	snap.lastUsed = m.snapSeq.Add(1)
+	m.snapshots[targetID] = snap
+	m.snapshotBytes += snap.bytes
+
+	maxCount := m.maxSnapshots
+	if maxCount <= 0 {
+		maxCount = maxBrowserSnapshots
+	}
+	maxBytes := m.maxSnapshotBytes
+	if maxBytes <= 0 {
+		maxBytes = maxBrowserSnapshotBytes
+	}
+
+	for len(m.snapshots) > 1 && (len(m.snapshots) > maxCount || m.snapshotBytes > maxBytes) {
+		var oldestKey string
+		var oldestSeq uint64
+		first := true
+		for k, s := range m.snapshots {
+			if k == targetID {
+				continue
+			}
+			if first || s.lastUsed < oldestSeq {
+				first = false
+				oldestKey = k
+				oldestSeq = s.lastUsed
+			}
+		}
+		if first {
+			break
+		}
+		m.deleteSnapshotLocked(oldestKey)
 	}
 }
 
@@ -260,24 +428,45 @@ func (m *BrowserManager) InvalidateProbeCache() {
 	m.mu.Unlock()
 }
 
-// StopChat clears per-chat browser page tracking without closing the user's browser.
+// StopChat clears per-chat browser page tracking and evicts unreferenced snapshots
+// without closing the user's browser.
 func (m *BrowserManager) StopChat(chatID string) {
 	chatKey := normalizeChatKey(chatID)
 	m.mu.Lock()
+	tid, had := m.currentPage[chatKey]
 	delete(m.currentPage, chatKey)
+	if had && tid != "" {
+		stillReferenced := false
+		for _, other := range m.currentPage {
+			if other == tid {
+				stillReferenced = true
+				break
+			}
+		}
+		if !stillReferenced {
+			m.deleteSnapshotLocked(tid)
+		}
+	}
+	if len(m.currentPage) == 0 && m.inFlight == 0 && m.client != nil && !m.client.isClosed() {
+		m.scheduleIdleCloseLocked()
+	}
 	m.mu.Unlock()
 }
 
 // CloseAll closes the CDP WebSocket client cleanly.
 func (m *BrowserManager) CloseAll() {
 	m.mu.Lock()
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
 	c := m.client
 	m.client = nil
 	clear(m.sessions)
 	clear(m.sessToTarget)
 	clear(m.currentPage)
 	clear(m.dialogs)
-	clear(m.snapshots)
+	m.clearSnapshotsLocked()
 	m.mu.Unlock()
 	if c != nil {
 		_ = c.Close()
@@ -296,7 +485,7 @@ func (m *BrowserManager) getClient(ctx context.Context) (*cdpClient, error) {
 	clear(m.sessions)
 	clear(m.sessToTarget)
 	clear(m.dialogs)
-	clear(m.snapshots)
+	m.clearSnapshotsLocked()
 	m.mu.Unlock()
 
 	if stale != nil {
@@ -374,7 +563,7 @@ func (m *BrowserManager) handleCDPEvent(sessionID, method string, params json.Ra
 			} `json:"frame"`
 		}
 		if json.Unmarshal(params, &ev) == nil && ev.Frame.ParentID == "" {
-			delete(m.snapshots, targetID)
+			m.deleteSnapshotLocked(targetID)
 		}
 	case "Target.targetDestroyed":
 		var ev struct {
@@ -386,7 +575,7 @@ func (m *BrowserManager) handleCDPEvent(sessionID, method string, params json.Ra
 			}
 			delete(m.sessions, ev.TargetID)
 			delete(m.dialogs, ev.TargetID)
-			delete(m.snapshots, ev.TargetID)
+			m.deleteSnapshotLocked(ev.TargetID)
 			for chat, cur := range m.currentPage {
 				if cur == ev.TargetID {
 					delete(m.currentPage, chat)
@@ -623,7 +812,7 @@ func (m *BrowserManager) withPageSession(ctx context.Context, chatID, rawPageID 
 
 func (m *BrowserManager) invalidateSnapshot(targetID string) {
 	m.mu.Lock()
-	delete(m.snapshots, targetID)
+	m.deleteSnapshotLocked(targetID)
 	m.mu.Unlock()
 }
 
@@ -632,6 +821,7 @@ func (m *BrowserManager) ListPages(ctx context.Context, execCtx ExecContext, arg
 	if errRes, ok := m.ensureToolsEnabled(); !ok {
 		return errRes
 	}
+	defer m.beginActivity()()
 	limit, hasLimit := ArgInt(args, "limit")
 	if !hasLimit || limit <= 0 {
 		limit = defaultBrowserListLimit
@@ -715,6 +905,7 @@ func (m *BrowserManager) NewPage(ctx context.Context, execCtx ExecContext, args 
 	if errRes, ok := m.ensureToolsEnabled(); !ok {
 		return errRes
 	}
+	defer m.beginActivity()()
 	rawURL, _ := ArgString(args, "url")
 	validURL, err := validateBrowserHTTPURL(rawURL)
 	if err != nil {
@@ -766,6 +957,7 @@ func (m *BrowserManager) SelectPage(ctx context.Context, execCtx ExecContext, ar
 	if errRes, ok := m.ensureToolsEnabled(); !ok {
 		return errRes
 	}
+	defer m.beginActivity()()
 	rawID, ok := ArgString(args, "page_id")
 	if !ok || strings.TrimSpace(rawID) == "" {
 		return SoftError("Missing required parameter: page_id")
@@ -815,6 +1007,7 @@ func (m *BrowserManager) Navigate(ctx context.Context, execCtx ExecContext, args
 	if errRes, ok := m.ensureToolsEnabled(); !ok {
 		return errRes
 	}
+	defer m.beginActivity()()
 	navType, _ := ArgString(args, "type")
 	navType = strings.ToLower(strings.TrimSpace(navType))
 	if navType == "" {
@@ -926,6 +1119,7 @@ func (m *BrowserManager) Snapshot(ctx context.Context, execCtx ExecContext, args
 	if errRes, ok := m.ensureToolsEnabled(); !ok {
 		return errRes
 	}
+	defer m.beginActivity()()
 	rawPageID, _ := ArgString(args, "page_id")
 	scope, hasScope := ArgString(args, "scope")
 	filter, hasFilter := ArgString(args, "filter")
@@ -961,6 +1155,9 @@ func (m *BrowserManager) Snapshot(ctx context.Context, execCtx ExecContext, args
 	if readingCached {
 		m.mu.Lock()
 		cached := m.snapshots[targetID]
+		if cached != nil {
+			cached.lastUsed = m.snapSeq.Add(1)
+		}
 		m.mu.Unlock()
 		if cached == nil || (hasSnapID && strings.TrimSpace(snapshotID) != "" && cached.ID != strings.TrimSpace(snapshotID)) {
 			return ToolResult{Data: map[string]any{
@@ -1026,7 +1223,7 @@ func (m *BrowserManager) captureSnapshot(ctx context.Context, client *cdpClient,
 		Lines: res.Lines,
 	}
 	m.mu.Lock()
-	m.snapshots[targetID] = snap
+	m.storeSnapshotLocked(targetID, snap)
 	m.mu.Unlock()
 	return snap, nil
 }
@@ -1099,6 +1296,7 @@ func formatSnapshotSlice(snap *cachedBrowserSnapshot, targetID string, startLine
 
 // Find implements browser_find.
 func (m *BrowserManager) Find(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
+	defer m.beginActivity()()
 	query, ok := ArgString(args, "query")
 	if !ok || query == "" {
 		return SoftError("Missing required parameter: query")
@@ -1147,6 +1345,9 @@ func (m *BrowserManager) Find(ctx context.Context, execCtx ExecContext, args map
 
 		m.mu.Lock()
 		cached := m.snapshots[targetID]
+		if cached != nil {
+			cached.lastUsed = m.snapSeq.Add(1)
+		}
 		m.mu.Unlock()
 		if hasSnapID && strings.TrimSpace(snapID) != "" {
 			if cached == nil || cached.ID != strings.TrimSpace(snapID) {
@@ -1225,6 +1426,7 @@ func hitsOrEmpty(s []string) []string {
 
 // Scroll implements browser_scroll.
 func (m *BrowserManager) Scroll(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
+	defer m.beginActivity()()
 	rawPageID, _ := ArgString(args, "page_id")
 	uid, _ := ArgString(args, "uid")
 	direction, _ := ArgString(args, "direction")
@@ -1288,6 +1490,7 @@ func (m *BrowserManager) Scroll(ctx context.Context, execCtx ExecContext, args m
 
 // Click implements browser_click.
 func (m *BrowserManager) Click(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
+	defer m.beginActivity()()
 	uid, ok := ArgString(args, "uid")
 	if !ok || strings.TrimSpace(uid) == "" {
 		return SoftError("Missing required parameter: uid")
@@ -1422,6 +1625,7 @@ func (m *BrowserManager) FillForm(ctx context.Context, execCtx ExecContext, args
 }
 
 func (m *BrowserManager) fillMany(ctx context.Context, execCtx ExecContext, rawPageID string, items []browserFillItem, includeSnap, multi bool) ToolResult {
+	defer m.beginActivity()()
 	callCtx, cancel := context.WithTimeout(ctx, m.callTimeout())
 	defer cancel()
 
@@ -1467,6 +1671,7 @@ func (m *BrowserManager) fillMany(ctx context.Context, execCtx ExecContext, rawP
 
 // WaitFor implements browser_wait_for.
 func (m *BrowserManager) WaitFor(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
+	defer m.beginActivity()()
 	text, ok := ArgString(args, "text")
 	if !ok || text == "" {
 		return SoftError("Missing required parameter: text")
@@ -1517,6 +1722,7 @@ func (m *BrowserManager) WaitFor(ctx context.Context, execCtx ExecContext, args 
 
 // HandleDialog implements browser_handle_dialog.
 func (m *BrowserManager) HandleDialog(ctx context.Context, execCtx ExecContext, args map[string]any) ToolResult {
+	defer m.beginActivity()()
 	action, ok := ArgString(args, "action")
 	action = strings.ToLower(strings.TrimSpace(action))
 	if !ok || (action != "accept" && action != "dismiss") {
@@ -1557,6 +1763,7 @@ func (m *BrowserManager) EvaluateScript(ctx context.Context, execCtx ExecContext
 	if errRes, ok := m.ensureToolsEnabled(); !ok {
 		return errRes
 	}
+	defer m.beginActivity()()
 	if !m.scriptsEnabled() {
 		return SoftError("Running scripts on pages is disabled. Enable --enable_browser_script_tools or use browser_snapshot / browser_click / browser_fill instead.")
 	}

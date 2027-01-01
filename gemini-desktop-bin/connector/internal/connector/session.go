@@ -25,6 +25,7 @@ const (
 
 	defaultSessionRemoveGrace  = 250 * time.Millisecond
 	defaultDetachedIdleTimeout = 10 * time.Minute
+	defaultStaleIdleReopen     = 5 * time.Second
 	noActiveSessionRetryDelay  = 350 * time.Millisecond
 	maxNoActiveSessionRetries  = 2
 	maxToolBatchConcurrency    = 8
@@ -49,6 +50,8 @@ type managedSession struct {
 	skipEnd        bool
 	ended          bool
 	connected      bool
+	connectedAt    time.Time
+	hadToolCall    bool
 	inFlightTools  int
 	detached       bool
 	detachedAt     time.Time
@@ -71,6 +74,7 @@ type SessionManager struct {
 	toolLogDetail       string
 	removeGrace         time.Duration
 	detachedIdleTimeout time.Duration
+	staleIdleReopen     time.Duration
 	retryBase           time.Duration
 	noActiveRetries     int
 	noActiveRetryDelay  time.Duration
@@ -107,6 +111,7 @@ type SessionManagerConfig struct {
 	ToolLogDetail       string
 	RemoveGrace         time.Duration
 	DetachedIdleTimeout time.Duration
+	StaleIdleReopen     time.Duration
 	NoActiveRetries     int
 	NoActiveRetryDelay  time.Duration
 	HandshakeTimeout    time.Duration
@@ -131,6 +136,12 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		detachedIdleTimeout = defaultDetachedIdleTimeout
 	} else if detachedIdleTimeout < 0 {
 		detachedIdleTimeout = 0
+	}
+	staleIdleReopen := cfg.StaleIdleReopen
+	if staleIdleReopen == 0 {
+		staleIdleReopen = defaultStaleIdleReopen
+	} else if staleIdleReopen < 0 {
+		staleIdleReopen = 0
 	}
 	noActiveRetries := cfg.NoActiveRetries
 	if noActiveRetries == 0 {
@@ -164,6 +175,7 @@ func NewSessionManager(cfg SessionManagerConfig) *SessionManager {
 		toolLogDetail:       normalizeToolLogDetail(cfg.ToolLogDetail),
 		removeGrace:         removeGrace,
 		detachedIdleTimeout: detachedIdleTimeout,
+		staleIdleReopen:     staleIdleReopen,
 		retryBase:           sessionRetryBase,
 		noActiveRetries:     noActiveRetries,
 		noActiveRetryDelay:  noActiveRetryDelay,
@@ -221,12 +233,23 @@ func (sm *SessionManager) SetDesired(ctx context.Context, keys []string) {
 	sm.generation++
 	var orphanedEnded []string
 	if sameSet {
+		now := sm.now()
 		for _, k := range clean {
 			sm.keyGen[k] = sm.generation
 			delete(sm.failed, k)
 			delete(sm.completed, k)
 			if sess, ok := sm.active[k]; ok {
-				sess.handoffPending = true
+				if sess.connected && sess.inFlightTools == 0 && !sess.hadToolCall && !sess.connectedAt.IsZero() && sm.staleIdleReopen > 0 && !now.Before(sess.connectedAt.Add(sm.staleIdleReopen)) {
+					sm.log.Printf("[connector] Session %s re-desired while idle with no tool calls for %s; opening fresh stream.", k, now.Sub(sess.connectedAt).Round(time.Millisecond))
+					sess.skipEnd = true
+					sess.removeAfter = time.Time{}
+					sess.detached = false
+					sess.detachedAt = time.Time{}
+					sess.cancel()
+					delete(sm.active, k)
+				} else if sess.hadToolCall || sess.inFlightTools > 0 {
+					sess.handoffPending = true
+				}
 			}
 		}
 	} else {
@@ -830,6 +853,9 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 			connected = true
 			sm.mu.Lock()
 			sess.connected = true
+			if sess.connectedAt.IsZero() {
+				sess.connectedAt = sm.now()
+			}
 			if !sess.removeAfter.IsZero() && !sess.detached && sm.detachedIdleTimeout > sm.removeGrace {
 				now := sm.now()
 				sess.detached = true
@@ -855,6 +881,7 @@ func (sm *SessionManager) runSingleStream(ctx context.Context, sess *managedSess
 			}
 			responses, sendErr := func() ([]*proto.FunctionResponse, error) {
 				sm.mu.Lock()
+				sess.hadToolCall = true
 				sess.inFlightTools++
 				if !sess.removeAfter.IsZero() {
 					now := sm.now()

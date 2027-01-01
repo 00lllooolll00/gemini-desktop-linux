@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -35,6 +36,7 @@ const (
 	maxMcpListPages       = 20
 	mcpStopGrace          = 250 * time.Millisecond
 	defaultMcpIdleTTL     = 3 * time.Minute
+	defaultMcpListCacheTTL = 15 * time.Minute
 	maxMcpListConcurrency = 8
 )
 
@@ -136,6 +138,16 @@ type mcpClientEntry struct {
 	cfgSig string
 }
 
+type mcpListCacheEntry struct {
+	cfgSig    string
+	tools     []mcpToolDef
+	expiresAt time.Time
+}
+
+type idleConnCloser interface {
+	CloseIdleConnections()
+}
+
 // McpManager manages MCP server connections cached per chat via the official MCP Go SDK.
 type McpManager struct {
 	configPath    string
@@ -158,8 +170,12 @@ type McpManager struct {
 	servers           map[string]McpServerConfig
 	overrides         map[string]McpServerOverride
 	clients           map[mcpClientKey]*mcpClientEntry
+	listCacheTTL      time.Duration
+	listCache         map[string]mcpListCacheEntry
+	nowFn             func() time.Time
 	idleTTL           time.Duration
 	idleTimers        map[string]*time.Timer
+	onIdleCleanup     func()
 }
 
 // NewMcpManager creates an McpManager reading configPath (or DefaultMcpConfigPath when empty).
@@ -196,6 +212,9 @@ func NewMcpManager(configPath string, logger *log.Logger) *McpManager {
 		log:           logger,
 		servers:       make(map[string]McpServerConfig),
 		clients:       make(map[mcpClientKey]*mcpClientEntry),
+		listCacheTTL:  defaultMcpListCacheTTL,
+		listCache:     make(map[string]mcpListCacheEntry),
+		nowFn:         time.Now,
 		idleTTL:       defaultMcpIdleTTL,
 		idleTimers:    make(map[string]*time.Timer),
 	}
@@ -213,6 +232,7 @@ func (m *McpManager) SetOverridesPath(overridesPath string) {
 	m.lastOverrideExist = false
 	m.lastOverrideMod = time.Time{}
 	m.lastOverrideSize = 0
+	clear(m.listCache)
 	m.mu.Unlock()
 }
 
@@ -244,6 +264,7 @@ func (m *McpManager) SetEnvFilePath(envPath string) {
 	}
 	m.mu.Lock()
 	m.envFilePath = strings.TrimSpace(envPath)
+	clear(m.listCache)
 	m.mu.Unlock()
 }
 
@@ -283,6 +304,103 @@ func (m *McpManager) SetIdleTTL(d time.Duration) {
 	m.mu.Lock()
 	m.idleTTL = d
 	m.mu.Unlock()
+}
+
+// SetOnIdleCleanup registers a callback invoked after idle MCP clients or
+// temporary list_mcp probe clients are closed.
+func (m *McpManager) SetOnIdleCleanup(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onIdleCleanup = fn
+	m.mu.Unlock()
+}
+
+// SetListCacheTTL configures the TTL for cached list_mcp tool metadata.
+// Non-positive durations disable tool-list caching.
+func (m *McpManager) SetListCacheTTL(d time.Duration) {
+	if m == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	m.mu.Lock()
+	m.listCacheTTL = d
+	if d == 0 {
+		clear(m.listCache)
+	}
+	m.mu.Unlock()
+}
+
+// ClearListCache invalidates all cached list_mcp tool metadata entries.
+func (m *McpManager) ClearListCache() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	clear(m.listCache)
+	m.mu.Unlock()
+}
+
+func (m *McpManager) nowLocked() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func cloneMcpToolDefs(src []mcpToolDef) []mcpToolDef {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]mcpToolDef, len(src))
+	copy(out, src)
+	return out
+}
+
+func (m *McpManager) getCachedToolList(serverName, cfgSig string) ([]mcpToolDef, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.listCacheTTL <= 0 || m.listCache == nil {
+		return nil, false
+	}
+	ent, ok := m.listCache[serverName]
+	if !ok {
+		return nil, false
+	}
+	if ent.cfgSig != cfgSig || !m.nowLocked().Before(ent.expiresAt) {
+		delete(m.listCache, serverName)
+		return nil, false
+	}
+	return cloneMcpToolDefs(ent.tools), true
+}
+
+func (m *McpManager) putCachedToolList(serverName, cfgSig string, tools []mcpToolDef) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.listCacheTTL <= 0 {
+		return
+	}
+	if m.listCache == nil {
+		m.listCache = make(map[string]mcpListCacheEntry)
+	}
+	m.listCache[serverName] = mcpListCacheEntry{
+		cfgSig:    cfgSig,
+		tools:     cloneMcpToolDefs(tools),
+		expiresAt: m.nowLocked().Add(m.listCacheTTL),
+	}
+}
+
+func (m *McpManager) getOnIdleCleanup() func() {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	fn := m.onIdleCleanup
+	m.mu.Unlock()
+	return fn
 }
 
 func (m *McpManager) cancelIdleTimerLocked(chatKey string) {
@@ -390,6 +508,7 @@ func (m *McpManager) SetConfigPath(configPath string) {
 	m.lastOverrideMod = time.Time{}
 	m.lastOverrideSize = 0
 	m.servers = make(map[string]McpServerConfig)
+	clear(m.listCache)
 	m.cancelAllIdleTimersLocked()
 	var toClose []*mcpClient
 	for k, ent := range m.clients {
@@ -521,6 +640,7 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 			m.lastOverrideMod = ovMod
 			m.lastOverrideSize = ovSize
 			m.servers = make(map[string]McpServerConfig)
+			clear(m.listCache)
 			if overrides, ovErr := loadMcpOverridesFile(m.overridesPath); ovErr == nil {
 				m.overrides = overrides
 			} else {
@@ -555,6 +675,7 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 			m.lastOverrideMod = ovMod
 			m.lastOverrideSize = ovSize
 			m.servers = make(map[string]McpServerConfig)
+			clear(m.listCache)
 			var toClose []*mcpClient
 			for k, ent := range m.clients {
 				toClose = append(toClose, ent.client)
@@ -604,6 +725,12 @@ func (m *McpManager) reloadConfig() map[string]McpServerConfig {
 		if !ok || srv.Disabled || ent.cfgSig != configSignature(srv) {
 			toClose = append(toClose, ent.client)
 			delete(m.clients, k)
+		}
+	}
+	for name, cached := range m.listCache {
+		srv, ok := next[name]
+		if !ok || srv.Disabled || cached.cfgSig != configSignature(srv) {
+			delete(m.listCache, name)
 		}
 	}
 	closeMcpClientsAsync(toClose)
@@ -762,8 +889,12 @@ func (m *McpManager) ScheduleStopChat(chatID string) {
 		if len(toClose) > 0 {
 			m.log.Printf("[McpTools] Stopping %d idle MCP client(s) for chat '%s'", len(toClose), chatKey)
 		}
+		onCleanup := m.onIdleCleanup
 		m.mu.Unlock()
 		closeMcpClientsAsync(toClose)
+		if len(toClose) > 0 && onCleanup != nil {
+			onCleanup()
+		}
 	})
 	m.idleTimers[chatKey] = timer
 	m.mu.Unlock()
@@ -788,10 +919,11 @@ func (m *McpManager) StopChat(chatID string) {
 	closeMcpClientsAsync(toClose)
 }
 
-// CloseAll closes all cached MCP clients.
+// CloseAll closes all cached MCP clients and clears cached tool metadata.
 func (m *McpManager) CloseAll() {
 	m.mu.Lock()
 	m.cancelAllIdleTimersLocked()
+	clear(m.listCache)
 	var toClose []*mcpClient
 	for k, ent := range m.clients {
 		toClose = append(toClose, ent.client)
@@ -801,8 +933,35 @@ func (m *McpManager) CloseAll() {
 	closeMcpClientsAsync(toClose)
 }
 
+func (m *McpManager) getExistingClient(chatID, serverName, sig string) (*mcpClient, bool) {
+	key := mcpClientKey{chatID: normalizeChatKey(chatID), server: serverName}
+	m.mu.Lock()
+	ent, ok := m.clients[key]
+	if ok && ent.client != nil && ent.cfgSig == sig && !ent.client.isClosed() {
+		m.cancelIdleTimerLocked(key.chatID)
+		client := ent.client
+		m.mu.Unlock()
+		return client, true
+	}
+	var stale *mcpClient
+	if ok && ent.client != nil {
+		stale = ent.client
+		delete(m.clients, key)
+	}
+	m.mu.Unlock()
+	if stale != nil {
+		_ = stale.Close()
+	}
+	return nil, false
+}
+
 // ListServers implements upstream ListMcpTool: returns {"servers": [...]}.
 func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter string) map[string]any {
+	return m.ListServersWithOptions(ctx, chatID, serverFilter, false)
+}
+
+// ListServersWithOptions lists MCP servers and tools, optionally bypassing cached tool metadata.
+func (m *McpManager) ListServersWithOptions(ctx context.Context, chatID, serverFilter string, bypassCache bool) map[string]any {
 	serversCfg := m.reloadConfig()
 	serverFilter = strings.TrimSpace(serverFilter)
 
@@ -830,6 +989,8 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 		return map[string]any{"servers": []any{}}
 	}
 
+	var probedClosed atomic.Bool
+
 	listOne := func(name string) map[string]any {
 		if includeBuiltinMemory && name == MemoryServerName {
 			return memStore.ServerEntry()
@@ -843,17 +1004,41 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 			entry["displayName"] = dn
 		}
 		desc := strings.TrimSpace(srv.Description)
+		sig := configSignature(srv)
 
-		listCtx, cancel := context.WithTimeout(ctx, m.effectiveListTimeout(srv))
-		client, err := m.getOrStartClient(listCtx, chatID, name, srv)
 		var listed []mcpToolDef
-		if err == nil {
-			listed, err = client.listTools(listCtx)
-			if err != nil {
-				m.evictClient(chatID, name, client)
+		var err error
+		if !bypassCache {
+			if cached, ok := m.getCachedToolList(name, sig); ok {
+				listed = cached
+				goto formatTools
 			}
 		}
-		cancel()
+
+		{
+			listCtx, cancel := context.WithTimeout(ctx, m.effectiveListTimeout(srv))
+			if existing, ok := m.getExistingClient(chatID, name, sig); ok {
+				listed, err = existing.listTools(listCtx)
+				if err != nil {
+					m.evictClient(chatID, name, existing)
+				}
+			} else {
+				m.mu.Lock()
+				envPath := m.envFilePath
+				cfgDir := filepath.Dir(m.configPath)
+				oauthStore := m.oauthStore
+				m.mu.Unlock()
+
+				var probeClient *mcpClient
+				probeClient, err = startMcpClientWithDeps(listCtx, name, srv, envPath, cfgDir, oauthStore, m.log)
+				if err == nil {
+					listed, err = probeClient.listTools(listCtx)
+					_ = probeClient.Close()
+					probedClosed.Store(true)
+				}
+			}
+			cancel()
+		}
 
 		if err != nil {
 			m.log.Printf("[McpTools] Failed to list tools for '%s': %v", name, err)
@@ -865,6 +1050,9 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 			}
 			return entry
 		}
+		m.putCachedToolList(name, sig, listed)
+
+	formatTools:
 		if desc != "" {
 			entry["description"] = desc
 		}
@@ -912,6 +1100,12 @@ func (m *McpManager) ListServers(ctx context.Context, chatID, serverFilter strin
 			}(i, name)
 		}
 		wg.Wait()
+	}
+
+	if probedClosed.Load() {
+		if onCleanup := m.getOnIdleCleanup(); onCleanup != nil {
+			onCleanup()
+		}
 	}
 
 	enforceListMcpBudget(entries, maxListMcpBytes)
@@ -1136,12 +1330,13 @@ func (r *ringStderr) Tail() string {
 }
 
 type mcpClient struct {
-	name     string
-	client   *mcp.Client
-	session  *mcp.ClientSession
-	pgid     int
-	stderr   *ringStderr
-	waitDone chan struct{}
+	name       string
+	client     *mcp.Client
+	session    *mcp.ClientSession
+	pgid       int
+	stderr     *ringStderr
+	idleCloser idleConnCloser
+	waitDone   chan struct{}
 
 	mu     sync.Mutex
 	closed bool
@@ -1198,13 +1393,15 @@ func (c *mcpClient) Close() error {
 		return nil
 	}
 	c.mu.Lock()
-	if c.closed && c.session == nil {
+	if c.closed && c.session == nil && c.idleCloser == nil {
 		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
 	sess := c.session
 	pgid := c.pgid
+	closer := c.idleCloser
+	c.idleCloser = nil
 	c.mu.Unlock()
 
 	var err error
@@ -1217,6 +1414,9 @@ func (c *mcpClient) Close() error {
 	}
 	if c.waitDone != nil {
 		<-c.waitDone
+	}
+	if closer != nil {
+		closer.CloseIdleConnections()
 	}
 	return err
 }
@@ -1617,9 +1817,12 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig, l
 		}
 		session, err := sdkClient.Connect(ctx, tr, nil)
 		if err != nil {
+			baseTransport.CloseIdleConnections()
 			return nil, err
 		}
-		return newMCPClientWrapper(name, sdkClient, session, 0, nil), nil
+		c := newMCPClientWrapper(name, sdkClient, session, 0, nil)
+		c.idleCloser = baseTransport
+		return c, nil
 	}
 
 	streamTr := &mcp.StreamableClientTransport{
@@ -1630,7 +1833,9 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig, l
 	}
 	session, err := sdkClient.Connect(ctx, streamTr, nil)
 	if err == nil {
-		return newMCPClientWrapper(name, sdkClient, session, 0, nil), nil
+		c := newMCPClientWrapper(name, sdkClient, session, 0, nil)
+		c.idleCloser = baseTransport
+		return c, nil
 	}
 
 	// Fallback to legacy HTTP+SSE transport when explicitly pointed at an SSE endpoint
@@ -1642,9 +1847,12 @@ func startHTTPMcpClient(ctx context.Context, name string, cfg McpServerConfig, l
 			MaxEventSize: maxMcpMessageBytes,
 		}
 		if sseSess, sseErr := sdkClient.Connect(ctx, sseTr, nil); sseErr == nil {
-			return newMCPClientWrapper(name, sdkClient, sseSess, 0, nil), nil
+			c := newMCPClientWrapper(name, sdkClient, sseSess, 0, nil)
+			c.idleCloser = baseTransport
+			return c, nil
 		}
 	}
+	baseTransport.CloseIdleConnections()
 	return nil, err
 }
 

@@ -106,16 +106,17 @@ type DriveTokenProvider interface {
 
 // DriveManager implements 1.25.1 Google Drive tools (DownloadFromDrive, ExportFromDrive, UploadToDrive).
 type DriveManager struct {
-	Tokens            DriveTokenProvider
-	Folders           *FolderStore
-	Backup            *BackupManager
-	BaseURL           string
-	MaxDownloadBytes  int64
-	MaxUploadBytes    int64
-	TransferTimeout   time.Duration
-	TokenRetryTimeout time.Duration
-	HTTPClient        *http.Client
-	Logger            *log.Logger
+	Tokens             DriveTokenProvider
+	Folders            *FolderStore
+	Backup             *BackupManager
+	BaseURL            string
+	MaxDownloadBytes   int64
+	MaxUploadBytes     int64
+	TransferTimeout    time.Duration
+	TokenRetryTimeout  time.Duration
+	HTTPClient         *http.Client
+	Logger             *log.Logger
+	OnTransferComplete func()
 }
 
 // NewDriveManager constructs a DriveManager with 1.25.1 defaults.
@@ -370,30 +371,56 @@ func (m *DriveManager) driveJSON(ctx context.Context, accountKey string, buildRe
 	return nil
 }
 
-func (m *DriveManager) fetchDriveMedia(ctx context.Context, accountKey, rawURL string) ([]byte, error) {
+func (m *DriveManager) notifyTransferComplete() {
+	if m != nil && m.OnTransferComplete != nil {
+		m.OnTransferComplete()
+	}
+}
+
+func (m *DriveManager) fetchDriveMediaToTempFile(ctx context.Context, accountKey, rawURL string) (tmpPath string, written int64, err error) {
 	resp, err := m.driveDo(ctx, accountKey, func(reqCtx context.Context) (*http.Request, error) {
 		return http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	})
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode/100 != 2 {
-		return nil, readDriveError(resp)
+		return "", 0, readDriveError(resp)
 	}
 	limit := m.maxDownloadBytes()
 	if resp.ContentLength > limit {
-		return nil, errDriveTooLarge
+		return "", 0, errDriveTooLarge
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+
+	tmp, err := os.CreateTemp("", "gemini-drive-dl-*")
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
-	if int64(len(data)) > limit {
-		return nil, errDriveTooLarge
+	tmpPath = tmp.Name()
+	cleanup := true
+	defer func() {
+		_ = tmp.Close()
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = tmp.Chmod(0o600)
+
+	buf := make([]byte, 64*1024)
+	n, copyErr := io.CopyBuffer(tmp, io.LimitReader(resp.Body, limit+1), buf)
+	if copyErr != nil {
+		return "", 0, copyErr
 	}
-	return data, nil
+	if n > limit {
+		return "", 0, errDriveTooLarge
+	}
+	if err := tmp.Close(); err != nil {
+		return "", 0, err
+	}
+	cleanup = false
+	return tmpPath, n, nil
 }
 
 // DownloadFromDrive implements the 1.25.1 download_from_drive / DownloadFromDrive tool.
@@ -477,11 +504,13 @@ func (m *DriveManager) saveFromDrive(ctx context.Context, execCtx ExecContext, a
 	dlCtx, cancel := context.WithTimeout(ctx, m.transferTimeout())
 	defer cancel()
 
-	data, err := m.fetchDriveMedia(dlCtx, execCtx.AccountKey, rawURL)
+	tmpPath, written, err := m.fetchDriveMediaToTempFile(dlCtx, execCtx.AccountKey, rawURL)
 	if err != nil {
 		m.logger().Printf("[connector] Drive: fetching a file failed: %s", driveLogError(err))
 		return SoftError("%s", m.driveFailure(action, err))
 	}
+	defer os.Remove(tmpPath)
+	defer m.notifyTransferComplete()
 
 	finalDest, err := m.checkDriveDestination(execCtx, rawDest)
 	if err != nil {
@@ -515,16 +544,22 @@ func (m *DriveManager) saveFromDrive(ctx context.Context, execCtx ExecContext, a
 		}
 	}
 
-	if err := safeWriteFile(finalDest, data, func(realPath string) error {
-		return m.Folders.VerifyResolvedPath(execCtx.AccountKey, execCtx.ChatID, realPath)
-	}); err != nil {
+	srcFile, err := os.Open(tmpPath)
+	if err != nil {
 		return SoftError("Failed to write to file %s: %v", finalDest, err)
+	}
+	writeErr := safeWriteFileFromReader(finalDest, srcFile, func(realPath string) error {
+		return m.Folders.VerifyResolvedPath(execCtx.AccountKey, execCtx.ChatID, realPath)
+	})
+	_ = srcFile.Close()
+	if writeErr != nil {
+		return SoftError("Failed to write to file %s: %v", finalDest, writeErr)
 	}
 
 	return ToolResult{
 		Data: map[string]any{
 			"status":    "success",
-			"message":   fmt.Sprintf("%s %d bytes to %s", verb, len(data), finalDest),
+			"message":   fmt.Sprintf("%s %d bytes to %s", verb, written, finalDest),
 			"file_path": finalDest,
 		},
 	}
@@ -597,7 +632,7 @@ type driveUploadedFile struct {
 	MimeType string `json:"mimeType"`
 }
 
-func (m *DriveManager) uploadToDrive(ctx context.Context, accountKey string, data []byte, plan uploadPlan, parentFolderID string) (driveUploadedFile, error) {
+func (m *DriveManager) uploadToDrive(ctx context.Context, accountKey string, file *os.File, size int64, plan uploadPlan, parentFolderID string) (driveUploadedFile, error) {
 	meta := map[string]any{
 		"name": plan.FileName,
 	}
@@ -627,7 +662,7 @@ func (m *DriveManager) uploadToDrive(ctx context.Context, accountKey string, dat
 		}
 		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
 		req.Header.Set("X-Upload-Content-Type", plan.ContentMIME)
-		req.Header.Set("X-Upload-Content-Length", strconv.FormatInt(int64(len(data)), 10))
+		req.Header.Set("X-Upload-Content-Length", strconv.FormatInt(size, 10))
 		return req, nil
 	})
 	if err != nil {
@@ -649,10 +684,14 @@ func (m *DriveManager) uploadToDrive(ctx context.Context, accountKey string, dat
 
 	var uploaded driveUploadedFile
 	err = m.driveJSON(ctx, accountKey, func(reqCtx context.Context) (*http.Request, error) {
-		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodPut, sessionURL, bytes.NewReader(data))
+		if _, serr := file.Seek(0, io.SeekStart); serr != nil {
+			return nil, serr
+		}
+		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodPut, sessionURL, io.NopCloser(io.LimitReader(file, size)))
 		if rerr != nil {
 			return nil, rerr
 		}
+		req.ContentLength = size
 		req.Header.Set("Content-Type", plan.ContentMIME)
 		return req, nil
 	}, &uploaded)
@@ -690,10 +729,12 @@ func (m *DriveManager) UploadToDrive(ctx context.Context, execCtx ExecContext, a
 		fileName = filepath.Base(target)
 	}
 
-	data, readErrMsg := m.readUploadFile(execCtx, target)
-	if readErrMsg != "" {
-		return SoftError("%s", readErrMsg)
+	file, size, openErrMsg := m.openUploadFile(execCtx, target)
+	if openErrMsg != "" {
+		return SoftError("%s", openErrMsg)
 	}
+	defer file.Close()
+	defer m.notifyTransferComplete()
 
 	upCtx, cancel := context.WithTimeout(ctx, m.transferTimeout())
 	defer cancel()
@@ -719,7 +760,7 @@ func (m *DriveManager) UploadToDrive(ctx context.Context, execCtx ExecContext, a
 	convertToWorkspace, _ := ArgBool(args, "ConvertToWorkspaceFormat", "convert_to_workspace_format")
 	plan := makeUploadPlan(target, fileName, convertToWorkspace)
 
-	uploaded, err := m.uploadToDrive(upCtx, execCtx.AccountKey, data, plan, parentFolderID)
+	uploaded, err := m.uploadToDrive(upCtx, execCtx.AccountKey, file, size, plan, parentFolderID)
 	note := ""
 	if err != nil && plan.ConvertMIME != "" {
 		var apiErr *driveAPIError
@@ -729,7 +770,7 @@ func (m *DriveManager) UploadToDrive(ctx context.Context, execCtx ExecContext, a
 				FileName:    fileName,
 				ContentMIME: plan.ContentMIME,
 			}
-			uploaded, err = m.uploadToDrive(upCtx, execCtx.AccountKey, data, fallbackPlan, parentFolderID)
+			uploaded, err = m.uploadToDrive(upCtx, execCtx.AccountKey, file, size, fallbackPlan, parentFolderID)
 			if err == nil {
 				note = " Conversion to Google Workspace format failed; the file was uploaded in its original format."
 			}
@@ -754,38 +795,39 @@ func (m *DriveManager) UploadToDrive(ctx context.Context, execCtx ExecContext, a
 	}
 }
 
-func (m *DriveManager) readUploadFile(execCtx ExecContext, target string) ([]byte, string) {
+func (m *DriveManager) openUploadFile(execCtx ExecContext, target string) (*os.File, int64, string) {
 	info, err := os.Stat(target)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Sprintf("File not found: %s. Verify the path with list_dir.", target)
+			return nil, 0, fmt.Sprintf("File not found: %s. Verify the path with list_dir.", target)
 		}
-		return nil, fmt.Sprintf("Failed to open file %s: %v", target, err)
+		return nil, 0, fmt.Sprintf("Failed to open file %s: %v", target, err)
 	}
 	if info.IsDir() {
-		return nil, fmt.Sprintf("%s is a directory. upload_to_drive uploads a single file.", target)
+		return nil, 0, fmt.Sprintf("%s is a directory. upload_to_drive uploads a single file.", target)
 	}
 	limit := m.maxUploadBytes()
 	if info.Size() > limit {
-		return nil, fmt.Sprintf("%s is larger than %d MB, the most upload_to_drive uploads.", target, limit/(1<<20))
+		return nil, 0, fmt.Sprintf("%s is larger than %d MB, the most upload_to_drive uploads.", target, limit/(1<<20))
 	}
-	data, err := safeReadFile(target, func(realPath string) error {
+	f, finfo, err := safeOpenRegular(target, func(realPath string) error {
 		return m.Folders.VerifyResolvedPath(execCtx.AccountKey, execCtx.ChatID, realPath)
-	}, limit)
+	})
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Sprintf("File not found: %s. Verify the path with list_dir.", target)
+			return nil, 0, fmt.Sprintf("File not found: %s. Verify the path with list_dir.", target)
 		}
-		var tooLarge *fileTooLargeError
-		if errors.As(err, &tooLarge) {
-			return nil, fmt.Sprintf("%s is larger than %d MB, the most upload_to_drive uploads.", target, limit/(1<<20))
-		}
-		return nil, fmt.Sprintf("Failed to read file %s: %v", target, err)
+		return nil, 0, fmt.Sprintf("Failed to read file %s: %v", target, err)
 	}
-	if len(data) == 0 {
-		return nil, fmt.Sprintf("Cannot upload empty (0-byte) file %q to Google Drive.", target)
+	if finfo.Size() > limit {
+		_ = f.Close()
+		return nil, 0, fmt.Sprintf("%s is larger than %d MB, the most upload_to_drive uploads.", target, limit/(1<<20))
 	}
-	return data, ""
+	if finfo.Size() == 0 {
+		_ = f.Close()
+		return nil, 0, fmt.Sprintf("Cannot upload empty (0-byte) file %q to Google Drive.", target)
+	}
+	return f, finfo.Size(), ""
 }
 
 func driveFileIDArg(args map[string]any) (string, string) {
@@ -933,6 +975,12 @@ func (m *DriveManager) driveFailure(action string, err error) string {
 // safeWriteFile writes data to target without following a symlink at target and verifies
 // the opened descriptor stays within authorized roots via /proc/self/fd before truncating.
 func safeWriteFile(target string, data []byte, verifyFn func(realPath string) error) error {
+	return safeWriteFileFromReader(target, bytes.NewReader(data), verifyFn)
+}
+
+// safeWriteFileFromReader streams r into target without following a symlink at target
+// and verifies the opened descriptor stays within authorized roots before truncating.
+func safeWriteFileFromReader(target string, r io.Reader, verifyFn func(realPath string) error) error {
 	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
@@ -964,7 +1012,8 @@ func safeWriteFile(target string, data []byte, verifyFn func(realPath string) er
 		_ = f.Close()
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
+	buf := make([]byte, 64*1024)
+	if _, err := io.CopyBuffer(f, r, buf); err != nil {
 		_ = f.Close()
 		return err
 	}

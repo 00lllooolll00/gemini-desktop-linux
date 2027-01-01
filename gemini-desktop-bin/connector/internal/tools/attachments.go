@@ -16,6 +16,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,13 +53,14 @@ type ImageReduceMeta struct {
 // AttachmentManager handles multimodal tool attachment uploads to Scotty and
 // downloading user chat attachments from ContribService URLs.
 type AttachmentManager struct {
-	tokens         SkillTokenProvider
-	httpClient     *http.Client
-	uploadURL      string
-	uploadPushID   string
-	tenantID       string
-	logger         *log.Logger
-	allowTestHosts bool
+	tokens          SkillTokenProvider
+	httpClient      *http.Client
+	uploadURL       string
+	uploadPushID    string
+	tenantID        string
+	logger          *log.Logger
+	allowTestHosts  bool
+	onLargeTransfer func()
 }
 
 // NewAttachmentManager constructs an AttachmentManager backed by tokens.
@@ -98,6 +100,20 @@ func (m *AttachmentManager) SetUploadURLForTest(uploadURL string) {
 		m.uploadURL = uploadURL
 	}
 	m.allowTestHosts = true
+}
+
+// SetOnLargeTransfer registers an optional callback invoked after large transfers complete.
+func (m *AttachmentManager) SetOnLargeTransfer(fn func()) {
+	if m == nil {
+		return
+	}
+	m.onLargeTransfer = fn
+}
+
+func (m *AttachmentManager) notifyLargeTransfer() {
+	if m != nil && m.onLargeTransfer != nil {
+		m.onLargeTransfer()
+	}
 }
 
 func (m *AttachmentManager) checkRedirect(req *http.Request, via []*http.Request) error {
@@ -365,16 +381,54 @@ func (m *AttachmentManager) performScottyUpload(ctx context.Context, tok string,
 // DownloadChatAttachment fetches an attachment referenced by DownloadUri from
 // Google ContribService (contribution*.usercontent.google.com).
 func (m *AttachmentManager) DownloadChatAttachment(ctx context.Context, rawURL string) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := m.DownloadChatAttachmentToWriter(ctx, rawURL, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// DownloadChatAttachmentToTempFile streams a chat attachment from ContribService
+// directly into a mode-0600 temporary file to avoid buffering up to 100 MiB in heap.
+func (m *AttachmentManager) DownloadChatAttachmentToTempFile(ctx context.Context, rawURL string) (tmpPath string, written int64, err error) {
+	tmp, err := os.CreateTemp("", "gemini-att-dl-*")
+	if err != nil {
+		return "", 0, err
+	}
+	tmpPath = tmp.Name()
+	cleanup := true
+	defer func() {
+		_ = tmp.Close()
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = tmp.Chmod(0o600)
+
+	n, err := m.DownloadChatAttachmentToWriter(ctx, rawURL, tmp)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", 0, err
+	}
+	cleanup = false
+	return tmpPath, n, nil
+}
+
+// DownloadChatAttachmentToWriter streams an attachment from Google ContribService
+// into dst while enforcing maxChatAttachmentDownloadBytes.
+func (m *AttachmentManager) DownloadChatAttachmentToWriter(ctx context.Context, rawURL string, dst io.Writer) (int64, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	u, err := url.Parse(trimmed)
 	if err != nil || !m.isAllowedContribURL(u) {
-		return nil, errors.New("Invalid DownloadUri: must be an https:// ContribService download URL (contribution*.usercontent.google.com).")
+		return 0, errors.New("Invalid DownloadUri: must be an https:// ContribService download URL (contribution*.usercontent.google.com).")
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		if m != nil && m.tokens != nil && m.isTrustedAuthHost(u.Host) {
 			if tok, terr := m.accessToken(ctx); terr == nil && tok != "" {
@@ -384,7 +438,7 @@ func (m *AttachmentManager) DownloadChatAttachment(ctx context.Context, rawURL s
 
 		resp, err := m.httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 
 		if isAuthOrSSOFailure(resp) {
@@ -393,24 +447,30 @@ func (m *AttachmentManager) DownloadChatAttachment(ctx context.Context, rawURL s
 				m.tokens.MarkInvalid()
 				continue
 			}
-			return nil, fmt.Errorf("download authentication failed (HTTP %d)", resp.StatusCode)
+			return 0, fmt.Errorf("download authentication failed (HTTP %d)", resp.StatusCode)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+			return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if resp.ContentLength > maxChatAttachmentDownloadBytes {
+			_ = resp.Body.Close()
+			return 0, fmt.Errorf("downloaded file exceeds %d byte limit", maxChatAttachmentDownloadBytes)
 		}
 
-		body, readErr := readLimitedBody(resp.Body, maxChatAttachmentDownloadBytes+1)
+		buf := make([]byte, 64*1024)
+		n, copyErr := io.CopyBuffer(dst, io.LimitReader(resp.Body, maxChatAttachmentDownloadBytes+1), buf)
 		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
+		if copyErr != nil {
+			return n, copyErr
 		}
-		if int64(len(body)) > maxChatAttachmentDownloadBytes {
-			return nil, fmt.Errorf("downloaded file exceeds %d byte limit", maxChatAttachmentDownloadBytes)
+		if n > maxChatAttachmentDownloadBytes {
+			return n, fmt.Errorf("downloaded file exceeds %d byte limit", maxChatAttachmentDownloadBytes)
 		}
-		return body, nil
+		m.notifyLargeTransfer()
+		return n, nil
 	}
-	return nil, errors.New("download failed after auth refresh")
+	return 0, errors.New("download failed after auth refresh")
 }
 
 func (m *AttachmentManager) isAllowedContribURL(u *url.URL) bool {

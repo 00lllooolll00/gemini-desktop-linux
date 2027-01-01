@@ -147,9 +147,12 @@ type runningCommand struct {
 type CommandManager struct {
 	Sandbox *Sandbox
 
-	mu    sync.Mutex
-	seq   atomic.Uint64
-	items map[string]*runningCommand
+	mu          sync.Mutex
+	seq         atomic.Uint64
+	items       map[string]*runningCommand
+	finishedTTL time.Duration
+	sweepTimer  *time.Timer
+	onCleanup   func()
 }
 
 // NewCommandManager constructs a CommandManager using sb.
@@ -158,9 +161,34 @@ func NewCommandManager(sb *Sandbox) *CommandManager {
 		sb = NewSandbox()
 	}
 	return &CommandManager{
-		Sandbox: sb,
-		items:   make(map[string]*runningCommand),
+		Sandbox:     sb,
+		items:       make(map[string]*runningCommand),
+		finishedTTL: finishedTTL,
 	}
+}
+
+// SetFinishedTTL overrides how long completed command output buffers are retained.
+func (m *CommandManager) SetFinishedTTL(d time.Duration) {
+	if m == nil {
+		return
+	}
+	if d <= 0 {
+		d = finishedTTL
+	}
+	m.mu.Lock()
+	m.finishedTTL = d
+	m.mu.Unlock()
+}
+
+// SetOnCleanup registers an optional callback invoked after expired or terminated
+// command buffers are released.
+func (m *CommandManager) SetOnCleanup(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onCleanup = fn
+	m.mu.Unlock()
 }
 
 // CommandStartOptions configures a sandboxed or host command execution.
@@ -276,6 +304,7 @@ func (m *CommandManager) StartWithOptions(chatID, commandLine string, opts Comma
 		_ = stdinPipe.Close()
 		cancel()
 		close(rc.done)
+		m.scheduleSweepAfterCompletion()
 	}()
 
 	waitMs := opts.WaitMs
@@ -307,6 +336,7 @@ func (m *CommandManager) Status(chatID, id string, waitSeconds, outputLimit int)
 
 // StatusWithContext waits up to waitSeconds (or until ctx is done) and returns the command outcome.
 func (m *CommandManager) StatusWithContext(ctx context.Context, chatID, id string, waitSeconds, outputLimit int) (map[string]any, error) {
+	m.sweepExpired()
 	rc, err := m.lookup(chatID, id)
 	if err != nil {
 		return nil, err
@@ -338,6 +368,7 @@ func (m *CommandManager) SendInput(chatID, id, input string, terminate bool, wai
 // SendInputWithContext writes input to stdin or terminates a running command,
 // unblocking its post-action wait if ctx is cancelled.
 func (m *CommandManager) SendInputWithContext(ctx context.Context, chatID, id, input string, terminate bool, waitMs int) (map[string]any, error) {
+	m.sweepExpired()
 	if input != "" && terminate {
 		return nil, errors.New("Input and Terminate cannot both be specified.")
 	}
@@ -406,8 +437,12 @@ func (m *CommandManager) TerminateChat(chatID string) {
 			delete(m.items, id)
 		}
 	}
+	onCleanup := m.onCleanup
 	m.mu.Unlock()
 	terminateCommands(toStop)
+	if len(toStop) > 0 && onCleanup != nil {
+		onCleanup()
+	}
 }
 
 // TerminateAll gracefully terminates all tracked commands across all chats and clears tracking.
@@ -416,13 +451,21 @@ func (m *CommandManager) TerminateAll() {
 		return
 	}
 	m.mu.Lock()
+	if m.sweepTimer != nil {
+		m.sweepTimer.Stop()
+		m.sweepTimer = nil
+	}
 	toStop := make([]*runningCommand, 0, len(m.items))
 	for _, rc := range m.items {
 		toStop = append(toStop, rc)
 	}
 	clear(m.items)
+	onCleanup := m.onCleanup
 	m.mu.Unlock()
 	terminateCommands(toStop)
+	if len(toStop) > 0 && onCleanup != nil {
+		onCleanup()
+	}
 }
 
 func terminateCommands(toStop []*runningCommand) {
@@ -513,20 +556,109 @@ func (m *CommandManager) lookup(chatID, id string) (*runningCommand, error) {
 	return rc, nil
 }
 
+func (m *CommandManager) effectiveFinishedTTL() time.Duration {
+	if m.finishedTTL > 0 {
+		return m.finishedTTL
+	}
+	return finishedTTL
+}
+
+func (m *CommandManager) scheduleSweepAfterCompletion() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sweepTimer != nil {
+		return
+	}
+	wait := m.effectiveFinishedTTL()
+	var timer *time.Timer
+	timer = time.AfterFunc(wait, func() {
+		m.mu.Lock()
+		if m.sweepTimer == timer {
+			m.sweepTimer = nil
+		}
+		m.mu.Unlock()
+		m.sweepExpired()
+	})
+	m.sweepTimer = timer
+}
+
 func (m *CommandManager) sweepExpired() {
 	now := time.Now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.items) <= maxRetainedCommands {
-		return
+	ttl := m.effectiveFinishedTTL()
+	removed := 0
+	var earliestRemaining time.Duration
+	hasCompleted := false
+
+	type finishedEntry struct {
+		id       string
+		finished time.Time
 	}
+	var retainedFinished []finishedEntry
+
 	for id, rc := range m.items {
 		rc.mu.Lock()
-		expired := rc.completed && now.Sub(rc.finished) > finishedTTL
+		completed := rc.completed
+		fin := rc.finished
 		rc.mu.Unlock()
-		if expired {
-			delete(m.items, id)
+		if !completed {
+			continue
 		}
+		age := now.Sub(fin)
+		if age >= ttl {
+			delete(m.items, id)
+			removed++
+			continue
+		}
+		hasCompleted = true
+		rem := ttl - age
+		if earliestRemaining == 0 || rem < earliestRemaining {
+			earliestRemaining = rem
+		}
+		retainedFinished = append(retainedFinished, finishedEntry{id: id, finished: fin})
+	}
+
+	// Enforce hard retention cap by evicting oldest completed commands first.
+	for len(m.items) > maxRetainedCommands && len(retainedFinished) > 0 {
+		oldestIdx := 0
+		for i := 1; i < len(retainedFinished); i++ {
+			if retainedFinished[i].finished.Before(retainedFinished[oldestIdx].finished) {
+				oldestIdx = i
+			}
+		}
+		delete(m.items, retainedFinished[oldestIdx].id)
+		retainedFinished[oldestIdx] = retainedFinished[len(retainedFinished)-1]
+		retainedFinished = retainedFinished[:len(retainedFinished)-1]
+		removed++
+	}
+
+	if hasCompleted && len(retainedFinished) > 0 {
+		if earliestRemaining < time.Millisecond {
+			earliestRemaining = time.Millisecond
+		}
+		if m.sweepTimer != nil {
+			m.sweepTimer.Stop()
+		}
+		var timer *time.Timer
+		timer = time.AfterFunc(earliestRemaining, func() {
+			m.mu.Lock()
+			if m.sweepTimer == timer {
+				m.sweepTimer = nil
+			}
+			m.mu.Unlock()
+			m.sweepExpired()
+		})
+		m.sweepTimer = timer
+	} else if m.sweepTimer != nil {
+		m.sweepTimer.Stop()
+		m.sweepTimer = nil
+	}
+
+	onCleanup := m.onCleanup
+	m.mu.Unlock()
+
+	if removed > 0 && onCleanup != nil {
+		onCleanup()
 	}
 }
 

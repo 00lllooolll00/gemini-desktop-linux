@@ -332,3 +332,127 @@ func TestSessionManagerPreservesChatIDsAcrossReconnectAndHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionManagerStaleIdleSameSetReopensFreshStream(t *testing.T) {
+	var streamNum atomic.Int32
+	stream1Connected := make(chan struct{})
+	stream1Canceled := make(chan struct{})
+	stream2Connected := make(chan struct{})
+	stream2End := make(chan struct{})
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := rpc.ReadFrame(r.Body); err != nil {
+			return
+		}
+		n := streamNum.Add(1)
+		w.Header().Set("Content-Type", "application/grpc")
+		sendLifecycleFrame(t, w, &proto.ExecuteRemoteToolsResponse{
+			ConnectAck: &proto.RemoteToolConnectResponse{Connected: true},
+		})
+		if n == 1 {
+			close(stream1Connected)
+			<-r.Context().Done()
+			close(stream1Canceled)
+			return
+		}
+		close(stream2Connected)
+		select {
+		case <-stream2End:
+			sendLifecycleFrame(t, w, &proto.ExecuteRemoteToolsResponse{
+				SessionComplete: &proto.RemoteToolSessionComplete{},
+			})
+		case <-r.Context().Done():
+		}
+	}))
+	srv.Config.Protocols = new(http.Protocols)
+	srv.Config.Protocols.SetUnencryptedHTTP2(true)
+	srv.Start()
+	defer srv.Close()
+
+	client, err := rpc.NewClient(rpc.ClientConfig{Endpoint: srv.URL, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 30, 14, 15, 0, 0, time.UTC)
+	var endCount atomic.Int32
+
+	sm := NewSessionManager(SessionManagerConfig{
+		Opener:          client.ExecuteRemoteTools,
+		DeviceID:        func() string { return "dev-stale" },
+		AuthState:       func() (string, uint64, bool) { return "acct-1", 1, true },
+		Dispatcher:      &tools.Dispatcher{},
+		StaleIdleReopen: 5 * time.Second,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return fakeNow
+		},
+		OnSessionEnd: func(string) { endCount.Add(1) },
+		Logger:       log.New(io.Discard, "", 0),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Open stream 1.
+	sm.SetDesired(ctx, []string{"c_stale"})
+	select {
+	case <-stream1Connected:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stream 1 connect")
+	}
+
+	// Wait briefly so ConnectAck processing sets connected/connectedAt.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		sm.mu.Lock()
+		ready := sm.active["c_stale"] != nil && sm.active["c_stale"].connected
+		sm.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 2. Duplicate sameSet right after connect (< StaleIdleReopen) must NOT reopen or mark handoffPending.
+	sm.SetDesired(ctx, []string{"c_stale"})
+	sm.mu.Lock()
+	s1 := sm.active["c_stale"]
+	hp := s1 != nil && s1.handoffPending
+	sm.mu.Unlock()
+	if hp {
+		t.Fatal("early duplicate sameSet before any tool call must not mark handoffPending")
+	}
+	if got := streamNum.Load(); got != 1 {
+		t.Fatalf("expected still on stream 1, got %d", got)
+	}
+
+	// 3. Advance clock past StaleIdleReopen (e.g. 20s idle with 0 tool calls), then sameSet arrives for next turn.
+	clockMu.Lock()
+	fakeNow = fakeNow.Add(20 * time.Second)
+	clockMu.Unlock()
+	sm.SetDesired(ctx, []string{"c_stale"})
+
+	select {
+	case <-stream2Connected:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for fresh stream 2")
+	}
+	select {
+	case <-stream1Canceled:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stale stream 1 cancellation")
+	}
+	if got := endCount.Load(); got != 0 {
+		t.Fatalf("OnSessionEnd fired prematurely on stale idle reopen: %d", got)
+	}
+
+	close(stream2End)
+	sm.Wait()
+	if got := endCount.Load(); got != 1 {
+		t.Fatalf("expected OnSessionEnd once after stream 2 completed, got %d", got)
+	}
+}

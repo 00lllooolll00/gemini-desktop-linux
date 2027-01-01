@@ -634,19 +634,23 @@ func (d *Dispatcher) handleWriteToFile(ctx context.Context, execCtx ExecContext,
 	}
 
 	var data []byte
+	var streamedTmpPath string
+	var streamedBytes int64
 	if dlURI, hasDL := ArgString(args, "DownloadUri", "download_uri"); hasDL && strings.TrimSpace(dlURI) != "" {
 		attMgr := d.Attachments
 		if attMgr == nil {
 			attMgr = NewAttachmentManager(nil, d.Logger)
 		}
-		downloaded, dlErr := attMgr.DownloadChatAttachment(ctx, dlURI)
+		tmpPath, n, dlErr := attMgr.DownloadChatAttachmentToTempFile(ctx, dlURI)
 		if dlErr != nil {
 			if strings.HasPrefix(dlErr.Error(), "Invalid DownloadUri:") {
 				return SoftError("%s", dlErr.Error())
 			}
 			return SoftError("[WriteFileTool] Failed to download file content: %v", dlErr)
 		}
-		data = downloaded
+		streamedTmpPath = tmpPath
+		streamedBytes = n
+		defer os.Remove(streamedTmpPath)
 	} else if b64, hasB64 := ArgString(args, "Base64Content", "base64_content"); hasB64 && b64 != "" {
 		decoded, decErr := base64.StdEncoding.DecodeString(b64)
 		if decErr != nil {
@@ -682,6 +686,20 @@ func (d *Dispatcher) handleWriteToFile(ctx context.Context, execCtx ExecContext,
 	parent := filepath.Dir(target)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return SoftError("Failed to create parent directory for %s: %v", target, err)
+	}
+	if streamedTmpPath != "" {
+		src, err := os.Open(streamedTmpPath)
+		if err != nil {
+			return SoftError("Failed to write to file %s: %v", target, err)
+		}
+		_, writeErr := atomicWriteFileFromReaderPreserveMode(target, src, 0o644)
+		_ = src.Close()
+		if writeErr != nil {
+			return SoftError("Failed to write to file %s: %v", target, writeErr)
+		}
+		return ToolResult{Data: map[string]any{
+			"result": fmt.Sprintf("Successfully wrote %d bytes to %s", streamedBytes, target),
+		}}
 	}
 	if err := atomicWriteFilePreserveMode(target, data, 0o644); err != nil {
 		return SoftError("Failed to write to file %s: %v", target, err)

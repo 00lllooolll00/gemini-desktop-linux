@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"gemini-connector/internal/proto"
 )
@@ -216,5 +219,121 @@ func TestToolLogDetailEnvOverrideAndPrecedence(t *testing.T) {
 func TestExitCodeConstantsMatch1287(t *testing.T) {
 	if exitCodePipeInUse != 64 {
 		t.Fatalf("exitCodePipeInUse = %d, want 64", exitCodePipeInUse)
+	}
+}
+
+func TestApplyRuntimeDefaultsWhenUnset(t *testing.T) {
+	var gotProcs, gotGC int
+	var gotMem int64
+
+	res := applyRuntimeDefaultsWith(runtimeTuningConfig{
+		lookupEnv: func(key string) (string, bool) {
+			if key == "GOGC" {
+				return "   ", true // blank env treated as unset
+			}
+			return "", false
+		},
+		numCPU:         func() int { return 20 },
+		setMaxProcs:    func(n int) int { gotProcs = n; return n },
+		setGCPercent:   func(p int) int { gotGC = p; return p },
+		setMemoryLimit: func(l int64) int64 { gotMem = l; return l },
+	})
+
+	if !res.appliedMaxProcs || gotProcs != 2 || res.maxProcs != 2 {
+		t.Fatalf("maxProcs = (%v, %d, %d), want (true, 2, 2)", res.appliedMaxProcs, gotProcs, res.maxProcs)
+	}
+	if !res.appliedGCPercent || gotGC != 35 || res.gcPercent != 35 {
+		t.Fatalf("gcPercent = (%v, %d, %d), want (true, 35, 35)", res.appliedGCPercent, gotGC, res.gcPercent)
+	}
+	if !res.appliedMemoryLimit || gotMem != 24<<20 || res.memoryLimit != 24<<20 {
+		t.Fatalf("memoryLimit = (%v, %d, %d), want (true, %d, %d)", res.appliedMemoryLimit, gotMem, res.memoryLimit, 24<<20, 24<<20)
+	}
+
+	// Single-core host must clamp to 1 rather than 2.
+	var singleProcs int
+	res1 := applyRuntimeDefaultsWith(runtimeTuningConfig{
+		lookupEnv:   func(string) (string, bool) { return "", false },
+		numCPU:      func() int { return 1 },
+		setMaxProcs: func(n int) int { singleProcs = n; return n },
+	})
+	if !res1.appliedMaxProcs || singleProcs != 1 {
+		t.Fatalf("single-core maxProcs = (%v, %d), want (true, 1)", res1.appliedMaxProcs, singleProcs)
+	}
+}
+
+func TestApplyRuntimeDefaultsRespectsEnvOverrides(t *testing.T) {
+	calledProcs, calledGC, calledMem := false, false, false
+	env := map[string]string{
+		"GOMAXPROCS": "4",
+		"GOGC":       "off",
+		"GOMEMLIMIT": "64MiB",
+	}
+
+	res := applyRuntimeDefaultsWith(runtimeTuningConfig{
+		lookupEnv: func(key string) (string, bool) {
+			v, ok := env[key]
+			return v, ok
+		},
+		numCPU:         func() int { return 20 },
+		setMaxProcs:    func(n int) int { calledProcs = true; return n },
+		setGCPercent:   func(p int) int { calledGC = true; return p },
+		setMemoryLimit: func(l int64) int64 { calledMem = true; return l },
+	})
+
+	if calledProcs || calledGC || calledMem {
+		t.Fatalf("explicit env vars must not be overridden: called=(%v, %v, %v)", calledProcs, calledGC, calledMem)
+	}
+	if res.appliedMaxProcs || res.appliedGCPercent || res.appliedMemoryLimit {
+		t.Fatalf("unexpected applied flags: %#v", res)
+	}
+}
+
+func TestCloseInheritedFDsPreservesCloexecAndStdio(t *testing.T) {
+	// Simulate an FD inherited from a parent process without FD_CLOEXEC.
+	var leaked [2]int
+	if err := unix.Pipe(leaked[:]); err != nil {
+		t.Fatalf("unix.Pipe(leaked): %v", err)
+	}
+	// Ensure FD_CLOEXEC is explicitly cleared on leaked[0] and leaked[1].
+	for _, fd := range leaked {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
+			_ = unix.Close(leaked[0])
+			_ = unix.Close(leaked[1])
+			t.Fatalf("clear FD_CLOEXEC on fd %d: %v", fd, err)
+		}
+	}
+	defer func() {
+		// Best-effort cleanup in case the test fails before closing them.
+		_ = unix.Close(leaked[0])
+		_ = unix.Close(leaked[1])
+	}()
+
+	// Simulate an FD opened by the Go runtime/stdlib (always has FD_CLOEXEC).
+	var owned [2]int
+	if err := unix.Pipe2(owned[:], unix.O_CLOEXEC); err != nil {
+		t.Fatalf("unix.Pipe2(owned): %v", err)
+	}
+	defer unix.Close(owned[0])
+	defer unix.Close(owned[1])
+
+	closed := closeInheritedFDs(3)
+	if closed < 2 {
+		t.Fatalf("closeInheritedFDs closed %d FDs, want >= 2", closed)
+	}
+
+	// Leaked non-CLOEXEC FDs must be closed (EBADF).
+	for _, fd := range leaked {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("leaked fd %d still open or unexpected err: %v", fd, err)
+		}
+	}
+
+	// Owned CLOEXEC FDs must remain open and usable.
+	if _, err := unix.Write(owned[1], []byte("ok")); err != nil {
+		t.Fatalf("owned CLOEXEC write failed: %v", err)
+	}
+	buf := make([]byte, 2)
+	if n, err := unix.Read(owned[0], buf); err != nil || n != 2 || string(buf) != "ok" {
+		t.Fatalf("owned CLOEXEC read = (%d, %q, %v), want (2, ok, nil)", n, string(buf), err)
 	}
 }

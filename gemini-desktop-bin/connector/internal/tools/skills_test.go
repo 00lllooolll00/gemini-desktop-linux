@@ -671,3 +671,121 @@ func TestSkillCacheReadOnlyAndSandboxExposure(t *testing.T) {
 	// Verify url.Parse check doesn't panic on weird edge cases (smoke).
 	_, _ = url.Parse("https://example.com")
 }
+
+func TestSkillStreamingInstallAndMultiChunkUpload(t *testing.T) {
+	// Build a skill with incompressible-ish data so its ZIP exceeds a small chunk granularity (256 bytes)
+	// and exercises multi-chunk io.NewSectionReader streaming PUTs.
+	stateDir := t.TempDir()
+	fs, err := NewFolderStore(stateDir, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewFolderStore: %v", err)
+	}
+	execCtx := ExecContext{AccountKey: "acct-1", ChatID: "chat-stream"}
+	taskDir, err := fs.ChatTaskDir(execCtx.AccountKey, execCtx.ChatID)
+	if err != nil {
+		t.Fatalf("ChatTaskDir: %v", err)
+	}
+	skillDir := filepath.Join(taskDir, "stream-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir skillDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: stream-skill\ndescription: stream\n---\nBody\n"), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	// Deterministic pseudo-random payload larger than scottyChunkSize so the ZIP
+	// exceeds one chunk and exercises multi-chunk io.NewSectionReader streaming PUTs.
+	blob := make([]byte, scottyChunkSize+4096)
+	var x uint32 = 0x12345678
+	for i := range blob {
+		x = x*1664525 + 1013904223
+		blob[i] = byte(x >> 24)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "data.bin"), blob, 0o644); err != nil {
+		t.Fatalf("write data.bin: %v", err)
+	}
+
+	var mu sync.Mutex
+	var uploaded bytes.Buffer
+	var offsets []string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/upload/":
+			w.Header().Set("X-Goog-Upload-Status", "active")
+			w.Header().Set("X-Goog-Upload-URL", srv.URL+"/upload/sess/1")
+			w.Header().Set("X-Goog-Upload-Chunk-Granularity", "262144")
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.URL.Path == "/upload/sess/1":
+			chunk, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			offsets = append(offsets, r.Header.Get("X-Goog-Upload-Offset")+":"+r.Header.Get("X-Goog-Upload-Command"))
+			uploaded.Write(chunk)
+			mu.Unlock()
+			if strings.Contains(r.Header.Get("X-Goog-Upload-Command"), "finalize") {
+				w.Header().Set("X-Goog-Upload-Status", "final")
+				_, _ = w.Write([]byte("blob-stream-multi"))
+			} else {
+				w.Header().Set("X-Goog-Upload-Status", "active")
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/download/skill.zip":
+			mu.Lock()
+			z := append([]byte(nil), uploaded.Bytes()...)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(z)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var cbMu sync.Mutex
+	cbCount := 0
+	sm := NewSkillManager(filepath.Join(stateDir, "skills-cache"), &fakeSkillTokenProvider{tokens: []string{"tok-1"}}, nil)
+	sm.allowInsecureLoopback = true
+	sm.uploadURL = srv.URL + "/upload/"
+	sm.SetOnLargeTransfer(func() {
+		cbMu.Lock()
+		cbCount++
+		cbMu.Unlock()
+	})
+
+	// 1. Multi-chunk streaming package + upload.
+	upRes := sm.PackageAndUploadSkill(context.Background(), execCtx, fs, map[string]any{
+		"skill_dir": skillDir,
+	})
+	if errMsg, hasErr := upRes.Data["error"]; hasErr {
+		t.Fatalf("PackageAndUploadSkill failed: %v", errMsg)
+	}
+	if upRes.Data["blob_id"] != "blob-stream-multi" {
+		t.Fatalf("blob_id = %v, want blob-stream-multi", upRes.Data["blob_id"])
+	}
+	mu.Lock()
+	chunkCount := len(offsets)
+	mu.Unlock()
+	if chunkCount < 2 {
+		t.Fatalf("expected multi-chunk streaming upload (>=2 chunks), got %d (%v)", chunkCount, offsets)
+	}
+
+	// 2. Round-trip streaming download + install of the uploaded ZIP.
+	instRes := sm.InstallCloudSkill(context.Background(), execCtx, map[string]any{
+		"skill_name":        "stream-skill",
+		"file_download_url": srv.URL + "/download/skill.zip",
+		"blob_id":           "blob-stream-multi",
+	})
+	if instRes.Data["status"] != "INSTALLED" {
+		t.Fatalf("InstallCloudSkill failed: %#v", instRes.Data)
+	}
+	loc, _ := instRes.Data["location"].(string)
+	gotBlob, err := os.ReadFile(filepath.Join(loc, "data.bin"))
+	if err != nil || !bytes.Equal(gotBlob, blob) {
+		t.Fatalf("round-trip data.bin mismatch: err=%v len=%d", err, len(gotBlob))
+	}
+
+	cbMu.Lock()
+	gotCB := cbCount
+	cbMu.Unlock()
+	if gotCB != 2 {
+		t.Fatalf("expected onLargeTransfer called twice (upload + download), got %d", gotCB)
+	}
+}

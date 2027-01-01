@@ -2615,3 +2615,205 @@ func TestSessionManagerDetachedKeepAliveIdleExpiryReopenInFlightAndHardDrop(t *t
 		sm2.Wait()
 	})
 }
+
+func TestEnvironmentMonitorIdleIntervalBackoffAndNoFalseStall(t *testing.T) {
+	var active atomic.Bool
+	var pollCount atomic.Int32
+	var envChanges atomic.Int32
+
+	mon := NewEnvironmentMonitor(MonitorConfig{
+		Interval:       30 * time.Millisecond,
+		IdleInterval:   200 * time.Millisecond,
+		SleepThreshold: 50 * time.Millisecond,
+		IsActive: func() bool {
+			return active.Load()
+		},
+		ListInterfaces: func() ([]NetInterface, error) {
+			pollCount.Add(1)
+			return []NetInterface{
+				{Name: "eth0", Flags: net.FlagUp, Addrs: []string{"192.168.1.10/24"}},
+			}, nil
+		},
+		OnEnvChange: func(reason string) {
+			envChanges.Add(1)
+			t.Errorf("unexpected OnEnvChange during idle/active transition: %s", reason)
+		},
+		Logger: log.New(&bytes.Buffer{}, "", 0),
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mon.Run(ctx)
+	}()
+
+	// Wait 120ms while idle: baseline Step runs once, idle timer (200ms) has not fired yet.
+	time.Sleep(120 * time.Millisecond)
+	idlePolls := pollCount.Load()
+	if idlePolls != 1 {
+		cancel()
+		<-done
+		t.Fatalf("expected only 1 baseline poll during 120ms idle window (idleInterval=200ms), got %d", idlePolls)
+	}
+
+	// Transition idle -> active mid-cycle and notify: must wake promptly without false tick_stall.
+	active.Store(true)
+	mon.NotifyActivity()
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if pollCount.Load() >= 4 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if got := pollCount.Load(); got < 4 {
+		t.Fatalf("expected rapid active polling after NotifyActivity(), got only %d polls", got)
+	}
+	if got := envChanges.Load(); got != 0 {
+		t.Fatalf("expected 0 false env changes across idle->active transition, got %d", got)
+	}
+}
+
+func TestAppReconcileEventDrivenAndIdleBackoff(t *testing.T) {
+	stateDir := t.TempDir()
+	sockPath := filepath.Join(t.TempDir(), "app-reconcile.sock")
+
+	connected := make(chan string, 4)
+	p := new(http.Protocols)
+	p.SetUnencryptedHTTP2(true)
+	h2cSrv := &http.Server{
+		Protocols: p,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case rpc.MethodRegister:
+				_, _ = rpc.ReadFrame(r.Body)
+				rb, _ := proto.Marshal(&proto.RegisterDeviceResponse{FCMToken: "dev-reconcile"})
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Trailer", "Grpc-Status")
+				w.WriteHeader(http.StatusOK)
+				_ = rpc.WriteFrame(w, rb)
+				w.Header().Set("Grpc-Status", "0")
+			case rpc.MethodExecuteRemote:
+				frame, err := rpc.ReadFrame(r.Body)
+				if err != nil {
+					return
+				}
+				var req proto.ExecuteRemoteToolsRequest
+				_ = proto.Unmarshal(frame, &req)
+				w.Header().Set("Content-Type", "application/grpc")
+				w.Header().Set("Trailer", "Grpc-Status")
+				w.WriteHeader(http.StatusOK)
+				ack, _ := proto.Marshal(&proto.ExecuteRemoteToolsResponse{
+					ConnectAck: &proto.RemoteToolConnectResponse{Connected: true, SessionID: "s-ev"},
+				})
+				_ = rpc.WriteFrame(w, ack)
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				if req.Connect != nil {
+					select {
+					case connected <- req.Connect.SessionRoutingKey:
+					default:
+					}
+				}
+				_, _ = rpc.ReadFrame(r.Body)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}),
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = h2cSrv.Serve(ln) }()
+	defer h2cSrv.Close()
+
+	app, err := NewApp(Options{
+		ServerOverride: ln.Addr().String(),
+		Insecure:       true,
+		SessionPipe:    sockPath,
+		StateDir:       stateDir,
+		DeviceID:       "dev-reconcile",
+		Logger:         log.New(&bytes.Buffer{}, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	// Set a very long idle reconcile interval so we prove SET_SESSIONS wakes immediately via reconcileCh.
+	app.reconcileIdle = 30 * time.Second
+	app.reconcileActive = 50 * time.Millisecond
+
+	if app.hasSessions() {
+		t.Fatal("expected hasSessions() == false initially")
+	}
+	if got := app.nextReconcileInterval(); got != 30*time.Second {
+		t.Fatalf("idle nextReconcileInterval() = %v, want 30s", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- app.Run(ctx) }()
+
+	// Connect over UDS and send HELLO + TOKEN + SET_SESSIONS.
+	var conn net.Conn
+	for i := 0; i < 50; i++ {
+		conn, err = net.Dial("unix", sockPath)
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		cancel()
+		t.Fatalf("dial UDS: %v", err)
+	}
+	defer conn.Close()
+
+	sendMsg := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = conn.Write(append(b, '\n'))
+	}
+	sendMsg(map[string]any{"id": "1", "cmd": "HELLO", "device_id": "dev-reconcile"})
+	sendMsg(map[string]any{
+		"id":            "2",
+		"cmd":           "TOKEN",
+		"access_token":  "tok-reconcile",
+		"expires_at_ms": time.Now().Add(time.Hour).UnixMilli(),
+		"account_key":   "acct-reconcile",
+	})
+	sendMsg(map[string]any{
+		"id":   "3",
+		"cmd":  "SET_SESSIONS",
+		"keys": []string{"rk-immediate"},
+	})
+
+	select {
+	case rk := <-connected:
+		if rk != "rk-immediate" {
+			t.Fatalf("connected routing key = %q, want rk-immediate", rk)
+		}
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("SET_SESSIONS did not wake reconcile loop immediately under 30s idle backoff")
+	}
+
+	if !app.hasSessions() {
+		t.Fatal("expected hasSessions() == true while session active")
+	}
+	if got := app.nextReconcileInterval(); got != 50*time.Millisecond {
+		t.Fatalf("active nextReconcileInterval() = %v, want 50ms", got)
+	}
+
+	cancel()
+	select {
+	case <-runErr:
+	case <-time.After(3 * time.Second):
+		t.Fatal("App.Run did not exit after cancel")
+	}
+}

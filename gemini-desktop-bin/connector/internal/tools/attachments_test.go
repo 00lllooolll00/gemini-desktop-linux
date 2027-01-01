@@ -404,3 +404,41 @@ func TestWriteToFileDownloadUri(t *testing.T) {
 	}
 	_ = redirectAuth
 }
+
+func TestAttachmentDownloadToTempFileStreamingAndLimit(t *testing.T) {
+	payload := bytes.Repeat([]byte("A1B2C3D4"), 20*1024) // 160 KiB
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.bin":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var largeCallbacks atomic.Int32
+	attMgr := NewAttachmentManager(&fakeSkillTokenProvider{tokens: []string{"tok-stream"}}, nil)
+	attMgr.allowTestHosts = true
+	attMgr.SetOnLargeTransfer(func() {
+		largeCallbacks.Add(1)
+	})
+
+	tmpPath, written, err := attMgr.DownloadChatAttachmentToTempFile(context.Background(), srv.URL+"/ok.bin")
+	if err != nil {
+		t.Fatalf("DownloadChatAttachmentToTempFile: %v", err)
+	}
+	defer os.Remove(tmpPath)
+
+	if written != int64(len(payload)) {
+		t.Fatalf("written = %d, want %d", written, len(payload))
+	}
+	got, err := os.ReadFile(tmpPath)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("temp file content mismatch: err=%v len=%d", err, len(got))
+	}
+	if largeCallbacks.Load() != 1 {
+		t.Fatalf("expected onLargeTransfer called once, got %d", largeCallbacks.Load())
+	}
+}

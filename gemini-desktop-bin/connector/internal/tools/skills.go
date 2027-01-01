@@ -2,7 +2,6 @@ package tools
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -79,6 +78,7 @@ type SkillManager struct {
 	uploadPushID          string
 	allowInsecureLoopback bool
 	logger                *log.Logger
+	onLargeTransfer       func()
 }
 
 // NewSkillManager constructs a SkillManager with redirect sanitization and persistent JSON registry.
@@ -115,6 +115,28 @@ func NewSkillManager(cacheDir string, tokens SkillTokenProvider, logger *log.Log
 		CheckRedirect: m.checkRedirect,
 	}
 	return m
+}
+
+// SetOnLargeTransfer registers an optional callback invoked after skill download/upload completes.
+func (m *SkillManager) SetOnLargeTransfer(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onLargeTransfer = fn
+	m.mu.Unlock()
+}
+
+func (m *SkillManager) notifyLargeTransfer() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	fn := m.onLargeTransfer
+	m.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // CacheDir returns the canonical cache directory if configured, or empty string.
@@ -360,10 +382,18 @@ func (m *SkillManager) InstallCloudSkill(ctx context.Context, _ ExecContext, arg
 	}
 	m.mu.Unlock()
 
-	archiveBytes, err := m.downloadRemoteSkillData(ctx, parsedURL.String())
+	tmpArchivePath, archiveSize, err := m.downloadRemoteSkillToTempFile(ctx, parsedURL.String())
 	if err != nil {
 		return SoftError("install_cloud_skill failed: could not install %s: %v", skillName, err)
 	}
+	defer os.Remove(tmpArchivePath)
+	defer m.notifyLargeTransfer()
+
+	archiveFile, err := os.Open(tmpArchivePath)
+	if err != nil {
+		return SoftError("install_cloud_skill failed: could not install %s: %v", skillName, err)
+	}
+	defer archiveFile.Close()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -371,7 +401,7 @@ func (m *SkillManager) InstallCloudSkill(ctx context.Context, _ ExecContext, arg
 	if err != nil {
 		return SoftError("install_cloud_skill failed: could not open the skills cache for %s: %v", skillName, err)
 	}
-	targetDir, err := m.installArchiveAtomicLocked(cacheDir, skillName, blobID, archiveBytes)
+	targetDir, err := m.installArchiveAtomicLocked(cacheDir, skillName, blobID, archiveFile, archiveSize)
 	if err != nil {
 		return SoftError("install_cloud_skill failed: could not install %s: %v", skillName, err)
 	}
@@ -381,15 +411,15 @@ func (m *SkillManager) InstallCloudSkill(ctx context.Context, _ ExecContext, arg
 	}}
 }
 
-func (m *SkillManager) downloadRemoteSkillData(ctx context.Context, rawURL string) ([]byte, error) {
+func (m *SkillManager) downloadRemoteSkillToTempFile(ctx context.Context, rawURL string) (string, int64, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		tok, err := m.accessToken(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("oauth token unavailable: %w", err)
+			return "", 0, fmt.Errorf("oauth token unavailable: %w", err)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
 		if m.isTrustedAuthHost(req.URL.Host) {
 			req.Header.Set("Authorization", "Bearer "+tok)
@@ -397,41 +427,70 @@ func (m *SkillManager) downloadRemoteSkillData(ctx context.Context, rawURL strin
 
 		resp, err := m.httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return "", 0, err
 		}
 
-		body, readErr := readLimitedBody(resp.Body, maxSkillArchiveBytes+1)
-		_ = resp.Body.Close()
-
 		if isAuthOrSSOFailure(resp) {
+			_ = resp.Body.Close()
 			if attempt == 0 && m.tokens != nil {
 				m.tokens.MarkInvalid()
 				continue
 			}
-			return nil, fmt.Errorf("authentication failed (HTTP %d)", resp.StatusCode)
+			return "", 0, fmt.Errorf("authentication failed (HTTP %d)", resp.StatusCode)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("remote download returned HTTP %d", resp.StatusCode)
-		}
-		if readErr != nil {
-			return nil, readErr
-		}
-		if len(body) == 0 {
-			return nil, errors.New("downloaded archive is empty")
-		}
-		if len(body) > maxSkillArchiveBytes {
-			return nil, fmt.Errorf("archive exceeds maximum size of %d bytes", maxSkillArchiveBytes)
+			_ = resp.Body.Close()
+			return "", 0, fmt.Errorf("remote download returned HTTP %d", resp.StatusCode)
 		}
 		ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
 		if !isAllowedArchiveMIME(ct) {
-			return nil, fmt.Errorf("invalid archive MIME type: %s", ct)
+			_ = resp.Body.Close()
+			return "", 0, fmt.Errorf("invalid archive MIME type: %s", ct)
 		}
-		if !hasZIPMagicBytes(body) {
-			return nil, errors.New("downloaded file is missing ZIP magic bytes")
+		if resp.ContentLength > maxSkillArchiveBytes {
+			_ = resp.Body.Close()
+			return "", 0, fmt.Errorf("archive exceeds maximum size of %d bytes", maxSkillArchiveBytes)
 		}
-		return body, nil
+
+		tmp, err := os.CreateTemp("", "gemini-skill-dl-*")
+		if err != nil {
+			_ = resp.Body.Close()
+			return "", 0, err
+		}
+		tmpPath := tmp.Name()
+		_ = tmp.Chmod(0o600)
+
+		buf := make([]byte, 64*1024)
+		n, copyErr := io.CopyBuffer(tmp, io.LimitReader(resp.Body, maxSkillArchiveBytes+1), buf)
+		_ = resp.Body.Close()
+		if copyErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, copyErr
+		}
+		if n == 0 {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, errors.New("downloaded archive is empty")
+		}
+		if n > maxSkillArchiveBytes {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, fmt.Errorf("archive exceeds maximum size of %d bytes", maxSkillArchiveBytes)
+		}
+		var magic [4]byte
+		if _, rerr := tmp.ReadAt(magic[:], 0); rerr != nil || !hasZIPMagicBytes(magic[:]) {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, errors.New("downloaded file is missing ZIP magic bytes")
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", 0, err
+		}
+		return tmpPath, n, nil
 	}
-	return nil, errors.New("download failed after auth refresh")
+	return "", 0, errors.New("download failed after auth refresh")
 }
 
 func isAuthOrSSOFailure(resp *http.Response) bool {
@@ -483,8 +542,8 @@ type validatedZipEntry struct {
 	relPath string
 }
 
-func (m *SkillManager) installArchiveAtomicLocked(cacheDir, skillName, blobID string, archiveBytes []byte) (string, error) {
-	zr, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
+func (m *SkillManager) installArchiveAtomicLocked(cacheDir, skillName, blobID string, archiveReader io.ReaderAt, archiveSize int64) (string, error) {
+	zr, err := zip.NewReader(archiveReader, archiveSize)
 	if err != nil {
 		return "", fmt.Errorf("invalid zip archive: %w", err)
 	}
@@ -728,15 +787,23 @@ func (m *SkillManager) PackageAndUploadSkill(ctx context.Context, execCtx ExecCo
 		return SoftError("%s", pkgErrMsg)
 	}
 
-	zipBytes, err := buildSkillZip(realSkillDir, fileNames)
+	tmpZipPath, zipSize, err := buildSkillZipToTempFile(realSkillDir, fileNames)
 	if err != nil {
 		return SoftError("package_and_upload_skill failed: could not package the skill directory.")
 	}
+	defer os.Remove(tmpZipPath)
+	defer m.notifyLargeTransfer()
 	if ctx.Err() != nil {
 		return SoftError("package_and_upload_skill failed: cancelled before the upload started.")
 	}
 
-	blobID, err := m.uploadSkillZip(ctx, zipBytes, filepath.Base(realSkillDir)+".zip")
+	zipFile, err := os.Open(tmpZipPath)
+	if err != nil {
+		return SoftError("package_and_upload_skill failed: could not package the skill directory.")
+	}
+	defer zipFile.Close()
+
+	blobID, err := m.uploadSkillZipFromReaderAt(ctx, zipFile, zipSize, filepath.Base(realSkillDir)+".zip")
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return SoftError("package_and_upload_skill failed: cancelled before the upload started.")
@@ -854,58 +921,88 @@ func isSkillMarkedLocalOnly(content string) bool {
 	return false
 }
 
-func buildSkillZip(realSkillDir string, fileNames []string) ([]byte, error) {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func buildSkillZipToTempFile(realSkillDir string, fileNames []string) (string, int64, error) {
+	tmp, err := os.CreateTemp("", "gemini-skill-pkg-*")
+	if err != nil {
+		return "", 0, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		_ = tmp.Close()
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = tmp.Chmod(0o600)
+
+	cw := &countingWriter{w: tmp}
+	zw := zip.NewWriter(cw)
+	copyBuf := make([]byte, 64*1024)
 	for _, rel := range fileNames {
 		abs := filepath.Join(realSkillDir, filepath.FromSlash(rel))
 		info, err := os.Stat(abs)
 		if err != nil {
 			_ = zw.Close()
-			return nil, err
+			return "", 0, err
 		}
 		hdr, err := zip.FileInfoHeader(info)
 		if err != nil {
 			_ = zw.Close()
-			return nil, err
+			return "", 0, err
 		}
 		hdr.Name = rel
 		hdr.Method = zip.Deflate
 		w, err := zw.CreateHeader(hdr)
 		if err != nil {
 			_ = zw.Close()
-			return nil, err
+			return "", 0, err
 		}
 		f, err := os.Open(abs)
 		if err != nil {
 			_ = zw.Close()
-			return nil, err
+			return "", 0, err
 		}
-		_, copyErr := io.Copy(w, io.LimitReader(f, maxSkillArchiveBytes+1))
+		_, copyErr := io.CopyBuffer(w, io.LimitReader(f, maxSkillArchiveBytes+1), copyBuf)
 		_ = f.Close()
 		if copyErr != nil {
 			_ = zw.Close()
-			return nil, copyErr
+			return "", 0, copyErr
 		}
-		if buf.Len() > maxSkillArchiveBytes {
+		if cw.n > maxSkillArchiveBytes {
 			_ = zw.Close()
-			return nil, fmt.Errorf("skill archive exceeds %d bytes", maxSkillArchiveBytes)
+			return "", 0, fmt.Errorf("skill archive exceeds %d bytes", maxSkillArchiveBytes)
 		}
 	}
 	if err := zw.Close(); err != nil {
-		return nil, err
+		return "", 0, err
 	}
-	if buf.Len() == 0 {
-		return nil, errors.New("empty skill zip")
+	if cw.n == 0 {
+		return "", 0, errors.New("empty skill zip")
 	}
-	if buf.Len() > maxSkillArchiveBytes {
-		return nil, fmt.Errorf("skill archive exceeds %d bytes", maxSkillArchiveBytes)
+	if cw.n > maxSkillArchiveBytes {
+		return "", 0, fmt.Errorf("skill archive exceeds %d bytes", maxSkillArchiveBytes)
 	}
-	return buf.Bytes(), nil
+	if err := tmp.Close(); err != nil {
+		return "", 0, err
+	}
+	cleanup = false
+	return tmpPath, cw.n, nil
 }
 
-func (m *SkillManager) uploadSkillZip(ctx context.Context, zipBytes []byte, fileName string) (string, error) {
-	if len(zipBytes) == 0 {
+func (m *SkillManager) uploadSkillZipFromReaderAt(ctx context.Context, r io.ReaderAt, size int64, fileName string) (string, error) {
+	if size <= 0 {
 		return "", errors.New("cannot upload empty skill zip")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
@@ -913,7 +1010,7 @@ func (m *SkillManager) uploadSkillZip(ctx context.Context, zipBytes []byte, file
 		if err != nil {
 			return "", err
 		}
-		blobID, authFailed, err := m.performScottyUpload(ctx, tok, zipBytes, fileName)
+		blobID, authFailed, err := m.performScottyUpload(ctx, tok, r, size, fileName)
 		if authFailed {
 			if attempt == 0 && m.tokens != nil {
 				m.tokens.MarkInvalid()
@@ -929,7 +1026,7 @@ func (m *SkillManager) uploadSkillZip(ctx context.Context, zipBytes []byte, file
 	return "", errors.New("upload failed after auth refresh")
 }
 
-func (m *SkillManager) performScottyUpload(ctx context.Context, tok string, data []byte, fileName string) (blobID string, authFailed bool, err error) {
+func (m *SkillManager) performScottyUpload(ctx context.Context, tok string, r io.ReaderAt, totalSize int64, fileName string) (blobID string, authFailed bool, err error) {
 	startReq, err := http.NewRequestWithContext(ctx, http.MethodPost, m.uploadURL, nil)
 	if err != nil {
 		return "", false, err
@@ -939,7 +1036,7 @@ func (m *SkillManager) performScottyUpload(ctx context.Context, tok string, data
 	startReq.Header.Set("X-Tenant-Id", skillUploadTenantID)
 	startReq.Header.Set("X-Goog-Upload-Protocol", "resumable")
 	startReq.Header.Set("X-Goog-Upload-Command", "start")
-	startReq.Header.Set("X-Goog-Upload-Content-Length", strconv.Itoa(len(data)))
+	startReq.Header.Set("X-Goog-Upload-Content-Length", strconv.FormatInt(totalSize, 10))
 	startReq.Header.Set("X-Goog-Upload-Content-Type", "application/zip")
 	if fileName != "" {
 		startReq.Header.Set("X-Goog-Upload-File-Name", fileName)
@@ -978,10 +1075,10 @@ func (m *SkillManager) performScottyUpload(ctx context.Context, tok string, data
 		return "", false, errors.New("invalid X-Goog-Upload-URL")
 	}
 
-	chunkSize := len(data)
+	chunkSize := totalSize
 	if granStr := strings.TrimSpace(startResp.Header.Get("X-Goog-Upload-Chunk-Granularity")); granStr != "" {
-		if gran, gerr := strconv.Atoi(granStr); gerr == nil && gran > 0 && len(data) > scottyChunkSize {
-			aligned := (scottyChunkSize / gran) * gran
+		if gran, gerr := strconv.ParseInt(granStr, 10, 64); gerr == nil && gran > 0 && totalSize > scottyChunkSize {
+			aligned := (int64(scottyChunkSize) / gran) * gran
 			if aligned < gran {
 				aligned = gran
 			}
@@ -989,25 +1086,27 @@ func (m *SkillManager) performScottyUpload(ctx context.Context, tok string, data
 		}
 	}
 
-	offset := 0
-	for offset < len(data) {
+	var offset int64
+	for offset < totalSize {
 		end := offset + chunkSize
-		if end > len(data) {
-			end = len(data)
+		if end > totalSize {
+			end = totalSize
 		}
-		finalChunk := end == len(data)
+		finalChunk := end == totalSize
 		cmd := "upload"
 		if finalChunk {
 			cmd = "upload, finalize"
 		}
 
-		chunkReq, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURL.String(), bytes.NewReader(data[offset:end]))
+		chunkLen := end - offset
+		section := io.NewSectionReader(r, offset, chunkLen)
+		chunkReq, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURL.String(), io.NopCloser(section))
 		if err != nil {
 			return "", false, err
 		}
-		chunkReq.ContentLength = int64(end - offset)
+		chunkReq.ContentLength = chunkLen
 		chunkReq.Header.Set("Content-Type", "application/zip")
-		chunkReq.Header.Set("X-Goog-Upload-Offset", strconv.Itoa(offset))
+		chunkReq.Header.Set("X-Goog-Upload-Offset", strconv.FormatInt(offset, 10))
 		chunkReq.Header.Set("X-Goog-Upload-Command", cmd)
 		if m.isTrustedAuthHost(sessionURL.Host) {
 			chunkReq.Header.Set("Authorization", "Bearer "+tok)

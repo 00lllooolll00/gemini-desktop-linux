@@ -24,6 +24,9 @@ import (
 const exitCodePipeInUse = 64
 
 func main() {
+	closeInheritedFDs(3)
+	applyRuntimeDefaults()
+
 	opts, logFile, err := parseFlags(os.Args[1:], os.Stderr)
 	if logFile != nil {
 		defer logFile.Close()

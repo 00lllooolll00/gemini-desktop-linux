@@ -460,3 +460,82 @@ func TestSafeWriteFileDoesNotTruncateWhenVerifyFails(t *testing.T) {
 		t.Fatalf("safeWriteFile truncated or modified rejected target: got %q", string(got))
 	}
 }
+
+func TestDriveStreamingTransferCallbackAndUpload401RetrySeek(t *testing.T) {
+	payload := strings.Repeat("0123456789abcdef", 10*1024) // 160 KiB (> 64 KiB streaming buffer)
+	var putAttempts atomic.Int32
+	var receivedUpload string
+	var mu sync.Mutex
+	var srvURL string
+
+	disp, dm, _, tokens, workDir := setupDriveTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/stream_file":
+			_, _ = io.WriteString(w, payload)
+		case r.Method == http.MethodPost && r.URL.Path == "/upload/drive/v3/files":
+			w.Header().Set("Location", srvURL+"/upload/session/stream-1")
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && r.URL.Path == "/upload/session/stream-1":
+			n := putAttempts.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			if n == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"expired"}}`))
+				return
+			}
+			mu.Lock()
+			receivedUpload = string(b)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"up-stream-1","name":"stream.bin","webViewLink":"https://drive.google.com/file/d/up-stream-1/view"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	srvURL = dm.BaseURL
+	tokens.mu.Lock()
+	tokens.refreshedTok = "tok-refreshed-put"
+	tokens.mu.Unlock()
+
+	var callbacks atomic.Int32
+	dm.OnTransferComplete = func() {
+		callbacks.Add(1)
+	}
+
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-1", AccountKey: "acct-1"}
+
+	// 1. Streaming download writes full payload and triggers OnTransferComplete.
+	dlPath := filepath.Join(workDir, "streamed.bin")
+	res := disp.Dispatch(ctx, ec, "download_from_drive", map[string]any{
+		"file_id":          "stream_file",
+		"destination_path": dlPath,
+	})
+	if res.Data["status"] != "success" {
+		t.Fatalf("streaming download failed: %#v", res.Data)
+	}
+	gotDL, err := os.ReadFile(dlPath)
+	if err != nil || string(gotDL) != payload {
+		t.Fatalf("streamed download mismatch: err=%v len=%d want=%d", err, len(gotDL), len(payload))
+	}
+
+	// 2. Streaming upload handles PUT 401 by seeking back to offset 0 and re-streaming full file.
+	resUp := disp.Dispatch(ctx, ec, "upload_to_drive", map[string]any{
+		"file_path": dlPath,
+	})
+	if resUp.Data["status"] != "success" {
+		t.Fatalf("streaming upload with 401 retry failed: %#v", resUp.Data)
+	}
+	if putAttempts.Load() != 2 {
+		t.Fatalf("expected 2 PUT attempts (401 + retry), got %d", putAttempts.Load())
+	}
+	mu.Lock()
+	gotUp := receivedUpload
+	mu.Unlock()
+	if gotUp != payload {
+		t.Fatalf("re-streamed upload body mismatch after Seek(0): len=%d want=%d", len(gotUp), len(payload))
+	}
+	if callbacks.Load() != 2 {
+		t.Fatalf("expected OnTransferComplete called twice (download + upload), got %d", callbacks.Load())
+	}
+}

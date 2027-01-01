@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -44,6 +45,12 @@ func TestHelperMockMcpServer(t *testing.T) {
 	pidFile := os.Getenv("MOCK_MCP_PID_FILE")
 	if pidFile != "" {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+	if startLog := os.Getenv("MOCK_MCP_START_LOG"); startLog != "" {
+		if f, err := os.OpenFile(startLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+		}
 	}
 
 	r := bufio.NewReader(os.Stdin)
@@ -753,6 +760,15 @@ func TestMcpSetConfigPathSwitchesAndClosesOldClients(t *testing.T) {
 	if len(srvsA) != 1 || srvsA[0].(map[string]any)["name"] != "srv-a" {
 		t.Fatalf("expected srv-a before switch, got %#v", resA.Data)
 	}
+	// Start an active execution client so SetConfigPath must terminate it.
+	execA := disp.Dispatch(ctx, ec, "execute_mcp", map[string]any{
+		"ServerName": "srv-a",
+		"ToolName":   "echo",
+		"Arguments":  map[string]any{"msg": "warm"},
+	})
+	if execA.Data["error"] != nil {
+		t.Fatalf("expected srv-a execute_mcp success, got %#v", execA.Data)
+	}
 	pidRaw, err := os.ReadFile(pidFileA)
 	if err != nil {
 		t.Fatalf("read pidFileA: %v", err)
@@ -957,9 +973,10 @@ func TestMcpScheduleStopChatKeepsWarmAndExpiresWhenIdle(t *testing.T) {
 	mgr.SetIdleTTL(90 * time.Millisecond)
 	t.Cleanup(mgr.CloseAll)
 
-	res := mgr.ListServers(context.Background(), "chat-warm", "")
-	if servers, _ := res["servers"].([]any); len(servers) != 1 {
-		t.Fatalf("expected 1 server, got %#v", res)
+	// Start an active execution client via ExecuteTool (pure list_mcp closes probe clients immediately).
+	execRes1 := mgr.ExecuteTool(context.Background(), "chat-warm", "mock", "echo", map[string]any{"msg": "one"}, false)
+	if execRes1.Data["error"] != nil {
+		t.Fatalf("expected ExecuteTool success, got %#v", execRes1.Data)
 	}
 	rawPID1, err := os.ReadFile(pidFile)
 	if err != nil {
@@ -973,7 +990,10 @@ func TestMcpScheduleStopChatKeepsWarmAndExpiresWhenIdle(t *testing.T) {
 	// Schedule stop and reuse within idleTTL: process must stay warm with same PID.
 	mgr.ScheduleStopChat("chat-warm")
 	time.Sleep(30 * time.Millisecond)
-	_ = mgr.ListServers(context.Background(), "chat-warm", "")
+	execRes2 := mgr.ExecuteTool(context.Background(), "chat-warm", "mock", "echo", map[string]any{"msg": "two"}, false)
+	if execRes2.Data["error"] != nil {
+		t.Fatalf("expected warm ExecuteTool reuse success, got %#v", execRes2.Data)
+	}
 	time.Sleep(80 * time.Millisecond)
 	if err := syscall.Kill(pid1, 0); err != nil {
 		t.Fatalf("expected warm MCP process pid=%d to stay alive across reuse, got %v", pid1, err)
@@ -1059,5 +1079,308 @@ func TestMcpToolPrefixExcludeAndOverrides(t *testing.T) {
 	blocked := mgr.ExecuteTool(context.Background(), "chat-ov", "cua-driver", "cua_err_tool", nil, false)
 	if errMsg, _ := blocked.Data["error"].(string); !strings.Contains(errMsg, "excluded") {
 		t.Fatalf("expected excluded error, got %#v", blocked.Data)
+	}
+}
+
+func countLines(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatalf("read %s: %v", path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
+}
+
+func waitForPIDExit(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected process pid=%d to have exited within %s", pid, timeout)
+}
+
+func TestMcpListServersCachesMetadataAndClosesProbeImmediately(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mcp_servers.json")
+	pidFile := filepath.Join(dir, "probe.pid")
+	startLog := filepath.Join(dir, "starts.log")
+
+	writeMcpConfigFile(t, cfgPath, map[string]McpServerConfig{
+		"mock": mockMcpServerEntry(t, "", pidFile, map[string]string{
+			"MOCK_MCP_START_LOG": startLog,
+		}, 10),
+	})
+
+	var cleanupCalls atomic.Int32
+	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
+	mgr.SetOnIdleCleanup(func() { cleanupCalls.Add(1) })
+	t.Cleanup(mgr.CloseAll)
+
+	// 1. First ListServers probes the server, caches metadata, closes the temporary
+	// probe subprocess immediately, and invokes onIdleCleanup.
+	res1 := mgr.ListServers(context.Background(), "chat-a", "")
+	srvs1, _ := res1["servers"].([]any)
+	if len(srvs1) != 1 {
+		t.Fatalf("expected 1 server, got %#v", res1)
+	}
+	if starts := countLines(t, startLog); starts != 1 {
+		t.Fatalf("expected 1 subprocess start after first list_mcp, got %d", starts)
+	}
+	pidRaw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pidFile: %v", err)
+	}
+	probePID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || probePID <= 0 {
+		t.Fatalf("invalid probe PID %q: %v", string(pidRaw), err)
+	}
+	waitForPIDExit(t, probePID, 2*time.Second)
+
+	mgr.mu.Lock()
+	cachedClients := len(mgr.clients)
+	mgr.mu.Unlock()
+	if cachedClients != 0 {
+		t.Fatalf("expected temporary probe client not stored in m.clients, got %d", cachedClients)
+	}
+	if got := cleanupCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 onIdleCleanup callback after closing probe client, got %d", got)
+	}
+
+	// 2. Subsequent ListServers (even from a different chat or with serverFilter) hits cache
+	// without spawning any subprocess or triggering extra cleanup.
+	res2 := mgr.ListServers(context.Background(), "chat-b", "")
+	res3 := mgr.ListServers(context.Background(), "chat-c", "mock")
+	if len(res2["servers"].([]any)) != 1 || len(res3["servers"].([]any)) != 1 {
+		t.Fatalf("unexpected cached list results: res2=%#v res3=%#v", res2, res3)
+	}
+	if starts := countLines(t, startLog); starts != 1 {
+		t.Fatalf("cache hit must not spawn subprocess, got %d starts", starts)
+	}
+	if got := cleanupCalls.Load(); got != 1 {
+		t.Fatalf("cache hit must not trigger cleanup, got %d", got)
+	}
+
+	// 3. Explicit bypassCache=true and ClearListCache() force a fresh probe.
+	_ = mgr.ListServersWithOptions(context.Background(), "chat-b", "mock", true)
+	if starts := countLines(t, startLog); starts != 2 {
+		t.Fatalf("bypassCache=true must reprobe, got %d starts", starts)
+	}
+	mgr.ClearListCache()
+	_ = mgr.ListServers(context.Background(), "chat-b", "mock")
+	if starts := countLines(t, startLog); starts != 3 {
+		t.Fatalf("ClearListCache() must reprobe, got %d starts", starts)
+	}
+}
+
+func TestMcpListCacheInvalidatesOnConfigChangeAndTTL(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mcp_servers.json")
+	startLog := filepath.Join(dir, "starts.log")
+
+	writeMcpConfigFile(t, cfgPath, map[string]McpServerConfig{
+		"mock": mockMcpServerEntry(t, "", "", map[string]string{
+			"MOCK_MCP_START_LOG": startLog,
+		}, 10),
+	})
+
+	var nowMu sync.Mutex
+	curTime := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
+	mgr.SetListCacheTTL(5 * time.Minute)
+	mgr.mu.Lock()
+	mgr.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+	mgr.mu.Unlock()
+	t.Cleanup(mgr.CloseAll)
+
+	_ = mgr.ListServers(context.Background(), "chat-ttl", "")
+	if starts := countLines(t, startLog); starts != 1 {
+		t.Fatalf("expected 1 start initially, got %d", starts)
+	}
+
+	// Advance within TTL: still hits cache.
+	nowMu.Lock()
+	curTime = curTime.Add(4 * time.Minute)
+	nowMu.Unlock()
+	_ = mgr.ListServers(context.Background(), "chat-ttl", "")
+	if starts := countLines(t, startLog); starts != 1 {
+		t.Fatalf("expected cache hit within TTL, got %d starts", starts)
+	}
+
+	// Advance past TTL: cache expires and reprobes.
+	nowMu.Lock()
+	curTime = curTime.Add(2 * time.Minute)
+	nowMu.Unlock()
+	_ = mgr.ListServers(context.Background(), "chat-ttl", "")
+	if starts := countLines(t, startLog); starts != 2 {
+		t.Fatalf("expected reprobe after TTL expiry, got %d starts", starts)
+	}
+
+	// Modify server config (e.g. description / env): cfgSig changes -> invalidates cache.
+	time.Sleep(20 * time.Millisecond)
+	updated := mockMcpServerEntry(t, "", "", map[string]string{
+		"MOCK_MCP_START_LOG": startLog,
+		"MOCK_EXTRA_ENV":     "v2",
+	}, 10)
+	writeMcpConfigFile(t, cfgPath, map[string]McpServerConfig{"mock": updated})
+	_ = mgr.ListServers(context.Background(), "chat-ttl", "")
+	if starts := countLines(t, startLog); starts != 3 {
+		t.Fatalf("expected reprobe after config change, got %d starts", starts)
+	}
+
+	// CloseAll clears cache (e.g. on account switch / shutdown).
+	mgr.CloseAll()
+	_ = mgr.ListServers(context.Background(), "chat-ttl", "")
+	if starts := countLines(t, startLog); starts != 4 {
+		t.Fatalf("expected reprobe after CloseAll, got %d starts", starts)
+	}
+}
+
+func TestMcpListServersReusesActiveExecuteClientWithoutClosingIt(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mcp_servers.json")
+	pidFile := filepath.Join(dir, "exec.pid")
+	startLog := filepath.Join(dir, "starts.log")
+
+	writeMcpConfigFile(t, cfgPath, map[string]McpServerConfig{
+		"mock": mockMcpServerEntry(t, "", pidFile, map[string]string{
+			"MOCK_MCP_START_LOG": startLog,
+		}, 10),
+	})
+
+	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
+	t.Cleanup(mgr.CloseAll)
+
+	// Start an active execution client for chat-reuse.
+	execRes := mgr.ExecuteTool(context.Background(), "chat-reuse", "mock", "echo", map[string]any{"msg": "hi"}, false)
+	if execRes.Data["error"] != nil {
+		t.Fatalf("ExecuteTool failed: %#v", execRes.Data)
+	}
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pidFile: %v", err)
+	}
+	activePID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || activePID <= 0 {
+		t.Fatalf("invalid activePID %q: %v", string(rawPID), err)
+	}
+
+	// ListServers with cache miss must reuse the active client and keep it alive.
+	listRes := mgr.ListServersWithOptions(context.Background(), "chat-reuse", "mock", true)
+	if srvs, _ := listRes["servers"].([]any); len(srvs) != 1 {
+		t.Fatalf("unexpected ListServers result: %#v", listRes)
+	}
+	if starts := countLines(t, startLog); starts != 1 {
+		t.Fatalf("ListServers should reuse active client without spawning new process, got %d starts", starts)
+	}
+	if err := syscall.Kill(activePID, 0); err != nil {
+		t.Fatalf("expected active ExecuteTool client pid=%d to stay alive after ListServers, got %v", activePID, err)
+	}
+
+	// Subsequent ExecuteTool still uses the exact same process.
+	execRes2 := mgr.ExecuteTool(context.Background(), "chat-reuse", "mock", "echo", map[string]any{"msg": "again"}, false)
+	if out, _ := execRes2.Data["output"].(string); !strings.Contains(out, fmt.Sprintf("pid:%d", activePID)) {
+		t.Fatalf("expected ExecuteTool to reuse pid:%d, got %q", activePID, out)
+	}
+}
+
+func TestMcpListServersCacheConcurrentAccess(t *testing.T) {
+	sdkSrv := mcp.NewServer(&mcp.Implementation{Name: "conc", Version: "1.0"}, nil)
+	type emptyArgs struct{}
+	mcp.AddTool(sdkSrv, &mcp.Tool{Name: "ping", Description: "ping"}, func(ctx context.Context, req *mcp.CallToolRequest, _ emptyArgs) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+	})
+	httpSrv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return sdkSrv
+	}, nil))
+	t.Cleanup(httpSrv.Close)
+
+	cfgPath := filepath.Join(t.TempDir(), "mcp_config.json")
+	writeMcpConfigFile(t, cfgPath, map[string]McpServerConfig{
+		"conc": {ServerURL: httpSrv.URL},
+	})
+
+	mgr := NewMcpManager(cfgPath, nil)
+	mgr.SetStateDir(t.TempDir())
+	t.Cleanup(mgr.CloseAll)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 5 {
+				if id%3 == 0 && j == 2 {
+					mgr.ClearListCache()
+				}
+				res := mgr.ListServers(context.Background(), fmt.Sprintf("chat-%d", id), "")
+				if srvs, _ := res["servers"].([]any); len(srvs) != 1 {
+					t.Errorf("goroutine %d iter %d: unexpected servers %#v", id, j, res)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+type spyIdleConnCloser struct {
+	calls atomic.Int32
+}
+
+func (s *spyIdleConnCloser) CloseIdleConnections() {
+	s.calls.Add(1)
+}
+
+func TestMcpClientCloseClosesIdleHTTPTransport(t *testing.T) {
+	spy := &spyIdleConnCloser{}
+	c := &mcpClient{
+		name:       "spy-http",
+		idleCloser: spy,
+	}
+	_ = c.Close()
+	_ = c.Close() // idempotent second close
+	if got := spy.calls.Load(); got != 1 {
+		t.Fatalf("expected CloseIdleConnections called exactly once, got %d", got)
+	}
+
+	// Verify real HTTP MCP client attaches a non-nil *http.Transport as idleCloser.
+	sdkSrv := mcp.NewServer(&mcp.Implementation{Name: "http-tr", Version: "1.0"}, nil)
+	httpSrv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return sdkSrv
+	}, nil))
+	t.Cleanup(httpSrv.Close)
+
+	lookup := func(k string) (string, bool) { return "", false }
+	client, err := startHTTPMcpClient(context.Background(), "http-tr", McpServerConfig{ServerURL: httpSrv.URL}, lookup, nil, nil)
+	if err != nil {
+		t.Fatalf("startHTTPMcpClient: %v", err)
+	}
+	if _, ok := client.idleCloser.(*http.Transport); !ok {
+		_ = client.Close()
+		t.Fatalf("expected *http.Transport idleCloser on HTTP mcpClient, got %T", client.idleCloser)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close: %v", err)
+	}
+	if client.idleCloser != nil {
+		t.Fatalf("expected idleCloser cleared after Close()")
 	}
 }

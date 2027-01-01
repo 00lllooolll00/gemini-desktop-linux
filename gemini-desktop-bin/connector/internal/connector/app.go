@@ -96,10 +96,19 @@ type App struct {
 	tokens     *TokenSink
 	rpcClient  *rpc.Client
 	registrar  *DeviceRegistrar
-	sessions   *SessionManager
-	monitor    *EnvironmentMonitor
-	ipcServer  *ipc.Server
+	sessions        *SessionManager
+	monitor         *EnvironmentMonitor
+	ipcServer       *ipc.Server
+	memTrimmer      *tools.MemoryTrimmer
+	reconcileCh     chan struct{}
+	reconcileActive time.Duration
+	reconcileIdle   time.Duration
 }
+
+const (
+	defaultReconcileActiveInterval = 500 * time.Millisecond
+	defaultReconcileIdleInterval   = 15 * time.Second
+)
 
 // NewApp constructs and initializes an App according to opts.
 func NewApp(opts Options) (*App, error) {
@@ -144,9 +153,13 @@ func NewApp(opts Options) (*App, error) {
 		stateDir:      stateDir,
 		deviceName:    devName,
 		deviceID:      strings.TrimSpace(opts.DeviceID),
-		sandbox:       tools.NewSandbox(),
-		sandboxPolicy: policyStore,
-		tokens:        NewTokenSink(logger),
+		sandbox:         tools.NewSandbox(),
+		sandboxPolicy:   policyStore,
+		tokens:          NewTokenSink(logger),
+		memTrimmer:      tools.NewMemoryTrimmer(tools.DefaultMemoryTrimDelay, tools.DefaultMemoryTrimMinInterval, nil),
+		reconcileCh:     make(chan struct{}, 1),
+		reconcileActive: defaultReconcileActiveInterval,
+		reconcileIdle:   defaultReconcileIdleInterval,
 	}
 	app.sandbox.SetPolicy(policyStore)
 	app.lastPolicy = policyStore.Policy()
@@ -199,6 +212,7 @@ func NewApp(opts Options) (*App, error) {
 	app.mcp = tools.NewMcpManager(resolveMcpConfigPath(opts, stateDir, policyStore.UseAntigravityMcp()), logger)
 	app.mcp.SetStateDir(stateDir)
 	app.mcp.SetAttachments(app.attachments)
+	app.mcp.SetOnIdleCleanup(app.memTrimmer.Schedule)
 	memoryDir := filepath.Join(stateDir, "memory")
 	if strings.TrimSpace(opts.StateDir) == "" {
 		if envMemDir := strings.TrimSpace(os.Getenv("GEMINI_MEMORY_DIR")); envMemDir != "" {
@@ -218,6 +232,7 @@ func NewApp(opts Options) (*App, error) {
 	app.browser = tools.NewBrowserManager(opts.BrowserCDPURL, opts.EnableBrowserScriptTools, browserCfgPath, logger)
 	app.browser.SetPolicy(policyStore)
 	app.browser.SetForceFlags(opts.EnableBrowserTools, opts.EnableBrowserScriptTools)
+	app.browser.SetOnIdleCleanup(app.memTrimmer.Schedule)
 
 	skillsCacheDir := ""
 	if strings.TrimSpace(opts.StateDir) != "" {
@@ -225,11 +240,17 @@ func NewApp(opts Options) (*App, error) {
 	}
 	app.skills = tools.NewSkillManager(skillsCacheDir, app.tokens, logger)
 	app.drive = tools.NewDriveManager(app.tokens, folders, backupMgr, logger)
+	app.drive.OnTransferComplete = app.memTrimmer.Schedule
+	app.attachments.SetOnLargeTransfer(app.memTrimmer.Schedule)
+	app.skills.SetOnLargeTransfer(app.memTrimmer.Schedule)
+
+	cmdMgr := tools.NewCommandManager(app.sandbox)
+	cmdMgr.SetOnCleanup(app.memTrimmer.Schedule)
 
 	app.dispatcher = tools.NewDispatcher(tools.Config{
 		Folders:             folders,
 		Backup:              backupMgr,
-		Commands:            tools.NewCommandManager(app.sandbox),
+		Commands:            cmdMgr,
 		MCP:                 app.mcp,
 		Browser:             app.browser,
 		Skills:              app.skills,
@@ -275,6 +296,7 @@ func NewApp(opts Options) (*App, error) {
 				app.browser.StopChat(chatID)
 			}
 			app.stopCUAChat(chatID)
+			app.memTrimmer.Schedule()
 		},
 		Dispatcher:    app.dispatcher,
 		Folders:       app.folders,
@@ -302,8 +324,10 @@ func NewApp(opts Options) (*App, error) {
 	reg = app.registrar
 
 	app.monitor = NewEnvironmentMonitor(MonitorConfig{
-		OnEnvChange: app.handleEnvChange,
-		Logger:      logger,
+		IdleInterval: defaultMonitorIdleInterval,
+		IsActive:     app.hasSessions,
+		OnEnvChange:  app.handleEnvChange,
+		Logger:       logger,
 	})
 
 	// Wire token sink callbacks after registrar/sessions exist.
@@ -319,15 +343,18 @@ func NewApp(opts Options) (*App, error) {
 			if app.mcp != nil {
 				app.mcp.CloseAll()
 			}
+			app.memTrimmer.Schedule()
 			app.reconcileCUA("account_switch")
 			if reg != nil {
 				reg.Trigger("account_switch")
 			}
+			app.notifyReconcile()
 		},
 		func(reason string) {
 			if reg != nil {
 				reg.Trigger(reason)
 			}
+			app.notifyReconcile()
 		},
 	)
 
@@ -499,9 +526,11 @@ func NewApp(opts Options) (*App, error) {
 					}
 				}
 				reg.Trigger("hello")
+				app.notifyReconcile()
 			},
 			OnToken: func(accessToken string, expiresAtMs int64, accountKey string) {
 				app.tokens.Set(accessToken, expiresAtMs, accountKey)
+				app.notifyReconcile()
 			},
 			OnClearAccount: func(accountKey string) bool {
 				activeBefore := app.folders.ActiveAccount()
@@ -513,12 +542,15 @@ func NewApp(opts Options) (*App, error) {
 				if app.mcp != nil && activeBefore == accountKey {
 					app.mcp.CloseAll()
 				}
+				app.memTrimmer.Schedule()
 				ok := app.folders.ClearAccount(accountKey)
 				app.reconcileCUA("clear_account")
+				app.notifyReconcile()
 				return ok
 			},
 			OnSetSessions: func(keys []string) {
 				sessMgr.SetDesired(nil, keys)
+				app.notifyReconcile()
 			},
 		})
 		if err != nil {
@@ -535,6 +567,7 @@ func NewApp(opts Options) (*App, error) {
 // Run executes the connector lifecycle until ctx cancels, BYE arrives, or parent exits.
 func (a *App) Run(ctx context.Context) error {
 	defer a.rpcClient.Close()
+	defer a.memTrimmer.Close()
 	defer func() {
 		if a.dispatcher != nil && a.dispatcher.Commands != nil {
 			a.dispatcher.Commands.TerminateAll()
@@ -593,20 +626,36 @@ func (a *App) Run(ctx context.Context) error {
 			}
 		}
 		a.sessions.SetDesired(runCtx, a.opts.SessionRoutingKeys)
+		a.notifyReconcile()
 	}
 
-	// Periodically reconcile desired sessions whenever auth/deviceID/desired set updates.
+	// Event-driven session reconciliation with dynamic backoff: wake immediately on
+	// desired/token/deviceID changes, poll rapidly while sessions are active/pending,
+	// and fall back to a low-frequency safety tick when completely idle.
 	reconcileStop := make(chan struct{})
 	go func() {
 		defer close(reconcileStop)
-		ticker := time.NewTicker(300 * time.Millisecond)
-		defer ticker.Stop()
+		a.sessions.Reconcile(runCtx)
+		timer := time.NewTimer(a.nextReconcileInterval())
+		defer timer.Stop()
 		for {
 			select {
 			case <-runCtx.Done():
 				return
-			case <-ticker.C:
+			case <-a.reconcileCh:
 				a.sessions.Reconcile(runCtx)
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(a.nextReconcileInterval())
+			case <-timer.C:
+				if a.hasSessions() {
+					a.sessions.Reconcile(runCtx)
+				}
+				timer.Reset(a.nextReconcileInterval())
 			}
 		}
 	}()
@@ -639,6 +688,44 @@ func isSleepOrStallEnvChange(reason string) bool {
 	return strings.Contains(reason, "clock_skew") || strings.Contains(reason, "tick_stall")
 }
 
+func (a *App) hasSessions() bool {
+	if a == nil || a.sessions == nil {
+		return false
+	}
+	a.sessions.mu.Lock()
+	has := len(a.sessions.desired) > 0 || len(a.sessions.active) > 0
+	a.sessions.mu.Unlock()
+	return has
+}
+
+func (a *App) nextReconcileInterval() time.Duration {
+	if a.hasSessions() {
+		if a.reconcileActive > 0 {
+			return a.reconcileActive
+		}
+		return defaultReconcileActiveInterval
+	}
+	if a.reconcileIdle > 0 {
+		return a.reconcileIdle
+	}
+	return defaultReconcileIdleInterval
+}
+
+func (a *App) notifyReconcile() {
+	if a == nil {
+		return
+	}
+	if a.reconcileCh != nil {
+		select {
+		case a.reconcileCh <- struct{}{}:
+		default:
+		}
+	}
+	if a.monitor != nil {
+		a.monitor.NotifyActivity()
+	}
+}
+
 func (a *App) handleEnvChange(reason string) {
 	a.rpcClient.Close()
 	a.registrar.Trigger("env_change")
@@ -647,6 +734,7 @@ func (a *App) handleEnvChange(reason string) {
 	} else {
 		a.sessions.RetryFailed("env_change")
 	}
+	a.notifyReconcile()
 }
 
 func (a *App) seedCLIAuth(ctx context.Context) error {
@@ -685,6 +773,7 @@ func (a *App) setDeviceID(id string) {
 	a.devMu.Unlock()
 	if changed {
 		a.registrar.Trigger("device_id_changed")
+		a.notifyReconcile()
 	}
 }
 
@@ -935,6 +1024,9 @@ func (a *App) closeCUA() {
 	}
 	if wasActive && a.ipcServer != nil {
 		a.ipcServer.NotifyCuaStatus(false, "")
+	}
+	if disp != nil || backend != nil {
+		a.memTrimmer.Schedule()
 	}
 }
 

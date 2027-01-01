@@ -5,8 +5,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"gemini-connector/internal/proto"
 )
@@ -295,9 +298,94 @@ func TestClientConfiguresHTTP2Keepalive(t *testing.T) {
 			if tr.HTTP2.SendPingTimeout != http2SendPingTimeout {
 				t.Fatalf("SendPingTimeout = %v, want %v", tr.HTTP2.SendPingTimeout, http2SendPingTimeout)
 			}
+			if tr.HTTP2.SendPingTimeout < 5*time.Minute {
+				t.Fatalf("SendPingTimeout = %v, want >= 5m to avoid gRPC too_many_pings", tr.HTTP2.SendPingTimeout)
+			}
 			if tr.HTTP2.PingTimeout != http2PingTimeout {
 				t.Fatalf("PingTimeout = %v, want %v", tr.HTTP2.PingTimeout, http2PingTimeout)
 			}
+			if !tc.insecure && tr.IdleConnTimeout < 5*time.Minute {
+				t.Fatalf("IdleConnTimeout = %v, want >= 5m to keep HTTP/2 warm across heartbeats", tr.IdleConnTimeout)
+			}
 		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type spyReadCloser struct {
+	io.Reader
+	closed atomic.Bool
+	done   chan struct{}
+}
+
+func (s *spyReadCloser) Close() error {
+	if s.closed.CompareAndSwap(false, true) && s.done != nil {
+		close(s.done)
+	}
+	return nil
+}
+
+func TestOpenStreamCloseBeforeDialClosesLateResponseBody(t *testing.T) {
+	client, err := NewClient(ClientConfig{
+		Endpoint:      "127.0.0.1:443",
+		TokenProvider: StaticTokenProvider("tok"),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	dialEntered := make(chan struct{})
+	releaseDial := make(chan struct{})
+	bodyClosed := make(chan struct{})
+	body := &spyReadCloser{
+		Reader: strings.NewReader(""),
+		done:   bodyClosed,
+	}
+
+	client.mu.Lock()
+	client.http = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			close(dialEntered)
+			<-releaseDial
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       body,
+			}, nil
+		}),
+	}
+	client.mu.Unlock()
+
+	st, err := OpenStream[*proto.ExecuteRemoteToolsRequest, proto.ExecuteRemoteToolsResponse](
+		context.Background(), client, MethodExecuteRemote,
+	)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+
+	// Wait until the background dial goroutine is inside hc.Do.
+	<-dialEntered
+
+	// Close the stream before hc.Do returns: marks stream abandoned.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Release hc.Do so it returns a late *http.Response with an open Body.
+	close(releaseDial)
+
+	select {
+	case <-bodyClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late http.Response.Body was not closed after Stream.Close() raced ahead of dial")
+	}
+
+	if _, err := st.Recv(); err == nil {
+		t.Fatal("expected Recv() on abandoned closed stream to return error")
 	}
 }

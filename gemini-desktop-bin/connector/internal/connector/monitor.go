@@ -13,6 +13,7 @@ import (
 
 const (
 	defaultMonitorInterval        = 5 * time.Second
+	defaultMonitorIdleInterval    = 30 * time.Second
 	defaultSleepWakeSkewThreshold = 15 * time.Second
 )
 
@@ -26,7 +27,9 @@ type NetInterface struct {
 // MonitorConfig configures an EnvironmentMonitor.
 type MonitorConfig struct {
 	Interval       time.Duration
+	IdleInterval   time.Duration
 	SleepThreshold time.Duration
+	IsActive       func() bool
 	WallNow        func() time.Time
 	MonoNow        func() time.Duration
 	ListInterfaces func() ([]NetInterface, error)
@@ -38,18 +41,22 @@ type MonitorConfig struct {
 // and active non-loopback network interface changes.
 type EnvironmentMonitor struct {
 	interval       time.Duration
+	idleInterval   time.Duration
 	sleepThreshold time.Duration
+	isActive       func() bool
 	wallNow        func() time.Time
 	monoNow        func() time.Duration
 	listInterfaces func() ([]NetInterface, error)
 	onEnvChange    func(reason string)
 	log            *log.Logger
+	wakeCh         chan struct{}
 
 	mu              sync.Mutex
 	initialized     bool
 	lastWall        time.Time
 	lastMono        time.Duration
 	lastFingerprint string
+	expectedStep    time.Duration
 }
 
 // NewEnvironmentMonitor constructs an EnvironmentMonitor with sensible defaults.
@@ -57,6 +64,13 @@ func NewEnvironmentMonitor(cfg MonitorConfig) *EnvironmentMonitor {
 	interval := cfg.Interval
 	if interval <= 0 {
 		interval = defaultMonitorInterval
+	}
+	idleInterval := cfg.IdleInterval
+	if cfg.IsActive != nil && idleInterval <= 0 {
+		idleInterval = defaultMonitorIdleInterval
+	}
+	if idleInterval < interval {
+		idleInterval = interval
 	}
 	threshold := cfg.SleepThreshold
 	if threshold <= 0 {
@@ -84,27 +98,79 @@ func NewEnvironmentMonitor(cfg MonitorConfig) *EnvironmentMonitor {
 
 	return &EnvironmentMonitor{
 		interval:       interval,
+		idleInterval:   idleInterval,
 		sleepThreshold: threshold,
+		isActive:       cfg.IsActive,
 		wallNow:        wallNow,
 		monoNow:        monoNow,
 		listInterfaces: listIfaces,
 		onEnvChange:    cfg.OnEnvChange,
 		log:            logger,
+		wakeCh:         make(chan struct{}, 1),
+		expectedStep:   interval,
 	}
+}
+
+// NotifyActivity nudges the monitor to re-evaluate its polling interval when
+// session activity transitions (e.g. idle -> active).
+func (m *EnvironmentMonitor) NotifyActivity() {
+	if m == nil || m.wakeCh == nil {
+		return
+	}
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *EnvironmentMonitor) nextInterval() time.Duration {
+	if m.isActive != nil && !m.isActive() {
+		return m.idleInterval
+	}
+	return m.interval
 }
 
 // Run captures the baseline environment state and polls until ctx is canceled.
 func (m *EnvironmentMonitor) Run(ctx context.Context) {
 	m.Step()
 
-	ticker := time.NewTicker(m.interval)
-	defer ticker.Stop()
+	curInterval := m.nextInterval()
+	m.mu.Lock()
+	m.expectedStep = curInterval
+	m.mu.Unlock()
+
+	timer := time.NewTimer(curInterval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-m.wakeCh:
+			next := m.nextInterval()
+			if next < curInterval {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				// Evaluate once against the previous (longer) expectedStep before
+				// shortening the interval so elapsed idle time is never misclassified
+				// as a tick_stall on the next short tick.
+				m.Step()
+				curInterval = m.nextInterval()
+				m.mu.Lock()
+				m.expectedStep = curInterval
+				m.mu.Unlock()
+				timer.Reset(curInterval)
+			}
+		case <-timer.C:
 			m.Step()
+			curInterval = m.nextInterval()
+			m.mu.Lock()
+			m.expectedStep = curInterval
+			m.mu.Unlock()
+			timer.Reset(curInterval)
 		}
 	}
 }
@@ -134,6 +200,10 @@ func (m *EnvironmentMonitor) Step() (bool, string) {
 	prevWall := m.lastWall
 	prevMono := m.lastMono
 	prevFP := m.lastFingerprint
+	expectedStep := m.expectedStep
+	if expectedStep <= 0 {
+		expectedStep = m.interval
+	}
 
 	m.lastWall = curWall
 	m.lastMono = curMono
@@ -143,7 +213,7 @@ func (m *EnvironmentMonitor) Step() (bool, string) {
 	m.mu.Unlock()
 
 	var reasons []string
-	if slept, sleepReason := detectSleepWake(prevWall, curWall, prevMono, curMono, m.interval, m.sleepThreshold); slept {
+	if slept, sleepReason := detectSleepWake(prevWall, curWall, prevMono, curMono, expectedStep, m.sleepThreshold); slept {
 		reasons = append(reasons, sleepReason)
 	}
 	if fpErr == nil && fp != prevFP {

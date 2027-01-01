@@ -705,3 +705,137 @@ if (!window.__geminiBrowserUids.has(idLive)) {
 		t.Fatalf("node execution of browserUIDHelperJS failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestBrowserManagerIdleTimeoutClosesClientAndTriggersCleanup(t *testing.T) {
+	srv := newMockCDPServer(t)
+	mgr := NewBrowserManager(srv.srv.URL, false, "none", nil)
+	defer mgr.CloseAll()
+
+	mgr.SetIdleTimeout(60 * time.Millisecond)
+
+	var cleanups atomic.Int32
+	mgr.SetOnIdleCleanup(func() {
+		cleanups.Add(1)
+	})
+
+	ctx := context.Background()
+	ec := ExecContext{ChatID: "chat-idle-cdp"}
+
+	res := mgr.Snapshot(ctx, ec, map[string]any{})
+	if res.Data["error"] != nil {
+		t.Fatalf("first Snapshot failed: %#v", res.Data)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		closed := mgr.client == nil && len(mgr.sessions) == 0 && len(mgr.snapshots) == 0
+		mgr.mu.Unlock()
+		if closed && cleanups.Load() >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mgr.mu.Lock()
+	clientNil := mgr.client == nil
+	sessLen := len(mgr.sessions)
+	snapLen := len(mgr.snapshots)
+	mgr.mu.Unlock()
+	if !clientNil || sessLen != 0 || snapLen != 0 {
+		t.Fatalf("expected idle timeout to close CDP client and clear caches, got clientNil=%v sessions=%d snapshots=%d", clientNil, sessLen, snapLen)
+	}
+	if cleanups.Load() < 1 {
+		t.Fatalf("expected onIdleCleanup called, got %d", cleanups.Load())
+	}
+
+	// Subsequent call must reconnect transparently.
+	res2 := mgr.Snapshot(ctx, ec, map[string]any{})
+	if res2.Data["error"] != nil {
+		t.Fatalf("Snapshot after idle close failed to reconnect: %#v", res2.Data)
+	}
+}
+
+func TestBrowserManagerSnapshotCapAndStopChatEviction(t *testing.T) {
+	mgr := NewBrowserManager("", false, "none", nil)
+	defer mgr.CloseAll()
+
+	mgr.mu.Lock()
+	// 1. Exceed maxBrowserSnapshots (64): oldest entries must be evicted by LRU.
+	for i := 0; i < maxBrowserSnapshots+8; i++ {
+		tid := fmt.Sprintf("tab-%03d", i)
+		mgr.storeSnapshotLocked(tid, &cachedBrowserSnapshot{
+			ID:    fmt.Sprintf("snap-%03d", i),
+			URL:   "https://example.com/" + tid,
+			Title: tid,
+			Lines: []string{"line-1", "line-2"},
+		})
+	}
+	if len(mgr.snapshots) != maxBrowserSnapshots {
+		mgr.mu.Unlock()
+		t.Fatalf("snapshot count = %d, want <= %d", len(mgr.snapshots), maxBrowserSnapshots)
+	}
+	if mgr.snapshots["tab-000"] != nil || mgr.snapshots["tab-007"] != nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected oldest tabs (tab-000..tab-007) evicted")
+	}
+	if mgr.snapshots[fmt.Sprintf("tab-%03d", maxBrowserSnapshots+7)] == nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected newest tab retained")
+	}
+
+	// 2. Exceed maxBrowserSnapshotBytes (16 MiB): LRU eviction caps total bytes.
+	bigLine := strings.Repeat("a", 4<<20) // 4 MiB per snapshot
+	for i := 0; i < 6; i++ {
+		tid := fmt.Sprintf("big-%d", i)
+		mgr.storeSnapshotLocked(tid, &cachedBrowserSnapshot{
+			ID:    tid,
+			Lines: []string{bigLine},
+		})
+	}
+	if mgr.snapshotBytes > maxBrowserSnapshotBytes {
+		mgr.mu.Unlock()
+		t.Fatalf("snapshotBytes = %d, exceeds cap %d", mgr.snapshotBytes, maxBrowserSnapshotBytes)
+	}
+	if mgr.snapshots["big-0"] != nil || mgr.snapshots["big-5"] == nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected big-0 evicted under byte cap and big-5 retained")
+	}
+
+	// 3. StopChat evicts unreferenced tab snapshots while preserving shared tabs.
+	mgr.clearSnapshotsLocked()
+	mgr.storeSnapshotLocked("tab-only-a", &cachedBrowserSnapshot{ID: "sa", Lines: []string{"x"}})
+	mgr.storeSnapshotLocked("tab-shared", &cachedBrowserSnapshot{ID: "ss", Lines: []string{"y"}})
+	mgr.currentPage[normalizeChatKey("chat-a")] = "tab-only-a"
+	mgr.currentPage[normalizeChatKey("chat-b")] = "tab-shared"
+	mgr.currentPage[normalizeChatKey("chat-c")] = "tab-shared"
+	mgr.mu.Unlock()
+
+	mgr.StopChat("chat-a")
+	mgr.mu.Lock()
+	if mgr.snapshots["tab-only-a"] != nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected tab-only-a snapshot evicted after StopChat(chat-a)")
+	}
+	if mgr.snapshots["tab-shared"] == nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected tab-shared snapshot preserved")
+	}
+	mgr.mu.Unlock()
+
+	mgr.StopChat("chat-b")
+	mgr.mu.Lock()
+	if mgr.snapshots["tab-shared"] == nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected tab-shared preserved while chat-c still references it")
+	}
+	mgr.mu.Unlock()
+
+	mgr.StopChat("chat-c")
+	mgr.mu.Lock()
+	if mgr.snapshots["tab-shared"] != nil {
+		mgr.mu.Unlock()
+		t.Fatal("expected tab-shared evicted once last referencing chat stopped")
+	}
+	mgr.mu.Unlock()
+}

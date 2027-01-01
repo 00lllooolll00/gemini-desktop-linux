@@ -152,8 +152,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 }
 
 const (
-	http2SendPingTimeout = 20 * time.Second
+	// Stay above Google gRPC's 5m minimum interval for pings without data to avoid ENHANCE_YOUR_CALM too_many_pings.
+	http2SendPingTimeout = 310 * time.Second
 	http2PingTimeout     = 15 * time.Second
+	// Exceed the 4m RegisterDevice heartbeat so the pooled HTTP/2 connection stays warm for new turns.
+	http2IdleConnTimeout = 5 * time.Minute
 )
 
 func buildHTTPClient(scheme string, tlsCfg *tls.Config) *http.Client {
@@ -187,7 +190,7 @@ func buildHTTPClient(scheme string, tlsCfg *tls.Config) *http.Client {
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			IdleConnTimeout:     90 * time.Second,
+			IdleConnTimeout:     http2IdleConnTimeout,
 			TLSHandshakeTimeout: 10 * time.Second,
 		}
 	}
@@ -383,6 +386,7 @@ type Stream[Req proto.Message, Resp any, RespPtr interface {
 	sendMu     sync.Mutex
 	closeMu    sync.Mutex
 	closed     bool
+	abandoned  bool
 	cancel     context.CancelFunc
 	stopCancel func() bool
 }
@@ -411,11 +415,6 @@ func OpenStream[Req proto.Message, Resp any, RespPtr interface {
 
 	hc := c.httpClient()
 	ch := make(chan streamDialResult, 1)
-	go func() {
-		r, e := hc.Do(httpReq)
-		ch <- streamDialResult{resp: r, err: e}
-	}()
-
 	st := &Stream[Req, Resp, RespPtr]{
 		pw:     pw,
 		dialCh: ch,
@@ -426,6 +425,20 @@ func OpenStream[Req proto.Message, Resp any, RespPtr interface {
 		_ = st.Close()
 	})
 	st.closeMu.Unlock()
+
+	go func() {
+		r, e := hc.Do(httpReq)
+		st.closeMu.Lock()
+		if st.abandoned {
+			st.closeMu.Unlock()
+			if r != nil && r.Body != nil {
+				_ = r.Body.Close()
+			}
+			return
+		}
+		st.dialCh <- streamDialResult{resp: r, err: e}
+		st.closeMu.Unlock()
+	}()
 	return st, nil
 }
 
@@ -506,15 +519,19 @@ func (s *Stream[Req, Resp, RespPtr]) Close() error {
 	}
 	err := s.CloseSend()
 	s.dialOnce.Do(func() {
+		s.closeMu.Lock()
 		select {
 		case res := <-s.dialCh:
+			s.closeMu.Unlock()
 			if res.err != nil {
 				s.dialErr = res.err
 				return
 			}
 			s.resp = res.resp
 		default:
+			s.abandoned = true
 			s.dialErr = context.Canceled
+			s.closeMu.Unlock()
 		}
 	})
 	if s.resp != nil && s.resp.Body != nil {

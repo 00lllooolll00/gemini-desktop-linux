@@ -157,13 +157,20 @@ func decodeUTF16(data []byte) ([]byte, bool) {
 // atomicWriteFilePreserveMode writes data atomically via a same-directory temp file + rename,
 // preserving the existing file's permissions (or defaultMode when creating a new file).
 func atomicWriteFilePreserveMode(target string, data []byte, defaultMode os.FileMode) error {
+	_, err := atomicWriteFileFromReaderPreserveMode(target, bytes.NewReader(data), defaultMode)
+	return err
+}
+
+// atomicWriteFileFromReaderPreserveMode streams r atomically into target via a same-directory
+// temp file + rename, avoiding loading large payloads entirely into memory.
+func atomicWriteFileFromReaderPreserveMode(target string, r io.Reader, defaultMode os.FileMode) (int64, error) {
 	mode := defaultMode
 	if mode == 0 {
 		mode = 0o644
 	}
 	if st, err := os.Lstat(target); err == nil {
 		if st.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: refusing atomic write through symlink %s", errSymlinkRace, target)
+			return 0, fmt.Errorf("%w: refusing atomic write through symlink %s", errSymlinkRace, target)
 		}
 		if st.Mode().IsRegular() {
 			mode = st.Mode().Perm()
@@ -173,7 +180,7 @@ func atomicWriteFilePreserveMode(target string, data []byte, defaultMode os.File
 	dir := filepath.Dir(target)
 	tmp, err := os.CreateTemp(dir, ".gemini-tmp-*")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -185,20 +192,22 @@ func atomicWriteFilePreserveMode(target string, data []byte, defaultMode os.File
 
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		return err
+		return 0, err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	buf := make([]byte, 64*1024)
+	n, err := io.CopyBuffer(tmp, r, buf)
+	if err != nil {
 		_ = tmp.Close()
-		return err
+		return n, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return n, err
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
-		return err
+		return n, err
 	}
 	cleanup = false
-	return nil
+	return n, nil
 }
 
 // safeOpenRegular opens a regular file with O_NOFOLLOW and TOCTOU verification.
