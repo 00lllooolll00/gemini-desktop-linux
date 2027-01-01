@@ -947,6 +947,7 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
     assert.ok(filenames.includes('continue-in-new-task.js'));
     assert.ok(filenames.includes('focus-input-after-voice.js'));
     assert.ok(filenames.includes('btw-side-chat.js'));
+    assert.ok(filenames.includes('wrap-code-blocks.js'));
 
     const messages = mgr.getState().messages;
     assert.ok(messages.btn_wrap_on && messages.btn_wrap_on.length > 0, `${locale} should define btn_wrap_on`);
@@ -977,6 +978,10 @@ test('bundled built-in scripts have valid metadata, i18n, and syntax', () => {
         assert.equal(s.runAt, 'document-idle');
       }
       if (s.filename === 'focus-input-after-voice.js') {
+        assert.equal(s.target, 'all');
+        assert.equal(s.runAt, 'document-idle');
+      }
+      if (s.filename === 'wrap-code-blocks.js') {
         assert.equal(s.target, 'all');
         assert.equal(s.runAt, 'document-idle');
       }
@@ -1130,6 +1135,9 @@ function createMiniDomStub() {
     get children() {
       return this.childNodes.filter(n => n.nodeType === 1);
     }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
     get id() {
       return this._id;
     }
@@ -1187,6 +1195,11 @@ function createMiniDomStub() {
     getAttribute(k) {
       if (k === 'href' && this.href) return this.href;
       return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+    removeAttribute(k) {
+      this.attrs.delete(k);
+      if (k === 'id') this._id = '';
+      if (k === 'class') this._className = '';
     }
     appendChild(node) {
       if (node.parentNode) node.parentNode.removeChild(node);
@@ -5295,6 +5308,7 @@ test('shared DOM & route observer hub converges multiple built-in scripts to a s
     'mcp-image-preview.js',
     'turn-navigator.js',
     'usage-bar.js',
+    'wrap-code-blocks.js',
   ];
   mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: enabledList});
 
@@ -5825,4 +5839,1040 @@ test('built-in btw-side-chat.js intercepts /btw before main chat sends, serializ
   assert.equal(document.getElementById('gdu-btw-composer-banner'), null);
   assert.equal(stateListeners.size, 0);
   assert.equal(wc._window.__geminiUserscripts.hubStatus().domSubscribers, 0);
+});
+
+function createSpyFs() {
+  const stats = {
+    readdirCalls: [],
+    statCalls: [],
+    openCalls: [],
+    readCalls: [],
+    closeCalls: 0,
+    readFileCalls: [],
+  };
+  const reset = () => {
+    stats.readdirCalls.length = 0;
+    stats.statCalls.length = 0;
+    stats.openCalls.length = 0;
+    stats.readCalls.length = 0;
+    stats.closeCalls = 0;
+    stats.readFileCalls.length = 0;
+  };
+  const spyFs = {
+    ...fs,
+    readdirSync(p, opts) {
+      stats.readdirCalls.push(String(p));
+      return fs.readdirSync(p, opts);
+    },
+    statSync(p, opts) {
+      stats.statCalls.push(String(p));
+      return fs.statSync(p, opts);
+    },
+    openSync(p, flags, mode) {
+      stats.openCalls.push(String(p));
+      return fs.openSync(p, flags, mode);
+    },
+    readSync(fd, buf, offset, length, position) {
+      const n = fs.readSync(fd, buf, offset, length, position);
+      stats.readCalls.push(length);
+      return n;
+    },
+    closeSync(fd) {
+      stats.closeCalls++;
+      return fs.closeSync(fd);
+    },
+    readFileSync(p, opts) {
+      stats.readFileCalls.push(String(p));
+      return fs.readFileSync(p, opts);
+    },
+  };
+  return {spyFs, stats, reset};
+}
+
+test('metadata scanning uses 4 KiB partial read, caches by (mtimeMs, size), falls back when needed, and prunes deleted files', t => {
+  const {env, builtinDir} = makeTempEnv(t);
+  const {spyFs, stats, reset} = createSpyFs();
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir,
+    fs: spyFs,
+    console: {log() {}, warn() {}, error() {}},
+  });
+  const dir = mgr.userscriptsDir();
+  fs.mkdirSync(dir, {recursive: true});
+
+  const fillerLines = Array.from({length: 60}, (_, i) => `const line_${i} = ${JSON.stringify('x'.repeat(300))};`).join('\n');
+  const bigPath = path.join(dir, 'big-script.js');
+  fs.writeFileSync(
+    bigPath,
+    [
+      '// @name Big Script EN',
+      '// @name:zh-CN 大型脚本',
+      '// @description Partial read test',
+      '// @target main',
+      fillerLines,
+    ].join('\n'),
+    'utf8'
+  );
+  assert.ok(fs.statSync(bigPath).size > 16384, 'test script should exceed 4 KiB');
+
+  const secondPath = path.join(dir, 'second.js');
+  fs.writeFileSync(
+    secondPath,
+    `// @name Second Script\n${fillerLines}\n`,
+    'utf8'
+  );
+
+  // 1. Initial scan uses 4 KiB partial reads (openSync + readSync + closeSync) without readFileSync
+  reset();
+  const list1 = mgr.listScripts(mgr.getConfig(), 'en');
+  assert.deepEqual(list1.map(s => s.filename), ['big-script.js', 'second.js']);
+  assert.equal(list1[0].name, 'Big Script EN');
+  assert.equal(list1[0].target, 'main');
+  assert.equal(stats.openCalls.length, 2);
+  assert.equal(stats.closeCalls, 2, 'every opened fd must be closed');
+  assert.ok(stats.readCalls.every(len => len <= 4096), 'partial reads must be capped at 4 KiB');
+  assert.equal(
+    stats.readFileCalls.filter(p => p.endsWith('.js')).length,
+    0,
+    'listScripts must not read full .js files when header fits in 4 KiB'
+  );
+  assert.equal(mgr._metadataCache.size, 2);
+
+  // 2. Subsequent scan (even under a different locale) hits (mtimeMs, size) cache with 0 file opens/reads
+  reset();
+  const list2 = mgr.listScripts(mgr.getConfig(), 'zh_CN');
+  assert.equal(list2[0].name, '大型脚本');
+  assert.equal(stats.openCalls.length, 0, 'cache hit must not open files');
+  assert.equal(stats.readFileCalls.filter(p => p.endsWith('.js')).length, 0);
+
+  // 3. Modifying file updates mtimeMs/size -> invalidates cache and re-reads only the changed file
+  reset();
+  fs.writeFileSync(
+    bigPath,
+    [
+      '// @name Big Script Updated',
+      '// @target minichat',
+      fillerLines,
+      '// extra-byte',
+    ].join('\n'),
+    'utf8'
+  );
+  const now = new Date(Date.now() + 2000);
+  fs.utimesSync(bigPath, now, now);
+  const list3 = mgr.listScripts(mgr.getConfig(), 'en');
+  const updated = list3.find(s => s.filename === 'big-script.js');
+  assert.equal(updated.name, 'Big Script Updated');
+  assert.equal(updated.target, 'minichat');
+  assert.deepEqual(stats.openCalls, [bigPath], 'only the modified script should be re-read');
+  assert.equal(stats.closeCalls, 1);
+
+  // 4. Script whose metadata extends beyond 4 KiB falls back to full readFileSync cleanly
+  const longHeaderPath = path.join(dir, 'long-header.js');
+  fs.writeFileSync(
+    longHeaderPath,
+    `// ${'a'.repeat(5000)}\n// @name After 4KiB\n// @target main\nconsole.log(1);\n`,
+    'utf8'
+  );
+  reset();
+  const list4 = mgr.listScripts(mgr.getConfig(), 'en');
+  const longItem = list4.find(s => s.filename === 'long-header.js');
+  assert.equal(longItem.name, 'After 4KiB');
+  assert.equal(longItem.target, 'main');
+  assert.deepEqual(stats.readFileCalls.filter(p => p.endsWith('.js')), [longHeaderPath]);
+  assert.equal(stats.openCalls.length, stats.closeCalls);
+
+  // 5. Deleting a script prunes its stale entry from _metadataCache on next scan
+  fs.rmSync(secondPath);
+  mgr.listScripts(mgr.getConfig(), 'en');
+  assert.equal(mgr._metadataCache.has(path.resolve(secondPath)), false);
+  assert.equal(mgr._metadataCache.size, 2);
+});
+
+test('early scripts IPC / getEarlyScriptsPayload short-circuits O(1) to null when no document-start script is enabled', t => {
+  const {env, builtinDir} = makeTempEnv(t);
+  const {spyFs, stats, reset} = createSpyFs();
+  const appEmitter = new EventEmitter();
+  const ipcListeners = new Map();
+  const ipcMain = {on(ch, fn) { ipcListeners.set(ch, fn); }};
+
+  const fillerLines = Array.from({length: 60}, (_, i) => `const b_${i} = ${JSON.stringify('y'.repeat(200))};`).join('\n');
+  fs.writeFileSync(path.join(builtinDir, 'idle-builtin.js'), `// @name Idle Builtin\n${fillerLines}\n`, 'utf8');
+  fs.writeFileSync(path.join(builtinDir, 'unused-early.js'), `// @name Unused Early\n// @run-at document-start\n${fillerLines}\n`, 'utf8');
+
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir,
+    fs: spyFs,
+    electron: {app: appEmitter, ipcMain},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  const userDir = mgr.userscriptsDir();
+  fs.mkdirSync(userDir, {recursive: true});
+  fs.writeFileSync(path.join(userDir, 'custom-idle.js'), `// @name Custom Idle\n${fillerLines}\n`, 'utf8');
+
+  mgr.init();
+  const getEarly = ipcListeners.get('linux:get-early-userscripts');
+  const wc = makeVmWebContents('https://gemini.google.com/app');
+  wc.mainFrame = {url: 'https://gemini.google.com/app'};
+
+  // 1. Default config (everything disabled): O(1) null with zero filesystem calls
+  reset();
+  const evDisabled = {sender: wc, senderFrame: wc.mainFrame};
+  getEarly(evDisabled, 'https://gemini.google.com/app');
+  assert.equal(evDisabled.returnValue, null);
+  assert.equal(stats.readdirCalls.length, 0);
+  assert.equal(stats.statCalls.length, 0);
+  assert.equal(stats.openCalls.length, 0);
+  assert.equal(stats.readFileCalls.filter(p => p.endsWith('.js')).length, 0);
+
+  // 2. Only a document-idle built-in enabled: returns null without reading unused built-ins or full source
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['idle-builtin.js']});
+  reset();
+  const evIdleBuiltin = {sender: wc, senderFrame: wc.mainFrame};
+  getEarly(evIdleBuiltin, 'https://gemini.google.com/app');
+  assert.equal(evIdleBuiltin.returnValue, null);
+  assert.equal(stats.readdirCalls.length, 0, 'should check only enabledBuiltins without scanning full directory');
+  assert.equal(stats.readFileCalls.filter(p => p.endsWith('.js')).length, 0, 'must not read full source for idle scripts');
+  assert.equal(stats.openCalls.some(p => p.endsWith('unused-early.js')), false, 'must not touch disabled built-ins');
+
+  // Second call hits metadata cache -> zero file opens/reads
+  reset();
+  const evIdleBuiltinCached = {sender: wc, senderFrame: wc.mainFrame};
+  getEarly(evIdleBuiltinCached, 'https://gemini.google.com/app');
+  assert.equal(evIdleBuiltinCached.returnValue, null);
+  assert.equal(stats.openCalls.length, 0);
+  assert.equal(stats.readFileCalls.filter(p => p.endsWith('.js')).length, 0);
+
+  // 3. Custom scripts enabled but none are document-start: returns null without reading full source
+  mgr.saveConfig({enabled: true, autoReload: false, enabledBuiltins: []});
+  reset();
+  const evCustomIdle = {sender: wc, senderFrame: wc.mainFrame};
+  getEarly(evCustomIdle, 'https://gemini.google.com/app');
+  assert.equal(evCustomIdle.returnValue, null);
+  assert.equal(stats.readFileCalls.filter(p => p.endsWith('.js')).length, 0);
+
+  reset();
+  const evCustomIdleCached = {sender: wc, senderFrame: wc.mainFrame};
+  getEarly(evCustomIdleCached, 'https://gemini.google.com/app');
+  assert.equal(evCustomIdleCached.returnValue, null);
+  assert.equal(stats.openCalls.length, 0);
+  assert.equal(stats.readFileCalls.filter(p => p.endsWith('.js')).length, 0);
+});
+
+test('reloadAll shares a single directory scan & source read across views and filters out internal/non-target WebContents', async t => {
+  const {env, builtinDir} = makeTempEnv(t);
+  const {spyFs, stats, reset} = createSpyFs();
+  const appEmitter = new EventEmitter();
+  appEmitter.getLocale = () => 'en';
+
+  const fillerLines = Array.from({length: 60}, (_, i) => `const z_${i} = ${JSON.stringify('z'.repeat(160))};`).join('\n');
+  fs.writeFileSync(
+    path.join(builtinDir, 'active-all.js'),
+    `// @name Active All\n// @target all\nwindow.__runs = (window.__runs || 0) + 1;\n${fillerLines}\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(builtinDir, 'disabled-builtin.js'),
+    `// @name Disabled Builtin\nwindow.__disabled = true;\n${fillerLines}\n`,
+    'utf8'
+  );
+
+  const mgr = userscripts._createManagerForTests({
+    env,
+    builtinDir,
+    fs: spyFs,
+    electron: {app: appEmitter},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['active-all.js']});
+  mgr.init();
+
+  const wcMain1 = makeVmWebContents('https://gemini.google.com/app/1');
+  const wcMain2 = makeVmWebContents('https://gemini.google.com/app/2');
+  const wcMini = makeVmWebContents('https://gemini.google.com/mini');
+
+  const wcDevtools = makeVmWebContents('devtools://devtools/bundled/inspector.html');
+  wcDevtools.getType = () => 'devtools';
+  const wcSettings = makeVmWebContents('file:///opt/gemini/settings.html');
+  const wcDestroyed = makeVmWebContents('https://gemini.google.com/app/dead');
+  wcDestroyed._destroyed = true;
+  const wcLateInternal = makeVmWebContents('about:blank');
+
+  for (const wc of [wcMain1, wcMain2, wcMini, wcDevtools, wcSettings, wcDestroyed, wcLateInternal]) {
+    appEmitter.emit('web-contents-created', {}, wc);
+  }
+
+  // DevTools, file:// settings, and destroyed WebContents are never tracked
+  assert.equal(mgr._trackedContents.has(wcDevtools), false);
+  assert.equal(mgr._trackedContents.has(wcSettings), false);
+  assert.equal(mgr._trackedContents.has(wcDestroyed), false);
+  assert.equal(mgr._trackedContents.has(wcLateInternal), true);
+
+  // Marking an already-attached view as internal usage/btw detaches it and removes listeners
+  wcLateInternal.__geminiInternalUsageWindow = true;
+  wcLateInternal.emit('dom-ready');
+  assert.equal(mgr._trackedContents.has(wcLateInternal), false);
+  assert.equal(wcLateInternal.listenerCount('dom-ready'), 0);
+  assert.equal(wcLateInternal.listenerCount('did-start-navigation'), 0);
+  assert.equal(wcLateInternal.listenerCount('render-process-gone'), 0);
+
+  // reloadAll scans each directory once and reads enabled script source only once across all 3 views
+  reset();
+  const res = await mgr.reloadAll();
+  assert.equal(res.ok, true);
+  assert.equal(res.injectedViews, 3);
+  assert.equal(wcMain1._window.__runs, 1);
+  assert.equal(wcMain2._window.__runs, 1);
+  assert.equal(wcMini._window.__runs, 1);
+  assert.equal(
+    stats.readdirCalls.filter(p => p === builtinDir).length,
+    1,
+    'reloadAll must scan builtinDir only once across multiple views'
+  );
+  assert.equal(
+    stats.readFileCalls.filter(p => p.endsWith('active-all.js')).length,
+    1,
+    'reloadAll must read active script source only once across multiple views'
+  );
+  assert.equal(
+    stats.readFileCalls.filter(p => p.endsWith('disabled-builtin.js')).length,
+    0,
+    'reloadAll must never read full source of disabled scripts'
+  );
+});
+
+test('linux-settings-userscripts.js clears viewer table DOM on closeCodeViewer and cancels pendingDeletes on rerender/pagehide', async () => {
+  const {document, MiniElement, MiniText, h} = createTestDomWithH();
+  const origCreateElement = document.createElement.bind(document);
+  document.createElement = tag => {
+    const el = origCreateElement(tag);
+    if (el.style && typeof el.style.setProperty !== 'function') {
+      el.style.setProperty = (k, v) => { el.style[k] = v; };
+    }
+    return el;
+  };
+  Object.defineProperty(MiniElement.prototype, 'firstChild', {
+    configurable: true,
+    get() {
+      return this.childNodes[0] || null;
+    },
+  });
+  MiniElement.prototype.prepend = function prepend(...nodes) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = typeof nodes[i] === 'string' ? new MiniText(nodes[i]) : nodes[i];
+      this.insertBefore(node, this.childNodes[0] || null);
+    }
+  };
+  MiniElement.prototype.insertAdjacentElement = function insertAdjacentElement(pos, el) {
+    if (pos === 'afterend' && this.parentNode) {
+      const idx = this.parentNode.childNodes.indexOf(this);
+      this.parentNode.insertBefore(el, this.parentNode.childNodes[idx + 1] || null);
+      return el;
+    }
+    return null;
+  };
+  const origAppendChild = MiniElement.prototype.appendChild;
+  MiniElement.prototype.appendChild = function appendChild(node) {
+    if (node && node.nodeType === 11) {
+      for (const ch of [...node.childNodes]) {
+        origAppendChild.call(this, ch);
+      }
+      node.childNodes.length = 0;
+      return node;
+    }
+    return origAppendChild.call(this, node);
+  };
+  document.createDocumentFragment = () => {
+    const frag = new MiniElement('#fragment');
+    frag.nodeType = 11;
+    return frag;
+  };
+  document.readyState = 'complete';
+
+  // Build minimal Settings DOM shell expected by linux-settings-userscripts.js
+  const sidebar = h('div', {class: 'sidebar'}, [h('button', {id: 'btn-tab-about'}, ['About'])]);
+  const generalPane = h('div', {id: 'pane-general'}, [
+    h('div', {class: 'settings-list'}, []),
+    h('button', {class: 'btn-done'}, ['Done']),
+  ]);
+  const aboutPane = h('div', {id: 'pane-about'}, [h('div', {class: 'settings-list'}, [])]);
+  const modalBody = h('div', {class: 'modal-body'}, [generalPane, aboutPane]);
+  document.body.appendChild(sidebar);
+  document.body.appendChild(modalBody);
+
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const clearedTimers = new Set();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, {fn, ms});
+    return id;
+  };
+  const fakeClearTimeout = id => {
+    if (activeTimers.has(id)) {
+      activeTimers.delete(id);
+      clearedTimers.add(id);
+    }
+  };
+
+  const sampleState = {
+    ok: true,
+    enabled: true,
+    autoReload: true,
+    showDevToolsMenu: false,
+    hasAnyEnabledScripts: true,
+    dir: '/home/tester/.config/gemini-desktop/userscripts',
+    safeMode: {active: false},
+    crashGuard: {paused: false},
+    cdp: {enabled: false, active: false, restartRequired: false},
+    messages: {
+      btn_view: 'View',
+      btn_delete: 'Delete',
+      btn_confirm_delete: 'Confirm delete?',
+      btn_open_file: 'Open',
+      btn_close: 'Close',
+      btn_copy_code: 'Copy code',
+      btn_wrap_on: 'Wrap: On',
+      btn_wrap_off: 'Wrap: Off',
+      btn_reload: 'Reload',
+      reload_done: 'Reloaded ($1 view(s)).',
+      viewer_lines: '$1 lines',
+    },
+    scripts: [
+      {
+        id: 'custom-one.js',
+        filename: 'custom-one.js',
+        builtin: false,
+        name: 'Custom One',
+        description: 'Demo script',
+        target: 'main',
+        enabled: true,
+        runtimeStatus: 'active',
+        size: 4096,
+      },
+    ],
+  };
+
+  const largeContent = Array.from({length: 200}, (_, i) => `console.log(${i});`).join('\n');
+  const winListeners = new Map();
+  const settingsWindow = {
+    document,
+    navigator: {language: 'en-US'},
+    localStorage: {getItem: () => null, setItem() {}},
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    settingsApi: {
+      getUserscripts: async () => sampleState,
+      reloadUserscripts: async () => ({...sampleState, injectedViews: 1}),
+      readUserscript: async () => ({ok: true, content: largeContent, size: largeContent.length}),
+      getUiZoom: async () => ({zoomFactor: 1, envForced: false}),
+      getDefaultModel: async () => ({model: '', knownModels: ['Neon']}),
+      getCloseToTray: async () => ({enabled: true}),
+      setCloseToTray: async () => ({enabled: true}),
+      consumePendingNavigation: async () => null,
+      openWhatsNew() {},
+      onOpened(cb) { settingsWindow._onOpened = cb; },
+    },
+  };
+  settingsWindow.window = settingsWindow;
+  settingsWindow.globalThis = settingsWindow;
+
+  const settingsCode = fs.readFileSync(path.join(__dirname, 'linux-settings-userscripts.js'), 'utf8');
+  vm.runInNewContext(settingsCode, settingsWindow);
+  await new Promise(r => setImmediate(r));
+
+  // 1. Open code viewer -> table gets 200 line rows; closing clears all table children and metadata
+  const customList = document.getElementById('userscripts-list');
+  const viewBtn = customList.querySelectorAll('button').find(b => b.textContent === 'View');
+  assert.ok(viewBtn, 'View button should render for custom script');
+  viewBtn.click();
+  await new Promise(r => setImmediate(r));
+
+  const viewerModal = document.getElementById('userscripts-viewer-modal');
+  const viewerTable = document.getElementById('userscripts-viewer-table');
+  const viewerTitle = document.getElementById('userscripts-viewer-title');
+  assert.equal(viewerModal.style.display, 'flex');
+  assert.equal(viewerTable.childNodes.length, 200);
+  assert.equal(viewerTitle.textContent, 'Custom One');
+
+  const closeBtn = document.getElementById('btn-viewer-close');
+  closeBtn.click();
+  assert.equal(viewerModal.style.display, 'none');
+  assert.equal(viewerTable.childNodes.length, 0, 'closeCodeViewer must empty #userscripts-viewer-table DOM nodes');
+  assert.equal(viewerTitle.textContent, '');
+
+  // 2. Click Delete -> arms 3000ms pendingDelete timer; reloading/rerendering list cancels old timer & resets button
+  const firstDeleteBtn = customList.querySelectorAll('button').find(b => b.textContent === 'Delete');
+  assert.ok(firstDeleteBtn, 'Delete button should render');
+  firstDeleteBtn.click();
+  assert.equal(firstDeleteBtn.textContent, 'Confirm delete?');
+  const deleteTimersBefore = [...activeTimers.entries()].filter(([, t]) => t.ms === 3000);
+  assert.equal(deleteTimersBefore.length, 1);
+  const oldTimerId = deleteTimersBefore[0][0];
+
+  const reloadBtn = document.getElementById('btn-reload-userscripts');
+  reloadBtn.click();
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(firstDeleteBtn.isConnected, false, 'old delete button is detached after renderScriptList');
+  assert.equal(activeTimers.has(oldTimerId), false, 'rerendering list must cancel stale pendingDeletes timer');
+  assert.equal(clearedTimers.has(oldTimerId), true);
+  const freshDeleteBtn = customList.querySelectorAll('button').find(b => b.textContent === 'Delete');
+  assert.ok(freshDeleteBtn, 'fresh Delete button should be reset to default label after rerender');
+
+  // 3. Re-arm pendingDelete and reopen viewer, then fire pagehide -> cleans up both timer and viewer table
+  freshDeleteBtn.click();
+  const deleteTimersBeforeUnload = [...activeTimers.entries()].filter(([, t]) => t.ms === 3000);
+  assert.equal(deleteTimersBeforeUnload.length, 1);
+  customList.querySelectorAll('button').find(b => b.textContent === 'View').click();
+  await new Promise(r => setImmediate(r));
+  assert.equal(viewerTable.childNodes.length, 200);
+
+  for (const fn of [...(winListeners.get('pagehide') || [])]) fn();
+  assert.equal(activeTimers.has(deleteTimersBeforeUnload[0][0]), false, 'pagehide must cancel pendingDeletes timers');
+  assert.equal(viewerTable.childNodes.length, 0, 'pagehide must clear viewer table DOM');
+});
+
+test('high-risk userscripts eliminate class observer churn, 2s polling, full-chat btw serialization, unbounded blob bytes, and non-blank click scans', async t => {
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+  const {env} = makeTempEnv(t);
+
+  // 1. auto-allow-actions.js: no 'class' in attributeFilter and no 2s setInterval
+  {
+    const mgr = userscripts._createManagerForTests({
+      env,
+      builtinDir: realBuiltinDir,
+      console: {log() {}, warn() {}, error() {}},
+    });
+    mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['auto-allow-actions.js']});
+    const wc = makeVmWebContents('https://gemini.google.com/app/chat-opt-1');
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+    const {document, h} = createTestDomWithH();
+    document.body.appendChild(h('div', {class: 'input-area-container'}, [h('div', {class: 'leading-actions-wrapper'}, [])]));
+    const observedOpts = [];
+    let intervalCalls = 0;
+    class TrackingMO {
+      constructor(cb) { this.cb = cb; }
+      observe(_target, opts) { observedOpts.push(opts); }
+      disconnect() {}
+    }
+    Object.assign(wc._ctx, {
+      document,
+      location: {href: 'https://gemini.google.com/app/chat-opt-1', pathname: '/app/chat-opt-1'},
+      innerWidth: 1280,
+      innerHeight: 800,
+      setTimeout,
+      clearTimeout,
+      setInterval: (...args) => { intervalCalls++; return setInterval(...args); },
+      clearInterval,
+      MutationObserver: TrackingMO,
+      CSSStyleSheet: class { replaceSync() {} },
+      getComputedStyle: () => ({display: 'inline-flex', visibility: 'visible', pointerEvents: 'auto', opacity: '1'}),
+      localStorage: {getItem: () => null, setItem() {}},
+    });
+    wc._window.self = wc._window;
+    wc._window.top = wc._window;
+    await mgr.injectIntoWebContents(wc);
+    assert.ok(observedOpts.length >= 1);
+    for (const opts of observedOpts) {
+      assert.equal(opts.attributeFilter?.includes('class') || false, false, 'auto-allow-actions must not observe class attribute mutations');
+    }
+    assert.equal(intervalCalls, 0, 'auto-allow-actions must not schedule a 2s polling setInterval');
+    wc._window.__geminiUserscripts.cleanupAll();
+  }
+
+  // 2. linux-chat-serializer.js tailTurns slices before walking older turns while keeping full turnCount
+  {
+    const serializerCode = fs.readFileSync(path.join(__dirname, 'linux-chat-serializer.js'), 'utf8');
+    const {document, h} = createTestDomWithH();
+    let oldTurnWalked = 0;
+    for (let i = 1; i <= 20; i++) {
+      const uq = h('user-query', {}, [h('p', {}, [`Question ${i}`])]);
+      const mr = h('model-response', {}, [h('message-content', {}, [h('p', {}, [`Answer ${i}`])])]);
+      const cont = h('div', {class: 'conversation-container'}, [uq, mr]);
+      if (i <= 8) {
+        const origQsa = cont.querySelectorAll.bind(cont);
+        cont.querySelectorAll = sel => {
+          oldTurnWalked++;
+          return origQsa(sel);
+        };
+      }
+      document.body.appendChild(cont);
+    }
+    const ctx = {window: {__geminiUserscripts: {}, location: {href: 'https://gemini.google.com/app/c1'}}, document};
+    vm.runInNewContext(serializerCode, ctx);
+    const conv = ctx.window.__geminiUserscripts.chatSerializer.collectConversation(document, {
+      includeThoughts: false,
+      tailTurns: 12,
+    });
+    assert.equal(conv.turnCount, 20, 'tailTurns must preserve full turnCount');
+    assert.equal(conv.messages.length, 24, 'tailTurns=12 should serialize only the last 12 turns (24 messages)');
+    assert.equal(oldTurnWalked, 0, 'tailTurns must not walk DOM of turns outside the tail window');
+    assert.match(conv.messages[0].text, /Question 9/);
+    assert.match(conv.messages[conv.messages.length - 1].text, /Answer 20/);
+  }
+
+  // 3. mcp-image-preview.js enforces 24 MiB total blobCache byte budget even under 24 count limit
+  {
+    const mgr = userscripts._createManagerForTests({
+      env,
+      builtinDir: realBuiltinDir,
+      console: {log() {}, warn() {}, error() {}},
+    });
+    mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['mcp-image-preview.js']});
+    const wc = makeVmWebContents('https://gemini.google.com/app/chat-img-bytes');
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+    const {document, h} = createTestDomWithH();
+    const chatWin = h('chat-window', {}, [
+      h('model-response', {id: 'resp-bytes'}, [
+        h('model-response-content', {}, [
+          h('div', {class: 'markdown-main-panel'}, ['mcp_img_a.png mcp_img_b.png mcp_img_c.png mcp_img_d.png']),
+        ]),
+      ]),
+    ]);
+    document.body.appendChild(chatWin);
+
+    const createdUrls = [];
+    const revokedUrls = [];
+    const bigPayload = new Uint8Array(9 * 1024 * 1024); // 9 MiB each -> 4 images = 36 MiB > 24 MiB cap
+    let seq = 0;
+    Object.assign(wc._ctx, {
+      document,
+      Uint8Array,
+      navigator: {language: 'en-US'},
+      Blob: class FakeBlob {
+        constructor(parts, opts) {
+          this.size = parts.reduce((acc, p) => acc + (p?.byteLength || p?.length || 0), 0);
+          this.type = opts?.type || '';
+        }
+      },
+      URL: {
+        createObjectURL: () => {
+          const u = `blob:test/${++seq}`;
+          createdUrls.push(u);
+          return u;
+        },
+        revokeObjectURL: u => revokedUrls.push(u),
+      },
+      location: {href: 'https://gemini.google.com/app/chat-img-bytes', pathname: '/app/chat-img-bytes'},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      MutationObserver: class { observe() {} disconnect() {} },
+      localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+      geminiLinuxMcpImages: {
+        list: async () => ({
+          ok: true,
+          images: ['mcp_img_a.png', 'mcp_img_b.png', 'mcp_img_c.png', 'mcp_img_d.png'].map(fileName => ({
+            fileName,
+            server: 'plot',
+            tool: 'render',
+            size: bigPayload.byteLength,
+          })),
+        }),
+        read: async fileName => ({ok: true, fileName, mimeType: 'image/png', bytes: bigPayload}),
+      },
+    });
+    wc._window.self = wc._window;
+    wc._window.top = wc._window;
+    await mgr.injectIntoWebContents(wc);
+    await new Promise(r => setTimeout(r, 650));
+    assert.equal(createdUrls.length, 4, 'all 4 large images should be fetched');
+    assert.ok(revokedUrls.length >= 2, `expected at least 2 oldest 9 MiB blobs evicted under 24 MiB cap, got ${revokedUrls.length}`);
+    wc._window.__geminiUserscripts.cleanupAll();
+  }
+
+  // 4. default-model.js short-circuits document clicks on non-blank chats without layout/selector scans
+  {
+    const mgr = userscripts._createManagerForTests({
+      env,
+      builtinDir: realBuiltinDir,
+      console: {log() {}, warn() {}, error() {}},
+    });
+    mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['default-model.js']});
+    const wc = makeVmWebContents('https://gemini.google.com/app/chat-populated');
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+    const {document, h} = createTestDomWithH();
+    const conv = h('div', {class: 'conversation-container'}, [h('user-query', {}, ['hi'])]);
+    const switcherBtn = h('button', {}, ['Flash']);
+    const switcher = h('bard-mode-switcher', {}, [switcherBtn]);
+    document.body.appendChild(conv);
+    document.body.appendChild(h('input-container', {}, [switcher]));
+
+    let switcherQueries = 0;
+    const origQsa = document.querySelectorAll.bind(document);
+    document.querySelectorAll = sel => {
+      if (String(sel).includes('bard-mode-switcher')) switcherQueries++;
+      return origQsa(sel);
+    };
+
+    Object.assign(wc._ctx, {
+      document,
+      location: {href: 'https://gemini.google.com/app/chat-populated', pathname: '/app/chat-populated'},
+      setTimeout,
+      clearTimeout,
+      MutationObserver: class { observe() {} disconnect() {} },
+      getComputedStyle: () => ({display: 'block', visibility: 'visible', opacity: '1'}),
+      geminiLinuxModel: {get: async () => ({model: 'Neon'}), reportKnown() {}, onChanged: () => () => {}},
+    });
+    wc._window.self = wc._window;
+    wc._window.top = wc._window;
+    await mgr.injectIntoWebContents(wc);
+    await new Promise(r => setTimeout(r, 30));
+
+    switcherQueries = 0;
+    for (const fn of [...(document._listeners.get('click') || [])]) {
+      fn({target: switcherBtn});
+    }
+    assert.equal(switcherQueries, 0, 'non-blank chat click must early-return without querying model switcher');
+    wc._window.__geminiUserscripts.cleanupAll();
+  }
+
+  // 5. chat-folders.js updates toast slot locally without rebuilding sidebar list DOM
+  {
+    const mgr = userscripts._createManagerForTests({
+      env,
+      builtinDir: realBuiltinDir,
+      console: {log() {}, warn() {}, error() {}},
+    });
+    mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['chat-folders.js']});
+    const wc = makeVmWebContents('https://gemini.google.com/app/chat-toast-1');
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+    const {document, h} = createTestDomWithH();
+    const chatsSec = h('expandable-section', {'data-test-id': 'chats-expandable-section'}, []);
+    const sidenavContent = h('side-navigation-content', {}, [chatsSec]);
+    document.body.appendChild(h('bard-sidenav', {}, [sidenavContent]));
+
+    const bigBody = 'M'.repeat(4096);
+    let memoryFetchCount = 0;
+    Object.assign(wc._ctx, {
+      document,
+      Node: {ELEMENT_NODE: 1, TEXT_NODE: 3},
+      addEventListener() {},
+      removeEventListener() {},
+      navigator: {language: 'en-US'},
+      location: {href: 'https://gemini.google.com/app/chat-toast-1', pathname: '/app/chat-toast-1'},
+      navigation: {addEventListener() {}, removeEventListener() {}},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      MutationObserver: class { observe() {} disconnect() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      getComputedStyle: () => ({display: 'block', visibility: 'visible', backgroundColor: 'rgb(255,255,255)'}),
+      matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
+      localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
+      geminiLinuxFolders: {
+        getState: async () => ({
+          ok: true,
+          mounted: ['/work/demo'],
+          byChat: {},
+          prefs: {
+            pinnedLocal: [],
+            hiddenLocal: [],
+            collapsed: {},
+            aliases: {},
+            virtualFolders: [{id: 'vf1', name: 'Demo Group', chatIds: ['chat-toast-1']}],
+            chatIndex: {},
+          },
+        }),
+        saveState: async () => ({ok: true}),
+        syncChatIndex() {},
+        prepareDraftFolder: async () => ({ok: false, error: 'demo toast error'}),
+        getPendingDraftVirtualGroup: async () => ({ok: true, groupId: ''}),
+        getMemoryState: async () => {
+          memoryFetchCount++;
+          return {
+            ok: true,
+            autoInjectOnFirstMessage: true,
+            global: {
+              scopeKey: 'global',
+              entries: [{id: 'g1', title: 'Global Pref', description: '', content: `First line summary\n${bigBody}`}],
+            },
+            scopes: {},
+            scopeMeta: {},
+          };
+        },
+        onChanged: () => () => {},
+      },
+    });
+    wc._window.self = wc._window;
+    wc._window.top = wc._window;
+    await mgr.injectIntoWebContents(wc, {pageLoad: true});
+    await new Promise(r => setTimeout(r, 80));
+
+    const root = document.getElementById('gdu-chat-folders-root');
+    const listSlot = root?.querySelector('.gcf-list-slot');
+    const toastSlot = root?.querySelector('.gcf-toast-slot');
+    assert.ok(listSlot && toastSlot, 'chat-folders root slots should mount');
+    const firstListChildBefore = listSlot.childNodes[0];
+    assert.ok(firstListChildBefore, 'sidebar list should render');
+
+    // Triggering toast via local folder new-chat button updates toastSlot locally without rebuilding listSlot
+    const localNewBtn = root.querySelector('.gcf-folder-row .gcf-row-actions .gcf-icon-btn.gcf-accent');
+    assert.ok(localNewBtn, 'local folder new-chat button should exist');
+    localNewBtn.click();
+    await new Promise(r => setTimeout(r, 30));
+    assert.ok(toastSlot.textContent.includes('demo toast error'), 'toast should render in toastSlot');
+    assert.equal(listSlot.childNodes[0], firstListChildBefore, 'showing toast must not rebuild listSlotEl DOM');
+
+    // Opening memory modal lazy-fetches full content on demand
+    const fetchesBeforeModal = memoryFetchCount;
+    const memBtn = root.querySelector('.gcf-folder-row .gcf-row-actions .gcf-icon-btn');
+    assert.ok(memBtn, 'memory modal trigger button should exist');
+    memBtn.click();
+    await new Promise(r => setTimeout(r, 30));
+    assert.ok(memoryFetchCount > fetchesBeforeModal, 'opening memory modal should lazy-refresh full memory bodies');
+    wc._window.__geminiUserscripts.cleanupAll();
+  }
+});
+
+test('built-in wrap-code-blocks.js wraps markdown/text by default, toggles per block, handles streaming/minichat, and cleans up', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  const realBuiltinDir = path.join(__dirname, '..', 'userscripts');
+
+  function setupWrapEnv(url, opts = {}) {
+    const {env} = makeTempEnv(t);
+    const mgr = userscripts._createManagerForTests({
+      env,
+      builtinDir: realBuiltinDir,
+      electron: {app: {getLocale: () => opts.locale || 'zh_CN'}},
+      console: {log() {}, warn() {}, error() {}},
+    });
+    mgr.saveConfig({enabled: false, autoReload: false, enabledBuiltins: ['wrap-code-blocks.js']});
+
+    const wc = makeVmWebContents(url);
+    t.after(() => { try { wc._window.__geminiUserscripts?.cleanupAll?.(); } catch {} });
+
+    const {document, MiniElement, MiniText} = createMiniDomStub();
+    document.createElementNS = (_ns, tag) => new MiniElement(tag);
+    const h = (tag, attrs = {}, children = []) => {
+      const el = new MiniElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'class') el.className = v;
+        else if (k === 'id') el.id = v;
+        else el.setAttribute(k, v);
+      }
+      for (const c of children) {
+        el.appendChild(typeof c === 'string' ? new MiniText(c) : c);
+      }
+      return el;
+    };
+
+    const makeCodeBlock = ({headerLabel, dataLang, codeClass, text = 'line', omitHeader = false, omitButtons = false} = {}) => {
+      const codeAttrs = {class: codeClass || 'code-container formatted'};
+      if (dataLang) codeAttrs['data-code-language'] = dataLang;
+      const codeEl = h('code', codeAttrs, [text]);
+      const preEl = h('pre', {}, [codeEl]);
+      const containerChildren = [];
+      if (!omitHeader) {
+        const decoChildren = [];
+        if (headerLabel !== undefined) decoChildren.push(h('span', {}, [headerLabel]));
+        if (!omitButtons) {
+          decoChildren.push(h('div', {class: 'buttons'}, [
+            h('gem-icon-button', {class: 'download-button'}, [h('button', {'aria-label': '下载代码'})]),
+            h('gem-icon-button', {class: 'copy-button'}, [h('button', {'aria-label': '复制代码'})]),
+          ]));
+        }
+        containerChildren.push(h('div', {class: 'code-block-decoration'}, decoChildren));
+      }
+      containerChildren.push(preEl);
+      return h('code-block', {}, [h('div', {class: 'code-block'}, containerChildren)]);
+    };
+
+    const observers = [];
+    class FakeMutationObserver {
+      constructor(cb) {
+        this.cb = cb;
+        this.target = null;
+        this.disconnected = false;
+        observers.push(this);
+      }
+      observe(target) {
+        this.target = target;
+        this.disconnected = false;
+      }
+      disconnect() {
+        this.disconnected = true;
+      }
+    }
+
+    function emitMutation(record) {
+      for (const obs of observers) {
+        if (!obs.disconnected) obs.cb([record]);
+      }
+    }
+
+    const winListeners = new Map();
+    let resetMiniChatCb = null;
+    let unsubResetCalls = 0;
+    const geminiNative = opts.withMiniChatHooks
+      ? {
+          onResetMiniChat(cb) {
+            resetMiniChatCb = cb;
+            return () => { unsubResetCalls++; };
+          },
+        }
+      : undefined;
+
+    Object.assign(wc._ctx, {
+      document,
+      MutationObserver: FakeMutationObserver,
+      geminiNative,
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        winListeners.get(type)?.delete(fn);
+      },
+    });
+    wc._ctx.window = wc._ctx;
+
+    return {
+      mgr,
+      wc,
+      document,
+      h,
+      makeCodeBlock,
+      observers,
+      emitMutation,
+      winListeners,
+      triggerResetMiniChat: () => resetMiniChatCb?.(),
+      getUnsubResetCalls: () => unsubResetCalls,
+    };
+  }
+
+  // 1. Language-aware default wrap + button placement + per-block toggle
+  {
+    const env = setupWrapEnv('https://gemini.google.com/app/wrap-test', {locale: 'zh_CN'});
+    const mdBlock = env.makeCodeBlock({headerLabel: 'Markdown', dataLang: 'markdown', codeClass: 'code-container language-markdown'});
+    const txtClassBlock = env.makeCodeBlock({headerLabel: 'Text', codeClass: 'code-container language-plaintext'});
+    const headerOnlyTextBlock = env.makeCodeBlock({headerLabel: 'Plain Text', codeClass: 'code-container'});
+    const zhPlainBlock = env.makeCodeBlock({headerLabel: '纯文本', codeClass: 'code-container'});
+    const pyBlock = env.makeCodeBlock({headerLabel: 'Python', dataLang: 'python', codeClass: 'code-container language-python'});
+    const genericBlock = env.makeCodeBlock({headerLabel: 'Code', codeClass: 'code-container'});
+
+    for (const b of [mdBlock, txtClassBlock, headerOnlyTextBlock, zhPlainBlock, pyBlock, genericBlock]) {
+      env.document.body.appendChild(b);
+    }
+
+    await env.mgr.injectIntoWebContents(env.wc);
+
+    assert.equal(mdBlock.getAttribute('data-gdu-code-wrap'), 'on');
+    assert.equal(txtClassBlock.getAttribute('data-gdu-code-wrap'), 'on');
+    assert.equal(headerOnlyTextBlock.getAttribute('data-gdu-code-wrap'), 'on');
+    assert.equal(zhPlainBlock.getAttribute('data-gdu-code-wrap'), 'on');
+    assert.equal(pyBlock.getAttribute('data-gdu-code-wrap'), 'off');
+    assert.equal(genericBlock.getAttribute('data-gdu-code-wrap'), 'off');
+
+    const mdButtons = mdBlock.querySelector('.buttons');
+    const mdWrapBtn = mdBlock.querySelector('button[data-gdu-code-wrap-btn="1"]');
+    assert.ok(mdWrapBtn, 'markdown block should have wrap toggle button');
+    assert.equal(mdButtons.children[0], mdWrapBtn, 'wrap button should be inserted before native buttons');
+    assert.equal(mdWrapBtn.getAttribute('aria-pressed'), 'true');
+    assert.match(mdWrapBtn.getAttribute('title'), /已开启/);
+    assert.equal(mdBlock.querySelector('.code-block-decoration span').textContent, 'Markdown');
+
+    const pyWrapBtn = pyBlock.querySelector('button[data-gdu-code-wrap-btn="1"]');
+    assert.ok(pyWrapBtn, 'python block should also have wrap toggle button');
+    assert.equal(pyWrapBtn.getAttribute('aria-pressed'), 'false');
+    assert.match(pyWrapBtn.getAttribute('title'), /已关闭/);
+
+    let stopped = false;
+    let prevented = false;
+    mdWrapBtn.dispatchEvent({
+      type: 'click',
+      target: mdWrapBtn,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(mdBlock.getAttribute('data-gdu-code-wrap'), 'off');
+    assert.equal(mdBlock.getAttribute('data-gdu-code-wrap-manual'), '1');
+    assert.equal(mdWrapBtn.getAttribute('aria-pressed'), 'false');
+
+    pyWrapBtn.click();
+    assert.equal(pyBlock.getAttribute('data-gdu-code-wrap'), 'on');
+    assert.equal(pyBlock.getAttribute('data-gdu-code-wrap-manual'), '1');
+    assert.equal(pyWrapBtn.getAttribute('aria-pressed'), 'true');
+  }
+
+  // 2. Streaming code block hydration + preserving manual toggle across streaming updates
+  {
+    const env = setupWrapEnv('https://gemini.google.com/app/wrap-stream', {locale: 'en'});
+    await env.mgr.injectIntoWebContents(env.wc);
+
+    const streamingBlock = env.makeCodeBlock({omitHeader: true, codeClass: 'code-container'});
+    env.document.body.appendChild(streamingBlock);
+    env.emitMutation({type: 'childList', target: env.document.body, addedNodes: [streamingBlock]});
+    t.mock.timers.tick(50);
+
+    assert.equal(streamingBlock.getAttribute('data-gdu-code-wrap'), 'off');
+    assert.equal(streamingBlock.querySelector('button[data-gdu-code-wrap-btn="1"]'), null);
+
+    const inner = streamingBlock.querySelector('.code-block');
+    const deco = env.h('div', {class: 'code-block-decoration'}, [
+      env.h('span', {}, ['Markdown']),
+      env.h('div', {class: 'buttons'}, [
+        env.h('gem-icon-button', {class: 'copy-button'}, [env.h('button', {'aria-label': 'Copy'})]),
+      ]),
+    ]);
+    inner.insertBefore(deco, inner.firstChild);
+    streamingBlock.querySelector('code').setAttribute('data-code-language', 'markdown');
+    env.emitMutation({type: 'childList', target: inner, addedNodes: [deco]});
+    t.mock.timers.tick(50);
+
+    assert.equal(streamingBlock.getAttribute('data-gdu-code-wrap'), 'on');
+    const btn = streamingBlock.querySelector('button[data-gdu-code-wrap-btn="1"]');
+    assert.ok(btn, 'toggle button should mount once decoration arrives');
+    assert.match(btn.getAttribute('title'), /Word wrap: On/);
+
+    btn.click();
+    assert.equal(streamingBlock.getAttribute('data-gdu-code-wrap'), 'off');
+
+    const chunk = env.h('span', {class: 'hljs-bullet'}, ['- item']);
+    streamingBlock.querySelector('code').appendChild(chunk);
+    env.emitMutation({type: 'childList', target: streamingBlock.querySelector('code'), addedNodes: [chunk]});
+    t.mock.timers.tick(50);
+
+    assert.equal(streamingBlock.getAttribute('data-gdu-code-wrap'), 'off', 'manual toggle must persist across streaming mutations');
+    assert.equal(btn.getAttribute('aria-pressed'), 'false');
+  }
+
+  // 3. Mini Chat reset hook + full cleanup
+  {
+    const env = setupWrapEnv('https://gemini.google.com/minichat', {locale: 'zh_TW', withMiniChatHooks: true});
+    await env.mgr.injectIntoWebContents(env.wc, {surface: 'minichat'});
+
+    const miniMd = env.makeCodeBlock({headerLabel: 'Markdown', dataLang: 'markdown'});
+    env.document.body.appendChild(miniMd);
+    env.triggerResetMiniChat();
+    t.mock.timers.tick(50);
+
+    assert.equal(miniMd.getAttribute('data-gdu-code-wrap'), 'on');
+    const miniBtn = miniMd.querySelector('button[data-gdu-code-wrap-btn="1"]');
+    assert.ok(miniBtn);
+    assert.match(miniBtn.getAttribute('title'), /已開啟/);
+    assert.ok(env.document.head.querySelector('style[data-gemini-userscript="wrap-code-blocks.js"]'));
+
+    env.wc._window.__geminiUserscripts.cleanupAll();
+    assert.equal(env.document.querySelectorAll('button[data-gdu-code-wrap-btn="1"]').length, 0);
+    assert.equal(miniMd.getAttribute('data-gdu-code-wrap'), null);
+    assert.equal(miniMd.getAttribute('data-gdu-code-wrap-manual'), null);
+    assert.equal(env.document.head.querySelector('style[data-gemini-userscript="wrap-code-blocks.js"]'), null);
+    assert.ok(env.observers.every(o => o.disconnected));
+    assert.equal(env.winListeners.get('popstate')?.size || 0, 0);
+    assert.equal(env.getUnsubResetCalls(), 1);
+  }
 });

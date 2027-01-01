@@ -183,7 +183,7 @@ return (() => {
         (node.matches('.conversation-container') || node.querySelector('.conversation-container')))
     )) return;
     followContent();
-  }, {childList: true, includeStreamingText: true});
+  }, {childList: true});
 
   // Re-enabling a script or changing an unrelated setting is not opening a chat.
   if (geminiUserscript.pageLoad) begin(true);

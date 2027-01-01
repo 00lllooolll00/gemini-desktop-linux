@@ -99,7 +99,7 @@
   let viewerWordWrap = loadViewerWordWrap();
   let builtinFilterQuery = '';
   let builtinFilterMode = 'all'; // 'all' | 'enabled'
-  const pendingDeletes = new Map(); // scriptId -> timeoutId
+  const pendingDeletes = new Map(); // scriptId -> {timer, button}
 
   function scheduleFollowUpRefresh(state) {
     if (!state || !(Number(state.reloadedViews) > 0)) return;
@@ -330,11 +330,20 @@
   }
 
   function clearPendingDelete(scriptId) {
-    const timer = pendingDeletes.get(scriptId);
-    if (timer) {
-      clearTimeout(timer);
+    const entry = pendingDeletes.get(scriptId);
+    if (entry) {
+      clearTimeout(entry.timer);
+      entry.button = null;
       pendingDeletes.delete(scriptId);
     }
+  }
+
+  function clearAllPendingDeletes() {
+    for (const entry of pendingDeletes.values()) {
+      clearTimeout(entry.timer);
+      entry.button = null;
+    }
+    pendingDeletes.clear();
   }
 
   function ensureDomStructure() {
@@ -1021,6 +1030,12 @@
       viewerCopyTimer = null;
     }
     activeViewer = null;
+    const table = document.getElementById('userscripts-viewer-table');
+    if (table) table.textContent = '';
+    const titleEl = document.getElementById('userscripts-viewer-title');
+    if (titleEl) titleEl.textContent = '';
+    const metaEl = document.getElementById('userscripts-viewer-meta');
+    if (metaEl) metaEl.textContent = '';
     const modal = document.getElementById('userscripts-viewer-modal');
     if (modal) modal.style.display = 'none';
   }
@@ -1134,6 +1149,9 @@
 
   function renderScriptList(container, scripts, state, emptyKey, isBuiltinList) {
     if (!container) return;
+    if (!isBuiltinList) {
+      clearAllPendingDeletes();
+    }
     while (container.firstChild) container.removeChild(container.firstChild);
 
     if (scripts.length === 0) {
@@ -1277,13 +1295,19 @@
         btnDelete.textContent = pendingDeletes.has(scriptId) ? msg(state, 'btn_confirm_delete') : msg(state, 'btn_delete');
         btnDelete.addEventListener('click', async () => {
           if (!pendingDeletes.has(scriptId)) {
-            const timer = setTimeout(() => {
-              pendingDeletes.delete(scriptId);
-              if (btnDelete.isConnected) {
-                btnDelete.textContent = msg(lastState, 'btn_delete');
+            const entry = {timer: null, button: btnDelete};
+            entry.timer = setTimeout(() => {
+              const current = pendingDeletes.get(scriptId);
+              if (current === entry) {
+                pendingDeletes.delete(scriptId);
+              }
+              const btn = entry.button;
+              entry.button = null;
+              if (btn && btn.isConnected) {
+                btn.textContent = msg(lastState, 'btn_delete');
               }
             }, 3000);
-            pendingDeletes.set(scriptId, timer);
+            pendingDeletes.set(scriptId, entry);
             btnDelete.textContent = msg(lastState, 'btn_confirm_delete');
             return;
           }
@@ -2139,15 +2163,36 @@
     }
   }
 
+  function cleanupSettingsUserscripts() {
+    clearAllPendingDeletes();
+    closeCodeViewer();
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    if (reloadRefreshTimer) {
+      clearTimeout(reloadRefreshTimer);
+      reloadRefreshTimer = null;
+    }
+    if (highlightTimer) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+    lastState = null;
+  }
+
   function init() {
     ensureDomStructure();
     ensureGeneralCloseToTraySetting();
     ensureUiZoomRow();
     ensureDefaultModelRow();
     ensureAboutWhatsNewCard();
+    window.addEventListener?.('pagehide', cleanupSettingsUserscripts);
+    window.addEventListener?.('beforeunload', cleanupSettingsUserscripts);
     if (window.settingsApi && typeof window.settingsApi.onOpened === 'function') {
       window.settingsApi.onOpened(() => {
         statusNotice = null;
+        clearAllPendingDeletes();
         closeCodeViewer();
         ensureGeneralCloseToTraySetting();
         ensureAboutWhatsNewCard();

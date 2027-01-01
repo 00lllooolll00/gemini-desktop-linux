@@ -496,6 +496,7 @@
   function extractMessages(doc = (typeof document !== 'undefined' ? document : null), opts = {}) {
     if (!doc) return [];
     const includeThoughts = opts.includeThoughts !== false;
+    const tailTurns = Number.isInteger(opts.tailTurns) && opts.tailTurns > 0 ? opts.tailTurns : 0;
     const messages = [];
     const containers = typeof doc.querySelectorAll === 'function'
       ? [...doc.querySelectorAll('.conversation-container')]
@@ -510,20 +511,36 @@
     };
 
     if (containers.length > 0) {
-      for (const container of containers) {
-        if (matchesSelector(container, 'pending-request') || closestSelector(container, 'pending-request')) {
-          continue;
-        }
+      const validContainers = containers.filter(
+        container => !matchesSelector(container, 'pending-request') && !closestSelector(container, 'pending-request')
+      );
+      const targetContainers = tailTurns > 0 && validContainers.length > tailTurns
+        ? validContainers.slice(validContainers.length - tailTurns)
+        : validContainers;
+      for (const container of targetContainers) {
         const nodes = typeof container.querySelectorAll === 'function'
           ? [...container.querySelectorAll('user-query, model-response')]
           : [];
         for (const n of nodes) pushNode(n);
       }
+      if (opts && typeof opts === 'object' && opts._meta) {
+        opts._meta.totalContainers = validContainers.length;
+      }
     }
 
     if (messages.length === 0 && typeof doc.querySelectorAll === 'function') {
       const fallbackNodes = [...doc.querySelectorAll('user-query, model-response')];
-      for (const n of fallbackNodes) pushNode(n);
+      const maxFallback = tailTurns > 0 ? tailTurns * 2 : 0;
+      const targetNodes = maxFallback > 0 && fallbackNodes.length > maxFallback
+        ? fallbackNodes.slice(fallbackNodes.length - maxFallback)
+        : fallbackNodes;
+      for (const n of targetNodes) pushNode(n);
+      if (opts && typeof opts === 'object' && opts._meta && fallbackNodes.length > 0) {
+        const roles = fallbackNodes.map(n => ({
+          role: String(n.tagName || '').toLowerCase() === 'user-query' ? 'user' : 'model',
+        }));
+        opts._meta.totalFallbackTurns = countTurns(roles);
+      }
     }
 
     return messages;
@@ -574,9 +591,14 @@
   }
 
   function collectConversation(doc = (typeof document !== 'undefined' ? document : null), opts = {}) {
-    const messages = extractMessages(doc, opts);
+    const meta = {};
+    const messages = extractMessages(doc, {...opts, _meta: meta});
     const title = extractTitle(doc, messages, opts);
-    const turnCount = countTurns(messages);
+    const extractedTurns = countTurns(messages);
+    const tailTurns = Number.isInteger(opts.tailTurns) && opts.tailTurns > 0 ? opts.tailTurns : 0;
+    const turnCount = tailTurns > 0
+      ? Math.max(extractedTurns, meta.totalContainers || 0, meta.totalFallbackTurns || 0)
+      : extractedTurns;
     const url = typeof opts.url === 'string'
       ? opts.url
       : String((typeof window !== 'undefined' && window.location?.href) || '');

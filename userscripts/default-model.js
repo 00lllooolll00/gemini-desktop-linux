@@ -26,10 +26,11 @@ let switchInFlight = false;
 let isProgrammaticClick = false;
 let appliedOnCurrentBlank = false;
 let userOverriddenBlank = false;
-let hadTurns = false;
-let lastRoute = '';
+let hadTurns = Boolean(document.querySelector('.conversation-container'));
+let lastRoute = (window.location.pathname || '').replace(/\/+$/, '') || '/';
 let retryCount = 0;
 let checkTimer = null;
+let harvestTimer = null;
 let unsubscribeChanged = null;
 let lastReportedSig = '';
 
@@ -329,15 +330,21 @@ function handleStateTransition() {
 }
 
 function onDocumentClick(ev) {
-  if (disposed || isProgrammaticClick) return;
+  if (disposed || isProgrammaticClick || hadTurns) return;
   const target = ev.target;
   if (!target || typeof target.closest !== 'function') return;
+  if (!target.closest('button, [role="button"]')) return;
+  if (!target.closest('bard-mode-switcher, [data-test-id*="mode-switcher"], [data-test-id*="model-picker"], input-container')) {
+    return;
+  }
   const btn = findModelSwitcherButton();
   if (btn && (target === btn || btn.contains(target))) {
     // User manually interacted with model switcher -> never override their choice on this blank chat.
     userOverriddenBlank = true;
     // Also passively harvest model options after the menu opens so Desktop Settings stays up to date.
-    setTimeout(() => {
+    if (harvestTimer) clearTimeout(harvestTimer);
+    harvestTimer = setTimeout(() => {
+      harvestTimer = null;
       if (disposed) return;
       const opts = collectVisibleModelOptions();
       if (opts.length > 0) reportDiscoveredModels(opts);
@@ -410,6 +417,7 @@ return () => {
     unsubscribeChanged = null;
   }
   if (checkTimer) clearTimeout(checkTimer);
+  if (harvestTimer) clearTimeout(harvestTimer);
   document.documentElement.classList.remove(SWITCHING_CLASS);
   const style = document.getElementById(STYLE_ID);
   if (style) style.remove();

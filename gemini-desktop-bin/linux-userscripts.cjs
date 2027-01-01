@@ -7,6 +7,8 @@ const path = require('node:path');
 
 const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
 const METADATA_SCAN_LINES = 40;
+const METADATA_READ_BYTES = 4096;
+const MAX_METADATA_CACHE_ENTRIES = 256;
 const VALID_TARGETS = new Set(['all', 'main', 'minichat']);
 const VALID_RUN_AT = new Set(['document-idle', 'document-start']);
 const SHARED_MODULES = Object.freeze({
@@ -768,7 +770,7 @@ function lookupLocalizedValue(map, defaultValue, locale, fallbackValue) {
   return fallbackValue;
 }
 
-function parseScriptMetadata(source, filename, locale = 'en') {
+function parseRawScriptMetadata(source) {
   const names = new Map();
   const descriptions = new Map();
   const requires = [];
@@ -827,14 +829,26 @@ function parseScriptMetadata(source, filename, locale = 'en') {
     }
   }
 
-  const result = {
-    name: lookupLocalizedValue(names, defaultName, locale, filename),
-    description: lookupLocalizedValue(descriptions, defaultDescription, locale, ''),
+  return {
+    names,
+    descriptions,
+    defaultName,
+    defaultDescription,
     target,
     runAt,
+    requires,
   };
-  if (requires.length > 0) {
-    result.requires = requires;
+}
+
+function resolveScriptMetadata(raw, filename, locale = 'en') {
+  const result = {
+    name: lookupLocalizedValue(raw.names, raw.defaultName, locale, filename),
+    description: lookupLocalizedValue(raw.descriptions, raw.defaultDescription, locale, ''),
+    target: raw.target,
+    runAt: raw.runAt,
+  };
+  if (raw.requires.length > 0) {
+    result.requires = [...raw.requires];
   } else {
     Object.defineProperty(result, 'requires', {
       value: [],
@@ -844,6 +858,10 @@ function parseScriptMetadata(source, filename, locale = 'en') {
     });
   }
   return result;
+}
+
+function parseScriptMetadata(source, filename, locale = 'en') {
+  return resolveScriptMetadata(parseRawScriptMetadata(source), filename, locale);
 }
 
 function buildScriptCode(script, surface, locale = 'en', pageLoad = false) {
@@ -1109,6 +1127,8 @@ function createUserscriptsManager(deps = {}) {
   const injectSeq = new WeakMap();
   const wcInjectedScripts = new WeakMap();
   const wcEarlyScripts = new WeakMap();
+  const wcListeners = new WeakMap();
+  const metadataCache = new Map(); // fullPath -> {mtimeMs, size, rawMeta}
   const lastErrors = new Map();
   const devToolsMenuListeners = new Set();
   const stateListeners = new Set();
@@ -1217,6 +1237,10 @@ function createUserscriptsManager(deps = {}) {
 
   function hasAnyEnabledScripts(cfg = getConfig()) {
     return Boolean(cfg.enabled || cfg.savedEnabled || (Array.isArray(cfg.enabledBuiltins) && cfg.enabledBuiltins.length > 0));
+  }
+
+  function hasActiveEnabledScripts(cfg = getConfig()) {
+    return Boolean(cfg.enabled || (Array.isArray(cfg.enabledBuiltins) && cfg.enabledBuiltins.length > 0));
   }
 
   function isScriptEligible(script, cfg) {
@@ -1340,20 +1364,127 @@ function createUserscriptsManager(deps = {}) {
     };
   }
 
-  function scanScriptsDir(dir, {builtin, enabledSet, disabledSet, includeSource, locale}) {
+  function readScriptHeaderPrefix(fullPath, fileSize) {
+    if (fileSize === 0) {
+      return {text: '', isCompleteFile: true};
+    }
+    const canPartialRead =
+      typeof fs.openSync === 'function' &&
+      typeof fs.readSync === 'function' &&
+      typeof fs.closeSync === 'function';
+    if (!canPartialRead) {
+      return {text: fs.readFileSync(fullPath, 'utf8'), isCompleteFile: true};
+    }
+    const toRead = Math.min(fileSize, METADATA_READ_BYTES);
+    const buf = Buffer.allocUnsafe(toRead);
+    let bytesRead = 0;
+    const fd = fs.openSync(fullPath, 'r');
+    try {
+      while (bytesRead < toRead) {
+        const n = fs.readSync(fd, buf, bytesRead, toRead - bytesRead, bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    const isCompleteFile = bytesRead >= fileSize;
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    if (isCompleteFile) {
+      return {text, isCompleteFile: true};
+    }
+    const lines = text.split(/\r?\n/);
+    if (lines.length > METADATA_SCAN_LINES) {
+      return {text, isCompleteFile: false};
+    }
+    const completeCount = lines.length > 1 ? lines.length - 1 : 1;
+    for (let i = 0; i < completeCount; i++) {
+      const line = lines[i];
+      if (/^\s*\/\/\s*==\/UserScript==\s*$/.test(line)) {
+        return {text, isCompleteFile: false};
+      }
+      const trimmed = line.trim();
+      if (
+        trimmed !== '' &&
+        !trimmed.startsWith('//') &&
+        !trimmed.startsWith('/*') &&
+        !trimmed.startsWith('*') &&
+        !trimmed.startsWith('*/') &&
+        trimmed !== "'use strict';" &&
+        trimmed !== '"use strict";'
+      ) {
+        return {text, isCompleteFile: false};
+      }
+    }
+    // Metadata block did not finish within the initial 4 KiB window; fall back to full read.
+    return {text: fs.readFileSync(fullPath, 'utf8'), isCompleteFile: true};
+  }
+
+  function setMetadataCacheEntry(cacheKey, entry) {
+    if (metadataCache.has(cacheKey)) {
+      metadataCache.delete(cacheKey);
+    }
+    metadataCache.set(cacheKey, entry);
+    while (metadataCache.size > MAX_METADATA_CACHE_ENTRIES) {
+      const oldestKey = metadataCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      metadataCache.delete(oldestKey);
+    }
+  }
+
+  function pruneMetadataCacheForDir(dir, seenPaths) {
+    if (metadataCache.size === 0) return;
+    const resolvedDir = path.resolve(dir);
+    for (const key of [...metadataCache.keys()]) {
+      if (path.dirname(key) === resolvedDir && (!seenPaths || !seenPaths.has(key))) {
+        metadataCache.delete(key);
+      }
+    }
+  }
+
+  function getCachedRawMetadata(fullPath, stat) {
+    const cacheKey = path.resolve(fullPath);
+    const cached = metadataCache.get(cacheKey);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      // Refresh LRU insertion order
+      metadataCache.delete(cacheKey);
+      metadataCache.set(cacheKey, cached);
+      return {rawMeta: cached.rawMeta, fullSource: null};
+    }
+    const prefix = readScriptHeaderPrefix(fullPath, stat.size);
+    const rawMeta = parseRawScriptMetadata(prefix.text);
+    setMetadataCacheEntry(cacheKey, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      rawMeta,
+    });
+    return {
+      rawMeta,
+      fullSource: prefix.isCompleteFile ? prefix.text : null,
+    };
+  }
+
+  function scanScriptsDir(dir, {builtin, enabledSet, disabledSet, includeSource, sourceFilter, locale, onlyEnabled = false}) {
     let entries;
     try {
       entries = fs.readdirSync(dir, {withFileTypes: true});
     } catch {
+      pruneMetadataCacheForDir(dir, null);
       return [];
     }
     const scripts = [];
+    const seenPaths = onlyEnabled ? null : new Set();
     for (const entry of entries) {
       const filename = entry && entry.name;
       if (typeof filename !== 'string' || !filename) continue;
       if (filename.startsWith('.')) continue;
       if (!filename.endsWith('.js')) continue;
       if (path.basename(filename) !== filename) continue;
+
+      const enabled = builtin ? enabledSet.has(filename) : !disabledSet.has(filename);
+      if (onlyEnabled && !enabled) continue;
 
       const fullPath = path.join(dir, filename);
       let stat;
@@ -1366,16 +1497,21 @@ function createUserscriptsManager(deps = {}) {
       }
       if (stat.size > MAX_SCRIPT_BYTES) continue;
 
+      const resolvedPath = path.resolve(fullPath);
+      if (seenPaths) seenPaths.add(resolvedPath);
+
       const id = builtin ? `builtin:${filename}` : filename;
-      let source;
+      let rawMeta;
+      let fullSource = null;
       try {
-        source = fs.readFileSync(fullPath, 'utf8');
+        const metaRes = getCachedRawMetadata(fullPath, stat);
+        rawMeta = metaRes.rawMeta;
+        fullSource = metaRes.fullSource;
       } catch (err) {
         lastErrors.set(id, err && err.message ? err.message : String(err));
         continue;
       }
-      const meta = parseScriptMetadata(source, filename, locale);
-      const enabled = builtin ? enabledSet.has(filename) : !disabledSet.has(filename);
+      const meta = resolveScriptMetadata(rawMeta, filename, locale);
       const item = {
         id,
         filename,
@@ -1390,23 +1526,34 @@ function createUserscriptsManager(deps = {}) {
         mtimeMs: stat.mtimeMs,
         lastError: lastErrors.get(id) || null,
       };
-      if (includeSource) {
-        item.source = source;
+      const needSource = includeSource && (typeof sourceFilter !== 'function' || sourceFilter(item));
+      if (needSource) {
+        try {
+          item.source = fullSource !== null ? fullSource : fs.readFileSync(fullPath, 'utf8');
+        } catch (err) {
+          lastErrors.set(id, err && err.message ? err.message : String(err));
+          continue;
+        }
       }
       scripts.push(item);
+    }
+    if (seenPaths) {
+      pruneMetadataCacheForDir(dir, seenPaths);
     }
     scripts.sort((a, b) => a.filename.localeCompare(b.filename, 'en'));
     return scripts;
   }
 
-  function readScriptsInternal(cfg = getConfig(), includeSource = false, locale = resolveLocale()) {
+  function readScriptsInternal(cfg = getConfig(), includeSource = false, locale = resolveLocale(), options = {}) {
     const enabledSet = new Set(cfg.enabledBuiltins || []);
     const disabledSet = new Set(cfg.disabledScripts || []);
+    const sourceFilter = typeof options.sourceFilter === 'function' ? options.sourceFilter : null;
     const builtins = scanScriptsDir(builtinUserscriptsDir(), {
       builtin: true,
       enabledSet,
       disabledSet,
       includeSource,
+      sourceFilter,
       locale,
     });
     const custom = scanScriptsDir(userscriptsDir(), {
@@ -1414,6 +1561,7 @@ function createUserscriptsManager(deps = {}) {
       enabledSet,
       disabledSet,
       includeSource,
+      sourceFilter,
       locale,
     });
     return [...builtins, ...custom];
@@ -1545,15 +1693,124 @@ function createUserscriptsManager(deps = {}) {
     return false;
   }
 
-  function isLiveAllowedWebContents(wc) {
-    if (!wc || isInternalUsageWebContents(wc)) return false;
+  function isExcludedWebContents(wc) {
+    if (!wc || typeof wc !== 'object') return true;
+    if (isInternalUsageWebContents(wc)) return true;
     try {
-      if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) return false;
+      if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) return true;
+      if (typeof wc.getType === 'function') {
+        const wcType = wc.getType();
+        if (wcType === 'devtools' || wcType === 'backgroundPage' || wcType === 'remote') return true;
+      }
+      const url = typeof wc.getURL === 'function' ? wc.getURL() : '';
+      if (typeof url === 'string' && /^(?:devtools|chrome-devtools|chrome-extension|file):/i.test(url)) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+    return false;
+  }
+
+  function detachWebContents(wc) {
+    if (!wc || typeof wc !== 'object') return;
+    trackedContents.delete(wc);
+    wcInjectedScripts.delete(wc);
+    wcEarlyScripts.delete(wc);
+    const handlers = wcListeners.get(wc);
+    if (!handlers) return;
+    wcListeners.delete(wc);
+    const remove = typeof wc.removeListener === 'function'
+      ? wc.removeListener.bind(wc)
+      : (typeof wc.off === 'function' ? wc.off.bind(wc) : null);
+    if (!remove) return;
+    try {
+      if (handlers.onDestroyed) remove('destroyed', handlers.onDestroyed);
+      if (handlers.onDidStartNav) remove('did-start-navigation', handlers.onDidStartNav);
+      if (handlers.onDomReady) remove('dom-ready', handlers.onDomReady);
+      if (handlers.onRenderGone) remove('render-process-gone', handlers.onRenderGone);
+    } catch {}
+  }
+
+  function isLiveAllowedWebContents(wc) {
+    if (isExcludedWebContents(wc)) return false;
+    try {
       const url = typeof wc.getURL === 'function' ? wc.getURL() : '';
       return isAllowedTargetUrl(url);
     } catch {
       return false;
     }
+  }
+
+  function findEnabledEarlyScriptCandidates(cfg, locale) {
+    const candidates = [];
+    const enabledBuiltins = Array.isArray(cfg.enabledBuiltins) ? cfg.enabledBuiltins : [];
+    if (enabledBuiltins.length > 0) {
+      const builtinDir = builtinUserscriptsDir();
+      const sortedBuiltins = [...enabledBuiltins].sort((a, b) => a.localeCompare(b, 'en'));
+      for (const filename of sortedBuiltins) {
+        if (typeof filename !== 'string' || !filename || filename.startsWith('.') || !filename.endsWith('.js') || path.basename(filename) !== filename) {
+          continue;
+        }
+        const fullPath = path.join(builtinDir, filename);
+        let stat;
+        try {
+          stat = fs.statSync(fullPath);
+          if (!stat.isFile() || stat.size > MAX_SCRIPT_BYTES) continue;
+        } catch {
+          continue;
+        }
+        const id = `builtin:${filename}`;
+        let metaRes;
+        try {
+          metaRes = getCachedRawMetadata(fullPath, stat);
+        } catch (err) {
+          lastErrors.set(id, err && err.message ? err.message : String(err));
+          continue;
+        }
+        if (metaRes.rawMeta.runAt !== 'document-start') continue;
+        const meta = resolveScriptMetadata(metaRes.rawMeta, filename, locale);
+        candidates.push({
+          id,
+          filename,
+          builtin: true,
+          name: meta.name,
+          description: meta.description,
+          target: meta.target,
+          runAt: meta.runAt,
+          requires: Array.isArray(meta.requires) ? [...meta.requires] : [],
+          enabled: true,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          lastError: lastErrors.get(id) || null,
+          _fullPath: fullPath,
+          _fullSource: metaRes.fullSource,
+        });
+      }
+    }
+
+    if (cfg.enabled === true) {
+      const disabledSet = new Set(cfg.disabledScripts || []);
+      const userDir = userscriptsDir();
+      const custom = scanScriptsDir(userDir, {
+        builtin: false,
+        enabledSet: new Set(),
+        disabledSet,
+        includeSource: false,
+        locale,
+        onlyEnabled: true,
+      });
+      for (const s of custom) {
+        if (s.runAt === 'document-start' && isScriptEligible(s, cfg)) {
+          candidates.push({
+            ...s,
+            _fullPath: path.join(userDir, s.filename),
+            _fullSource: null,
+          });
+        }
+      }
+    }
+    return candidates;
   }
 
   function getEarlyScriptsPayload(wc, rawUrl) {
@@ -1564,12 +1821,31 @@ function createUserscriptsManager(deps = {}) {
       return {bootstrap: '', scripts: []};
     }
     const cfg = getConfig();
+    if (!hasActiveEnabledScripts(cfg)) {
+      if (wc) wcEarlyScripts.delete(wc);
+      return null;
+    }
     const locale = resolveLocale();
     const surface = detectSurface(rawUrl);
-    const allScripts = readScriptsInternal(cfg, true, locale);
-    const earlyScripts = allScripts.filter(
-      s => s.runAt === 'document-start' && isScriptEligible(s, cfg) && (s.target === 'all' || s.target === surface)
-    );
+    const allEarly = findEnabledEarlyScriptCandidates(cfg, locale);
+    if (allEarly.length === 0) {
+      if (wc) wcEarlyScripts.delete(wc);
+      return null;
+    }
+    const earlyScripts = [];
+    for (const s of allEarly) {
+      if (s.target !== 'all' && s.target !== surface) continue;
+      let source = s._fullSource;
+      if (source === null) {
+        try {
+          source = fs.readFileSync(s._fullPath, 'utf8');
+        } catch (err) {
+          lastErrors.set(s.id || s.filename, err && err.message ? err.message : String(err));
+          continue;
+        }
+      }
+      earlyScripts.push({...s, source});
+    }
     if (earlyScripts.length === 0) {
       if (wc) wcEarlyScripts.delete(wc);
       return {bootstrap: '', scripts: []};
@@ -1619,6 +1895,10 @@ function createUserscriptsManager(deps = {}) {
   async function injectIntoWebContents(wc, options = {}) {
     const forceReload = options.forceReload === true;
     const cleanupWhenDisabled = options.cleanupWhenDisabled === true;
+    if (isExcludedWebContents(wc)) {
+      detachWebContents(wc);
+      return {ok: true, skipped: true, injected: 0};
+    }
     if (!isLiveAllowedWebContents(wc)) {
       return {ok: true, skipped: true, injected: 0};
     }
@@ -1627,7 +1907,8 @@ function createUserscriptsManager(deps = {}) {
     injectSeq.set(wc, seq);
     const isStale = () => injectSeq.get(wc) !== seq || !isLiveAllowedWebContents(wc);
 
-    const cfg = getConfig();
+    const prepared = options.prepared || null;
+    const cfg = prepared ? prepared.cfg : getConfig();
     if (isSafeMode() || crashGuard.paused) {
       wcInjectedScripts.delete(wc);
       if ((cleanupWhenDisabled || forceReload) && typeof wc.executeJavaScript === 'function') {
@@ -1638,15 +1919,32 @@ function createUserscriptsManager(deps = {}) {
       return {ok: true, skipped: false, injected: 0};
     }
 
-    const locale = resolveLocale();
+    if (!hasActiveEnabledScripts(cfg)) {
+      wcInjectedScripts.delete(wc);
+      lastErrors.clear();
+      if ((cleanupWhenDisabled || forceReload) && typeof wc.executeJavaScript === 'function') {
+        try {
+          await wc.executeJavaScript('(() => { try { window.__geminiUserscripts?.cleanupAll?.(); } catch {} return true; })()');
+        } catch {}
+      }
+      return {ok: true, skipped: false, injected: 0};
+    }
+
+    const locale = prepared ? prepared.locale : resolveLocale();
     const url = wc.getURL();
     const surface = detectSurface(url);
-    const allScripts = readScriptsInternal(cfg, true, locale);
+    const allScripts = prepared
+      ? prepared.allScripts
+      : readScriptsInternal(cfg, true, locale, {
+          sourceFilter: s => isScriptEligible(s, cfg) && (s.target === 'all' || s.target === surface),
+        });
     const activeScripts = allScripts.filter(s => isScriptEligible(s, cfg) && (s.target === 'all' || s.target === surface));
 
-    for (const s of allScripts) {
-      if (!isScriptEligible(s, cfg)) {
-        lastErrors.delete(s.id || s.filename);
+    if (!prepared) {
+      for (const s of allScripts) {
+        if (!isScriptEligible(s, cfg)) {
+          lastErrors.delete(s.id || s.filename);
+        }
       }
     }
 
@@ -1706,6 +2004,7 @@ function createUserscriptsManager(deps = {}) {
       wcInjectedScripts.set(wc, {ids: activeScripts.map(s => s.id || s.filename), at: Date.now()});
     }
     const earlyEntry = wcEarlyScripts.get(wc);
+    const codeCache = prepared && prepared.codeCache ? prepared.codeCache : null;
     let injected = 0;
     for (const script of activeScripts) {
       if (isStale()) break;
@@ -1714,7 +2013,17 @@ function createUserscriptsManager(deps = {}) {
         injected++;
         continue;
       }
-      const code = buildScriptCode(script, surface, locale, options.pageLoad);
+      let code;
+      if (codeCache) {
+        const cacheKey = `${surface}\0${options.pageLoad === true}\0${errKey}`;
+        code = codeCache.get(cacheKey);
+        if (code === undefined) {
+          code = buildScriptCode(script, surface, locale, options.pageLoad);
+          codeCache.set(cacheKey, code);
+        }
+      } else {
+        code = buildScriptCode(script, surface, locale, options.pageLoad);
+      }
       try {
         const res = await wc.executeJavaScript(code);
         if (res && res.ok === false) {
@@ -1745,10 +2054,50 @@ function createUserscriptsManager(deps = {}) {
       cleanupWhenDisabled: options.cleanupWhenDisabled !== false,
     };
     const excludeWcs = options.excludeWcs || null;
-    const targets = [...trackedContents].filter(wc => isLiveAllowedWebContents(wc) && !(excludeWcs && excludeWcs.has(wc)));
+    const targets = [];
+    for (const wc of [...trackedContents]) {
+      if (isExcludedWebContents(wc)) {
+        detachWebContents(wc);
+        continue;
+      }
+      if (excludeWcs && excludeWcs.has(wc)) continue;
+      if (isLiveAllowedWebContents(wc)) {
+        targets.push(wc);
+      }
+    }
+    if (targets.length === 0) {
+      return {ok: true, injectedViews: 0};
+    }
+
+    const cfg = getConfig();
+    const locale = resolveLocale();
+    let prepared = null;
+    if (!isSafeMode() && !crashGuard.paused) {
+      if (hasActiveEnabledScripts(cfg)) {
+        const targetSurfaces = new Set();
+        for (const wc of targets) {
+          try {
+            targetSurfaces.add(detectSurface(wc.getURL()));
+          } catch {}
+        }
+        const allScripts = readScriptsInternal(cfg, true, locale, {
+          sourceFilter: s => isScriptEligible(s, cfg) && (s.target === 'all' || targetSurfaces.has(s.target)),
+        });
+        for (const s of allScripts) {
+          if (!isScriptEligible(s, cfg)) {
+            lastErrors.delete(s.id || s.filename);
+          }
+        }
+        prepared = {cfg, locale, allScripts, codeCache: new Map()};
+      } else {
+        prepared = {cfg, locale, allScripts: [], codeCache: null};
+      }
+    }
+
     let injectedViews = 0;
+    const injectOpts = prepared ? {...opts, prepared} : opts;
     await Promise.all(targets.map(async wc => {
-      const res = await injectIntoWebContents(wc, opts);
+      const res = await injectIntoWebContents(wc, injectOpts);
       if (res && !res.skipped && res.ok !== false) {
         injectedViews++;
       }
@@ -1757,32 +2106,43 @@ function createUserscriptsManager(deps = {}) {
   }
 
   function attachWebContents(wc) {
-    if (!wc || isInternalUsageWebContents(wc) || trackedContents.has(wc)) return;
+    if (isExcludedWebContents(wc) || trackedContents.has(wc)) return;
     trackedContents.add(wc);
+    const handlers = {};
+    wcListeners.set(wc, handlers);
+
     if (typeof wc.once === 'function') {
-      wc.once('destroyed', () => {
-        trackedContents.delete(wc);
-        wcInjectedScripts.delete(wc);
-        wcEarlyScripts.delete(wc);
-      });
+      handlers.onDestroyed = () => {
+        detachWebContents(wc);
+      };
+      wc.once('destroyed', handlers.onDestroyed);
     }
     if (typeof wc.on === 'function') {
-      wc.on('did-start-navigation', (_ev, _url, isInPlace, isMainFrame) => {
+      handlers.onDidStartNav = (_ev, url, isInPlace, isMainFrame) => {
+        if (isExcludedWebContents(wc) || (isMainFrame && typeof url === 'string' && /^(?:devtools|chrome-devtools|chrome-extension|file):/i.test(url))) {
+          detachWebContents(wc);
+          return;
+        }
         if (isMainFrame && !isInPlace) {
           wcEarlyScripts.delete(wc);
         }
-      });
-      wc.on('dom-ready', () => {
-        if (isInternalUsageWebContents(wc)) return;
+      };
+      wc.on('did-start-navigation', handlers.onDidStartNav);
+
+      handlers.onDomReady = () => {
+        if (isExcludedWebContents(wc)) {
+          detachWebContents(wc);
+          return;
+        }
         injectIntoWebContents(wc, {forceReload: false, cleanupWhenDisabled: false, pageLoad: true}).catch(err => {
           logger.warn('[userscripts] dom-ready injection error:', err?.message || err);
         });
-      });
-      wc.on('render-process-gone', (_ev, details) => {
-        if (isInternalUsageWebContents(wc)) {
-          wcInjectedScripts.delete(wc);
-          wcEarlyScripts.delete(wc);
-          trackedContents.delete(wc);
+      };
+      wc.on('dom-ready', handlers.onDomReady);
+
+      handlers.onRenderGone = (_ev, details) => {
+        if (isExcludedWebContents(wc)) {
+          detachWebContents(wc);
           return;
         }
         if (!details || details.reason === 'clean-exit') return;
@@ -1802,7 +2162,8 @@ function createUserscriptsManager(deps = {}) {
             `[userscripts] Renderer exited (${crashGuard.reason}) while scripts were active; paused all userscripts for this session.`
           );
         }
-      });
+      };
+      wc.on('render-process-gone', handlers.onRenderGone);
     }
   }
 
@@ -2062,6 +2423,7 @@ function createUserscriptsManager(deps = {}) {
     ipcHelper.handleIpc('settings:reload-userscripts', async ev => {
       if (!guard(ev)) return {ok: false, error: 'Unauthorized.'};
       invalidateConfigCache();
+      metadataCache.clear();
       syncWatcher();
       const cfg = getConfig();
       const scripts = listScripts(cfg);
@@ -2155,6 +2517,7 @@ function createUserscriptsManager(deps = {}) {
           }
         }
         fs.rmSync(target.fullPath, {force: true});
+        metadataCache.delete(path.resolve(target.fullPath));
         lastErrors.delete(target.id);
         const cfg = loadRawConfig();
         if (cfg.disabledScripts.includes(target.filename)) {
@@ -2213,6 +2576,7 @@ function createUserscriptsManager(deps = {}) {
     registerSettingsIpc,
     _trackedContents: trackedContents,
     _lastErrors: lastErrors,
+    _metadataCache: metadataCache,
   };
 }
 

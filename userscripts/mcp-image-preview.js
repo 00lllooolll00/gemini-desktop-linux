@@ -14,6 +14,7 @@ const IMAGE_NAME_RE = /\bmcp_img_[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif)\b/g;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const GEN_POLL_INTERVAL_MS = 1500;
 const MAX_CACHED_BLOBS = 24;
+const MAX_CACHED_BLOB_BYTES = 24 * 1024 * 1024;
 const MAX_STORED_CHATS = 40;
 
 const I18N = {
@@ -483,8 +484,20 @@ function handleConversationSwitch(nextKey) {
   return true;
 }
 
+function getTotalCachedBlobBytes() {
+  let total = 0;
+  for (const entry of blobCache.values()) {
+    const sz = typeof entry?.size === 'number' && entry.size > 0
+      ? entry.size
+      : (typeof entry?.blob?.size === 'number' ? entry.blob.size : 0);
+    total += sz;
+  }
+  return total;
+}
+
 function evictOldBlobsIfNeeded(protectedFileName = '') {
-  if (blobCache.size <= MAX_CACHED_BLOBS) return;
+  const exceedsLimit = () => blobCache.size > MAX_CACHED_BLOBS || getTotalCachedBlobBytes() > MAX_CACHED_BLOB_BYTES;
+  if (!exceedsLimit()) return;
 
   // 1. Always evict entries from previous conversations first.
   for (const [key, entry] of Array.from(blobCache.entries())) {
@@ -493,20 +506,20 @@ function evictOldBlobsIfNeeded(protectedFileName = '') {
       blobCache.delete(key);
     }
   }
-  if (blobCache.size <= MAX_CACHED_BLOBS) return;
+  if (!exceedsLimit()) return;
 
   // 2. Prefer evicting entries whose <img> is no longer connected to the DOM.
   const connectedNames = getConnectedImageFileNames();
   for (const key of Array.from(blobCache.keys())) {
-    if (blobCache.size <= MAX_CACHED_BLOBS) break;
+    if (!exceedsLimit()) break;
     if (key === protectedFileName || connectedNames.has(key)) continue;
     revokeEntry(blobCache.get(key));
     blobCache.delete(key);
   }
 
-  // 3. Enforce strict bound if more than MAX_CACHED_BLOBS images are connected at once.
+  // 3. Enforce strict count & byte bounds even if many/large images are connected at once.
   for (const key of Array.from(blobCache.keys())) {
-    if (blobCache.size <= MAX_CACHED_BLOBS) break;
+    if (!exceedsLimit()) break;
     if (key === protectedFileName) continue;
     revokeEntry(blobCache.get(key));
     blobCache.delete(key);
@@ -553,7 +566,7 @@ async function loadImageBlob(fileName) {
   const mimeType = res.mimeType || 'image/png';
   const blob = new Blob([bytes], {type: mimeType});
   const objectUrl = URL.createObjectURL(blob);
-  const entry = {blob, objectUrl, mimeType, conversationKey: currentConversationKey};
+  const entry = {blob, objectUrl, mimeType, size: bytes.byteLength, conversationKey: currentConversationKey};
   blobCache.set(fileName, entry);
   evictOldBlobsIfNeeded(fileName);
   return entry;

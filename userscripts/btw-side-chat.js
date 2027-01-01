@@ -147,6 +147,7 @@ function serializeMainContext() {
     const conv = serializer.collectConversation(document, {
       includeThoughts: false,
       untitled: tr('untitled'),
+      tailTurns: MAX_RECENT_TURNS,
     });
     const allMessages = Array.isArray(conv?.messages) ? conv.messages : [];
     const maxMessages = MAX_RECENT_TURNS * 2;

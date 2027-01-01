@@ -11,7 +11,6 @@ const WIDGET_ID = 'gdu-auto-allow-widget';
 const POPOVER_ID = 'gdu-auto-allow-popover';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CLICK_COOLDOWN_MS = 2500;
-const SCAN_INTERVAL_MS = 2000;
 const BUTTON_SELECTOR = 'button, [role="button"], a.mdc-button, a.mat-mdc-button-base';
 
 const DEFAULT_CONFIG = {
@@ -634,9 +633,9 @@ let config = loadConfig();
 let autoClickCount = 0;
 let scanTimer = null;
 let mountTimer = null;
-let intervalId = null;
 let flashTimer = null;
 let unsubDomMutation = null;
+let unsubRouteChange = null;
 let domSubMode = null;
 const pendingTimers = new Set();
 const clickedElements = new WeakMap();
@@ -1536,7 +1535,7 @@ window.addEventListener?.('resize', onWinResize);
 const ACTIVE_DOM_OPTS = {
   childList: true,
   attributes: true,
-  attributeFilter: ['disabled', 'aria-disabled', 'class', 'hidden'],
+  attributeFilter: ['disabled', 'aria-disabled', 'hidden'],
 };
 const PAUSED_DOM_OPTS = {
   childList: true,
@@ -1605,11 +1604,13 @@ function start() {
   ensureWidget();
   syncDomSubscription();
 
-  intervalId = setInterval(() => {
-    if (disposed || document.hidden) return;
-    if (config.enabled) scanAndAllow();
-    ensureWidget();
-  }, SCAN_INTERVAL_MS);
+  if (!unsubRouteChange && typeof geminiUserscript.onRouteChange === 'function') {
+    unsubRouteChange = geminiUserscript.onRouteChange(() => {
+      if (disposed || document.hidden) return;
+      scheduleMount();
+      if (config.enabled) scheduleScan();
+    });
+  }
 
   scheduleScan();
   geminiUserscript.log('started with policy:', config.allowPolicy, 'surface:', geminiUserscript.surface);
@@ -1625,9 +1626,9 @@ return () => {
     unsubDomMutation = null;
     domSubMode = null;
   }
-  if (intervalId) {
-    clearInterval(intervalId);
-    intervalId = null;
+  if (unsubRouteChange) {
+    unsubRouteChange();
+    unsubRouteChange = null;
   }
   for (const t of pendingTimers) {
     clearTimeout(t);

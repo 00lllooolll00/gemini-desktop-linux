@@ -1281,6 +1281,7 @@ let searchInputEl = null;
 let searchComposing = false;
 let popoverEl = null;
 let modalEl = null;
+let memoryModalOpen = false;
 let domUnsub = null;
 let themeClassObserver = null;
 let observedDocElForTheme = null;
@@ -1349,16 +1350,33 @@ function clearTrackedTimeout(id) {
   pendingTimers.delete(id);
 }
 
+function renderToastSlot() {
+  if (!toastSlotEl || !toastSlotEl.isConnected) return false;
+  toastSlotEl.textContent = '';
+  if (state.toastText) {
+    const toast = document.createElement('div');
+    toast.className = 'gcf-toast';
+    toast.textContent = state.toastText;
+    toast.title = state.toastText;
+    toastSlotEl.appendChild(toast);
+  }
+  return true;
+}
+
 function showToast(text, durationMs = 2600) {
   state.toastText = String(text || '');
   clearTrackedTimeout(toastTimer);
   toastTimer = null;
-  scheduleRender(0);
+  if (!renderToastSlot()) {
+    scheduleRender(0);
+  }
   if (state.toastText) {
     toastTimer = trackTimeout(() => {
       toastTimer = null;
       state.toastText = '';
-      scheduleRender(0);
+      if (!renderToastSlot()) {
+        scheduleRender(0);
+      }
     }, durationMs);
   }
 }
@@ -1401,6 +1419,10 @@ function closePopover() {
 }
 
 function closeModal() {
+  if (memoryModalOpen) {
+    memoryModalOpen = false;
+    stripMemoryContentFromState();
+  }
   if (modalEl) {
     modalEl.style.display = 'none';
     modalEl.textContent = '';
@@ -1614,25 +1636,73 @@ async function refreshPendingVirtualGroup() {
   } catch {}
 }
 
-function applyMemoryStateResponse(mres) {
+function stripMemoryEntriesContent(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries.map(entry => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const rawDesc = typeof entry.description === 'string' && entry.description.trim()
+      ? entry.description.trim()
+      : String(entry.content || '').split('\n').map(l => l.trim().replace(/^[#>*•\-\s]+/, '')).find(Boolean) || '';
+    const slim = {...entry};
+    if (rawDesc && (!slim.description || !String(slim.description).trim())) {
+      slim.description = rawDesc.replace(/\s+/g, ' ').trim().slice(0, 180);
+    }
+    delete slim.content;
+    return slim;
+  });
+}
+
+function sanitizeMemoryScope(scope, keepContent) {
+  if (!scope || typeof scope !== 'object') return scope;
+  if (keepContent) return scope;
+  return {
+    ...scope,
+    entries: stripMemoryEntriesContent(scope.entries),
+  };
+}
+
+function stripMemoryContentFromState() {
+  if (!state.memory) return;
+  if (state.memory.global && typeof state.memory.global === 'object') {
+    state.memory.global = sanitizeMemoryScope(state.memory.global, false);
+  }
+  if (state.memory.scopes && typeof state.memory.scopes === 'object') {
+    const slimScopes = {};
+    for (const [k, sc] of Object.entries(state.memory.scopes)) {
+      slimScopes[k] = sanitizeMemoryScope(sc, false);
+    }
+    state.memory.scopes = slimScopes;
+  }
+}
+
+function applyMemoryStateResponse(mres, {keepContent = memoryModalOpen} = {}) {
   if (!mres || !mres.ok) return;
   const fallbackGlobal = {scopeKey: 'global', layer: 'global', label: 'Global', memoryDir: '', entries: []};
+  const rawGlobal = mres.global && typeof mres.global === 'object' ? mres.global : fallbackGlobal;
+  const rawScopes = mres.scopes && typeof mres.scopes === 'object' ? mres.scopes : {};
+  let nextScopes = rawScopes;
+  if (!keepContent) {
+    nextScopes = {};
+    for (const [k, sc] of Object.entries(rawScopes)) {
+      nextScopes[k] = sanitizeMemoryScope(sc, false);
+    }
+  }
   state.memory = {
     autoInjectOnFirstMessage: mres.autoInjectOnFirstMessage !== false,
     memoryRoot: typeof mres.memoryRoot === 'string' ? mres.memoryRoot : (state.memory.memoryRoot || ''),
-    global: mres.global && typeof mres.global === 'object' ? mres.global : fallbackGlobal,
-    scopes: mres.scopes && typeof mres.scopes === 'object' ? mres.scopes : {},
+    global: sanitizeMemoryScope(rawGlobal, keepContent),
+    scopes: nextScopes,
     scopeMeta: mres.scopeMeta && typeof mres.scopeMeta === 'object' ? mres.scopeMeta : {},
   };
 }
 
-async function refreshMemoryState() {
+async function refreshMemoryState({includeContent = memoryModalOpen} = {}) {
   if (disposed || typeof window.geminiLinuxFolders?.getMemoryState !== 'function') return;
   try {
     const mres = await window.geminiLinuxFolders.getMemoryState();
     if (disposed) return;
     if (mres && mres.ok) {
-      applyMemoryStateResponse(mres);
+      applyMemoryStateResponse(mres, {keepContent: includeContent || memoryModalOpen});
       scheduleRender(20);
     }
   } catch (err) {
@@ -2732,7 +2802,7 @@ async function openProjectMemoryModal({scopeKey = 'global', label = '', folderPa
     refreshBtn.className = 'gcf-btn';
     refreshBtn.textContent = t('memory_btn_refresh');
     refreshBtn.addEventListener('click', async () => {
-      await refreshMemoryState();
+      await refreshMemoryState({includeContent: true});
       drafts.set(activeTab.scopeKey, makeTabDraft(activeTab.scopeKey));
       renderMemDialog();
     });
@@ -3206,8 +3276,19 @@ async function openProjectMemoryModal({scopeKey = 'global', label = '', folderPa
     modalEl.appendChild(dialog);
   };
 
+  memoryModalOpen = true;
   renderMemDialog();
   modalEl.style.display = 'flex';
+  refreshMemoryState({includeContent: true}).then(() => {
+    if (disposed || !memoryModalOpen) return;
+    for (const tb of tabs) {
+      const dr = drafts.get(tb.scopeKey);
+      if (!dr || !dr.dirty) {
+        drafts.set(tb.scopeKey, makeTabDraft(tb.scopeKey));
+      }
+    }
+    renderMemDialog();
+  });
 }
 
 function openLocalFolderMenu(anchorEl, entry, point = null) {
@@ -3903,14 +3984,7 @@ function render() {
   headerSlotEl.appendChild(hdr);
 
   // Toast
-  toastSlotEl.textContent = '';
-  if (state.toastText) {
-    const toast = document.createElement('div');
-    toast.className = 'gcf-toast';
-    toast.textContent = state.toastText;
-    toast.title = state.toastText;
-    toastSlotEl.appendChild(toast);
-  }
+  renderToastSlot();
 
   // Active virtual project draft banner
   bannerSlotEl.textContent = '';
